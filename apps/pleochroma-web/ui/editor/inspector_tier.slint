@@ -80,7 +80,7 @@ export component TierFormTab inherits VerticalLayout {
         VerticalLayout {
             padding: 6px;
             InfoLine {
-                text: "This design has no anchor: somewhere in each block one tier must state an exact depth, or the solver has a shape but no size. Use the Girdle Facet Preset below, or set a tier's Meets to \"Exact Scale Value\".";
+                text: "This design has no anchor: somewhere in each block one tier must fix the size, or the solver has a shape but no size. For the girdle use the Girdle Facet Preset below; for a crown or pavilion set a tier's Meets to \"Center Point\" (no number needed), or give a depth or a girdle thickness.";
             }
         }
     }
@@ -184,8 +184,9 @@ export component TierFormTab inherits VerticalLayout {
             "Named Facet(s)",
             "Exact Scale Value",
             "Cut to Depth (mm)",
-            "Girdle Thickness (mm)",
-            "Table Width (mm)",
+            "Girdle Thickness (mm or %)",
+            "Table Width (mm or %)",
+            "Center Point",
         ];
         enabled: root.unlocked;
         current-index <=> InspectorModel.tier-constraint-kind;
@@ -199,12 +200,15 @@ export component TierFormTab inherits VerticalLayout {
         text: "Depth: this facet's plane offset in mm, converted through the design's girdle diameter (set one in the Preform tab).";
     }
     if InspectorModel.tier-constraint-kind == 4: InfoLine {
-        text: "Girdle thickness: this tier's mast is searched until the girdle is this many mm thick at its girdle line, at the thinnest point there (needs a girdle diameter; costs several solves).";
+        text: "Girdle thickness: this tier's mast is searched until the girdle is this thick at its girdle line, at the thinnest point there. Type millimeters (needs a girdle diameter), or a share of the stone's width with a percent sign, for example 2% (needs no stone size). Costs several solves.";
     }
     if InspectorModel.tier-constraint-kind == 5: InfoLine {
-        text: "Table width: this tier's mast is searched until the table facet's width matches this value in mm (needs a girdle diameter; costs several solves).";
+        text: "Table width: this tier's mast is searched until the table facet is this wide. Type millimeters (needs a girdle diameter), or a share of the stone's width with a percent sign, for example 55% (needs no stone size). Costs several solves.";
     }
-    if InspectorModel.tier-constraint-kind != 0: FieldFrame {
+    if InspectorModel.tier-constraint-kind == 6: InfoLine {
+        text: "Center point: the facets of this tier are cut until they meet in one point on the stone's axis, the way a pavilion or a crown is started. It needs no number: the program places the tier, and where it places it changes nothing about the stone. When another tier of the same block states a depth, this tier follows from its meets instead.";
+    }
+    if InspectorModel.tier-constraint-kind != 0 && InspectorModel.tier-constraint-kind != 6: FieldFrame {
         invalid: InspectorModel.form-error-field == "constraint";
         HorizontalLayout {
             spacing: 4px;
@@ -231,8 +235,8 @@ export component TierFormTab inherits VerticalLayout {
                     }
                 }
             }
-            if InspectorModel.tier-constraint-kind >= 3: Text {
-                text: "mm";
+            if InspectorModel.tier-constraint-kind >= 3 && InspectorModel.tier-constraint-kind <= 5: Text {
+                text: InspectorModel.tier-constraint-kind >= 4 ? "mm or %" : "mm";
                 font-size: 10px;
                 color: Theme.text-muted;
                 vertical-alignment: center;

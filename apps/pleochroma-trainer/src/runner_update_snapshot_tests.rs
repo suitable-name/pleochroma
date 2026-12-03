@@ -75,6 +75,7 @@ fn same_rows(a: &OwnedImitationBatch, b: &OwnedImitationBatch) -> bool {
             .iter()
             .map(bits)
             .eq(b.oracle_gain.iter().map(bits))
+        && a.rejected_actions == b.rejected_actions
 }
 
 #[test]

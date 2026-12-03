@@ -1,4 +1,4 @@
-import { Slider, ComboBox, CheckBox } from "std-widgets.slint";
+import { Slider, ComboBox, CheckBox, LineEdit, SpinBox } from "std-widgets.slint";
 import { Theme } from "../../theme.slint";
 import { PhysicscolorModel, PhysicsRow } from "../../models/physics_color.slint";
 import { ColorPicker } from "color_picker.slint";
@@ -210,7 +210,7 @@ component PhysicsRowItem inherits Rectangle {
                 font-size: 11px;
                 font-weight: 700;
                 color: Theme.text-primary;
-                width: 64px;
+                width: 112px;
                 vertical-alignment: center;
                 overflow: elide;
             }
@@ -815,12 +815,20 @@ export component ChromophorePicker inherits VerticalLayout {
                 accessible-label: "Picked Color";
                 Tooltip { text: @markdown("The color you picked: the target the solver aims for."); }
             }
+            if PhysicscolorModel.solving : Chip {
+                y: 2px;
+                text: "Stop";
+                hint: "Stop the search and show the closest recipe it has found so far.";
+                enabled: PhysicscolorModel.can_stop;
+                clicked => { PhysicscolorModel.stop_solve(); }
+            }
             if PhysicscolorModel.solving : Text {
-                text: PhysicscolorModel.note_text != "" ? PhysicscolorModel.note_text : "Solving\u{2026}";
+                text: PhysicscolorModel.solve_progress != "" ? PhysicscolorModel.solve_progress : (PhysicscolorModel.note_text != "" ? PhysicscolorModel.note_text : "Solving\u{2026}");
                 font-size: 10px;
                 font-weight: 600;
                 color: Theme.accent-cyan;
                 vertical-alignment: center;
+                wrap: word-wrap;
             }
             if !PhysicscolorModel.solving && PhysicscolorModel.match_text != "" : Text {
                 text: PhysicscolorModel.match_text;
@@ -839,6 +847,111 @@ export component ChromophorePicker inherits VerticalLayout {
                 PhysicscolorModel.pick_solve(c);
             }
             cancelled => { root.picker_open = false; }
+        }
+        // ---- The recipes of the last solve: choose between those that come about as close ----
+        if PhysicscolorModel.found.length > 1 && !PhysicscolorModel.solving : VerticalLayout {
+            spacing: 2px;
+            alignment: start;
+            FieldCaption {
+                text: "Recipes for This Pick:";
+                hint: "The recipes the search found that come about as close to the picked color, each of different elements, the search's own answer first. Choose one to use it. Undo brings the previous one back.";
+            }
+            for f[i] in PhysicscolorModel.found : Rectangle {
+                vertical-stretch: 0;
+                background: f.current ? Theme.surface-raised : (found_touch.has-hover ? Theme.surface-control-hover : transparent);
+                border-radius: 3px;
+                border-width: found_focus.has-focus ? 2px : (f.current ? 1px : 0px);
+                border-color: found_focus.has-focus ? Theme.accent-cyan-hover : Theme.accent-cyan;
+                accessible-role: AccessibleRole.list-item;
+                accessible-label: f.label + ", " + f.delta_text + (f.current ? ", in use" : "");
+                accessible-action-default => { PhysicscolorModel.choose_found(i); }
+                found_focus := FocusScope {
+                    key-pressed(event) => {
+                        if event.text == Key.Space || event.text == Key.Return {
+                            PhysicscolorModel.choose_found(i);
+                            return accept;
+                        }
+                        return reject;
+                    }
+                }
+                found_touch := TouchArea {
+                    mouse-cursor: f.current ? MouseCursor.default : MouseCursor.pointer;
+                    clicked => { PhysicscolorModel.choose_found(i); }
+                }
+                HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    padding-top: 4px;
+                    padding-bottom: 4px;
+                    spacing: 10px;
+                    Text {
+                        text: f.label;
+                        font-size: 11px;
+                        font-weight: f.current ? 700 : 400;
+                        color: Theme.text-primary;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: f.current ? f.delta_text + " \u{b7} in use" : f.delta_text;
+                        font-size: 10px;
+                        color: f.current ? Theme.accent-cyan : Theme.text-muted;
+                        vertical-alignment: center;
+                        horizontal-alignment: right;
+                    }
+                }
+            }
+        }
+        // ---- Search budget and maximum elements: app settings, read when a pick is solved ----
+        VerticalLayout {
+            spacing: 4px;
+            FieldCaption {
+                text: "Search Budget:";
+                hint: "How many trial recipes one search may try before it stops and shows the closest color found so far; the readout then says search capped. A larger number searches further and takes longer, and 0 is no limit. The number is kept for every material and is read when you solve.";
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                TipBox {
+                    hint: "A whole number: 2000 or more, or 0 for no limit.";
+                    LineEdit {
+                        width: 96px;
+                        height: 32px;
+                        text <=> PhysicscolorModel.search_budget;
+                        input-type: InputType.number;
+                        accessible-label: "Search Budget in Trial Recipes";
+                    }
+                }
+                Text { text: "trial recipes per search (0 = no limit)"; font-size: 9px; color: Theme.text-muted; vertical-alignment: center; }
+            }
+            if PhysicscolorModel.search_budget_error != "" : Text {
+                text: PhysicscolorModel.search_budget_error;
+                font-size: 10px;
+                font-weight: 700;
+                color: Theme.accent-amber;
+                wrap: word-wrap;
+            }
+            FieldCaption {
+                text: "Maximum Elements:";
+                hint: "The most elements the search combines in one recipe, from 1 to 8. Three is the usual search. More elements can come closer to a color that three cannot reach, but every further element multiplies the trial recipes, so raise the Search Budget with it. The number is kept for every material and is read when you solve.";
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                TipBox {
+                    hint: "From 1 to 8. 3 is the usual search.";
+                    SpinBox {
+                        width: 96px;
+                        height: 32px;
+                        minimum: 1;
+                        maximum: 8;
+                        value <=> PhysicscolorModel.search_max_elements;
+                        accessible-label: "Maximum Elements in One Recipe";
+                    }
+                }
+                Text { text: "elements in one recipe (1 to 8)"; font-size: 9px; color: Theme.text-muted; vertical-alignment: center; }
+            }
         }
     }
 }

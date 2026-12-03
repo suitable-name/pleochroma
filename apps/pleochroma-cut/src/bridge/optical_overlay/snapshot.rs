@@ -33,8 +33,8 @@ pub struct OpticalSnapshot {
     pub material: GemMaterial,
     pub pose: [f32; 3],
     pub camera_roll: f32,
-    /// The live view's pan (`RenderContext::camera_pan`), so the overlay lies on the panned
-    /// picture.
+    /// The live view's pan (`RenderContext::view_pan`: the cutter's pan and the app's framing
+    /// shift), so the overlay lies on the panned picture.
     pub camera_pan: [f32; 2],
     pub lighting: LightingPreset,
     pub light_pose: [f32; 2],
@@ -132,7 +132,7 @@ impl OpticalSnapshot {
             material,
             pose: [ctx.yaw, ctx.pitch, ctx.distance],
             camera_roll: ctx.camera_roll,
-            camera_pan: ctx.camera_pan,
+            camera_pan: ctx.view_pan(),
             lighting: ctx.lighting_preset,
             light_pose: [ctx.light_yaw, ctx.light_pitch],
             head_shadow: ctx.head_shadow_deg,

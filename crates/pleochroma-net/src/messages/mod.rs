@@ -16,6 +16,7 @@
 //!                     | LivePassRequest (`render` feature only, see `live_pass`)
 //!                     | BeamTileRequest (`render` feature only, see `beam_tiles`)
 //!                     | RiRangeRequest (`render` feature only, see `ri_range`)
+//!                     | PatternScore (`render` feature only, see `pattern`)
 //! <- <StreamEvent>    Frame | Preview | Progress | Preparing | Done | Error
 //!                     | Pong { nonce } | DisplayFrame | FinalImage | CapabilityChanged { render }
 //!                     | NeedAsset { content_hash }                      (tagged)
@@ -28,6 +29,8 @@
 //!                          (TILT_CURVES's single reply, not a stream)
 //! <- <RiRangeResponse>     Range | Cancelled | Error
 //!                          (RI_RANGE's single reply, not a stream)
+//! <- <PatternScoreResponse>  Scored | Cancelled | Error
+//!                          (PATTERN_SCORE's single reply, not a stream)
 //! ```
 //!
 //! Split across submodules by topic:
@@ -55,6 +58,7 @@
 //!   feature answers `UNSUPPORTED_REQUEST` (code 5) and keeps the connection.
 //! - [`tilt`]: `TILT_CURVES`'s request/response shapes (`render` feature only).
 //! - [`ri_range`]: `RI_RANGE`'s request/response shapes (`render` feature only).
+//! - [`pattern`]: `PATTERN_SCORE`'s request/response shapes (`render` feature only).
 //! - [`stream`]: everything else post-handshake -- [`stream::ClientMessage`],
 //!   [`stream::StreamEvent`], and [`stream::ErrorMsg`].
 //! - [`error_codes`]: the `ErrorMsg::code` vocabulary.
@@ -91,6 +95,9 @@ pub mod job;
 /// feature refuses them.
 #[cfg(feature = "render")]
 pub mod live_pass;
+/// Design Paths scoring on a worker -- see this module's own doc comment.
+#[cfg(feature = "render")]
+pub mod pattern;
 #[cfg(feature = "render")]
 mod render;
 /// RI ranges on a worker -- see this module's own doc comment.
@@ -152,6 +159,12 @@ pub use live_pass::{
     LIVE_PIXEL_BYTES, LivePassError, LivePassRequest, LiveTileSet, MAX_LIVE_PASS_PIXELS,
     PATH_CACHE_FLAG, decode_live_sums, encode_live_sums, gather_live, request_id_with_path_cache,
     scatter_live,
+};
+#[cfg(feature = "render")]
+pub use pattern::{
+    AxisWindowEntries, MAX_DARK_POCKET_MIN_POSES, MAX_PATTERN_GRID, MAX_PATTERN_ROCK_DEG,
+    MAX_WINDOW_TILT_DEG, MIN_PATTERN_GRID, PatternScoreRequest, PatternScoreResponse,
+    PatternScoreResult, TableUpAset, TableUpMetrics, TiltWindowEntries,
 };
 #[cfg(feature = "render")]
 pub use render::{PreviewConfig, RenderRequest, RequestIntent, StreamConfig, TransferMode};
@@ -308,13 +321,16 @@ pub use zoning::{
 ///     `NO_RENDER_CAPACITY` (code 2 keeps `validation failed` only), and
 ///     `admin::status::RenderComputerStatus::source_differs` appended (the render computer runs the
 ///     same version from another source tree).
-pub const PROTOCOL_VERSION: u16 = 45;
+/// 46: `ClientMessage::PatternScore` appended (index 14, `render` feature only) and its single
+///     reply `PatternScoreResponse`; see `messages::pattern`. A worker on 45 is refused at the
+///     handshake, so Design Paths scores its finalists on this computer.
+pub const PROTOCOL_VERSION: u16 = 46;
 
 #[cfg(test)]
 mod tests {
     #[test]
     /// Pins the constant so a bump is always a deliberate, reviewed edit.
     fn protocol_version_matches_constant() {
-        assert_eq!(super::PROTOCOL_VERSION, 45);
+        assert_eq!(super::PROTOCOL_VERSION, 46);
     }
 }

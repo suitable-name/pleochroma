@@ -17,6 +17,8 @@
 //!
 //! - [`Design::pick_corners`]: the corners of the stone cut before a tier that the tier can be
 //!   cut to, each with the facets that form it and the mast that puts the tier through it.
+//! - [`Design::pick_corners_by_tier`]: the same for every tier at once, in one walk over the
+//!   stone.
 //! - [`Design::meet_pick_edit`]: the one undoable edit that cuts a tier to a corner.
 //! - [`Design::meet_pick_states`]: how every stored pick stands after a solve ([`MeetPickState`]).
 //! - [`Design::meet_pick_blocked`]: why a tier cannot take a pick at all ([`MeetPickBlock`]).
@@ -295,6 +297,33 @@ impl Design {
                 .filter_map(|target| corner_of(self, &walk, &geometry, &instances, target))
                 .collect(),
         )
+    }
+
+    /// [`Self::pick_corners`] for every flat tier at once.
+    ///
+    /// One entry per `Design::tiers` tier, by tier index: the corners that tier can be cut to on
+    /// the stone cut before it (none for the first tier cut). `None` when `solved` is not aligned
+    /// with the tiers or the stone does not close. One walk over the stone instead of one per
+    /// tier; it builds one solid per tier, so a caller with a large design runs it off the UI
+    /// thread.
+    #[must_use]
+    pub fn pick_corners_by_tier(&self, solved: &[SolvedTier]) -> Option<Vec<Vec<PickCorner>>> {
+        let walk = CutWalk::new(self, solved)?;
+        let geometry = PickGeometry::new(&walk);
+        let mut corners = vec![Vec::new(); self.tiers.len()];
+        for (position, &tier) in walk.order.iter().enumerate() {
+            let Some(instances) = geometry.instance_normals(self, tier) else {
+                continue;
+            };
+            if let Some(slot) = corners.get_mut(tier) {
+                *slot = walk
+                    .targets(position)
+                    .iter()
+                    .filter_map(|target| corner_of(self, &walk, &geometry, &instances, target))
+                    .collect();
+            }
+        }
+        Some(corners)
     }
 
     /// The one edit that cuts `tier` to `corner`: a batch of clearing the tier's target (only

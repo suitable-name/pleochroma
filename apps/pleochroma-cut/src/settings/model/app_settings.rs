@@ -443,6 +443,17 @@ pub struct AppSettings {
     /// `crate::plan_limit`; a file without the key loads the default.
     #[serde(default = "default_plan_time_limit_secs")]
     pub plan_time_limit_secs: u32,
+    /// The color pick's "Search Budget": how many trial recipes one search of the Gem Material
+    /// Editor's physics color may try, `0` for no limit. See `crate::color_search`; a file
+    /// without the key loads the default.
+    #[serde(default = "default_color_search_budget")]
+    pub color_search_budget: u32,
+    /// The color pick's "Maximum Elements": the most elements the search of the Gem Material
+    /// Editor's physics color combines in one recipe, 1 to 8. See `crate::color_search`; a
+    /// file without the key loads the default, and a value outside the range counts as the
+    /// nearest one inside it.
+    #[serde(default = "default_color_search_max_elements")]
+    pub color_search_max_elements: u32,
     /// The remembered answer to the question asked after an import about generating
     /// catalogue previews (`ask` shows the question every time).
     #[serde(default)]
@@ -1035,6 +1046,14 @@ const fn default_path_cache_disk_limit_gb() -> u32 {
 
 const fn default_plan_time_limit_secs() -> u32 {
     crate::plan_limit::DEFAULT_LIMIT_SECS
+}
+
+const fn default_color_search_budget() -> u32 {
+    crate::color_search::DEFAULT_BUDGET
+}
+
+const fn default_color_search_max_elements() -> u32 {
+    crate::color_search::DEFAULT_MAX_ELEMENTS
 }
 
 mod actions;

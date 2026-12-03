@@ -55,6 +55,7 @@ fn form<'a>() -> RunForm<'a> {
         weight_tilt_brilliance: "1.0",
         yield_weight: 0.0,
         tone: 0.0,
+        weight_lively: 0.0,
         vary_anchored: false,
         keep_girdle: true,
         keep_look: false,
@@ -74,7 +75,7 @@ fn plan(design: &Design, form: &RunForm<'_>) -> Result<RunPlan, String> {
 // --- the objective ---
 
 #[test]
-fn the_combo_lists_the_seven_presets_then_custom() {
+fn the_combo_lists_the_seven_presets_then_lively_then_custom() {
     assert_eq!(
         preset_labels(),
         vec![
@@ -85,22 +86,119 @@ fn the_combo_lists_the_seven_presets_then_custom() {
             "Keep Weight",
             "Lighten Dark Rough",
             "Intensify Pale Rough",
+            "Lively",
             "Custom"
         ]
     );
-    assert_eq!(preset_labels().len(), 8);
-    assert_eq!(CUSTOM_PRESET_INDEX, 7);
+    assert_eq!(preset_labels().len(), 9);
+    assert_eq!(LIVELY_PRESET_INDEX, 7);
+    assert_eq!(CUSTOM_PRESET_INDEX, 8);
+    assert_eq!(preset_labels()[LIVELY_PRESET_INDEX], "Lively");
+    assert_eq!(preset_labels()[CUSTOM_PRESET_INDEX], "Custom");
     assert!(preset_description(1).starts_with("Brilliance"));
+    assert!(preset_description(LIVELY_PRESET_INDEX).starts_with("Lively"));
     assert!(preset_description(CUSTOM_PRESET_INDEX).starts_with("Custom"));
     assert!(preset_description(99).starts_with("Custom"));
 }
 
 #[test]
-fn a_preset_gives_its_weights_and_custom_gives_none() {
+fn an_app_without_lively_keeps_the_old_list_and_maps_its_positions() {
+    let old = preset_labels_without_lively();
+    assert_eq!(old.len(), 8);
+    assert_eq!(old[7], "Custom");
+    assert!(!old.contains(&"Lively"));
+    for (position, label) in old.iter().enumerate() {
+        let index = preset_index_without_lively(position);
+        assert_eq!(preset_labels()[index], *label);
+        assert_eq!(position_without_lively(index), Some(position));
+    }
+    assert_eq!(preset_index_without_lively(7), CUSTOM_PRESET_INDEX);
+    assert_eq!(position_without_lively(LIVELY_PRESET_INDEX), None);
+}
+
+#[test]
+fn a_preset_gives_its_weights_lively_the_balanced_ones_and_custom_gives_none() {
     for (index, preset) in ObjectivePreset::ALL.into_iter().enumerate() {
         assert_eq!(weights_for_preset(index), Some(preset.weights()));
     }
+    assert_eq!(
+        weights_for_preset(LIVELY_PRESET_INDEX),
+        Some(ObjectivePreset::Balanced.weights())
+    );
     assert_eq!(weights_for_preset(CUSTOM_PRESET_INDEX), None);
+}
+
+#[test]
+fn lively_carries_the_pattern_term_and_nothing_else_does_unless_custom_has_a_weight() {
+    let design = adopted();
+    let lively = plan(
+        &design,
+        &RunForm {
+            preset_index: LIVELY_PRESET_INDEX,
+            weight_lively: 25.0,
+            ..form()
+        },
+    )
+    .expect("builds");
+    assert_eq!(
+        lively.options.pattern_term,
+        lively_tile_term(),
+        "the tile's weight is its own, whatever the slider holds"
+    );
+    assert_eq!(lively.config.weights, ObjectivePreset::Balanced.weights());
+
+    let custom_off = plan(
+        &design,
+        &RunForm {
+            preset_index: CUSTOM_PRESET_INDEX,
+            weight_lively: 0.0,
+            ..form()
+        },
+    )
+    .expect("builds");
+    assert_eq!(custom_off.options.pattern_term, None);
+
+    let custom_on = plan(
+        &design,
+        &RunForm {
+            preset_index: CUSTOM_PRESET_INDEX,
+            weight_lively: 12.5,
+            ..form()
+        },
+    )
+    .expect("builds");
+    assert_eq!(custom_on.options.pattern_term, lively_pattern_term(12.5));
+    assert!(custom_on.options.pattern_term.is_some());
+
+    for index in 0..LIVELY_PRESET_INDEX {
+        let preset = plan(
+            &design,
+            &RunForm {
+                preset_index: index,
+                weight_lively: 25.0,
+                ..form()
+            },
+        )
+        .expect("builds");
+        assert_eq!(preset.options.pattern_term, None, "preset {index}");
+    }
+}
+
+#[test]
+fn a_lively_run_is_guessed_slower_and_says_each_try_rocks_the_stone() {
+    let plain = estimate_run_seconds(12, 12, 200, 3, 1, None);
+    let lively = estimate_pattern_run_seconds(12, 12, 200, 3, 1, None);
+    assert!(lively > plain, "{lively} vs {plain}");
+    let measured = estimate_pattern_run_seconds(12, 12, 100, 1, 1, Some(50.0));
+    assert!(
+        (measured - estimate_run_seconds(12, 12, 100, 1, 1, Some(50.0))).abs() < 1e-9,
+        "a measured rate is used as it is"
+    );
+    assert_eq!(
+        estimate_pattern_text(40.0, false),
+        "Estimated time: about 40 seconds (each try also rocks the stone)."
+    );
+    assert!(estimate_pattern_text(40.0, true).contains("your last run"));
 }
 
 #[test]

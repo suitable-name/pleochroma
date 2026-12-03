@@ -62,6 +62,58 @@ fn render_request(request_id: u32) -> crate::messages::RenderRequest {
     }
 }
 
+#[cfg(feature = "render")]
+fn pattern_score_request(request_id: u32) -> crate::messages::PatternScoreRequest {
+    use pleochroma::color::metrics::{PATTERN_MODEL_VERSION, PatternRequest};
+    crate::messages::PatternScoreRequest {
+        request_id,
+        scene: tiny_scene(),
+        model_version: PATTERN_MODEL_VERSION,
+        tilt_rating_range_deg: 30,
+        rock: PatternRequest::rock(),
+        second: PatternRequest::second_grid(),
+        dark_pocket_min_poses: 10,
+    }
+}
+
+/// A reply with a one-point tilt window (a range of 0 degrees) and default figures.
+#[cfg(feature = "render")]
+fn pattern_score_result(request_id: u32) -> crate::messages::PatternScoreResult {
+    use crate::messages::{
+        AxisWindowEntries, PatternScoreResult, TableUpMetrics, TiltWindowEntries,
+    };
+    use pleochroma::color::metrics::{PATTERN_MODEL_VERSION, PatternFigures};
+    let axis = AxisWindowEntries {
+        measured: true,
+        brilliance: vec![61.0],
+        extinction: vec![20.0],
+        windowing: vec![19.0],
+    };
+    PatternScoreResult {
+        request_id,
+        model_version: PATTERN_MODEL_VERSION,
+        figures: PatternFigures::default(),
+        second_figures: PatternFigures::default(),
+        dark_pocket_pct: 1.5,
+        region_lightness: Some([60.0, 55.0, 40.0]),
+        table_up: TableUpMetrics {
+            brilliance_pct: 61.0,
+            fire_index: 3.0,
+            scintillation_pct: 40.0,
+            windowing_pct: 19.0,
+            extinction_pct: 20.0,
+            doubling_arcmin: 0.0,
+            aset: None,
+            measured: true,
+            fire_and_scintillation_measured: true,
+        },
+        tilt: TiltWindowEntries {
+            max_tilt_deg: 0,
+            axes: vec![axis; 4],
+        },
+    }
+}
+
 /// The bytes `write_message` produces for `message`.
 fn bytes_of(message: &ClientMessage) -> Vec<u8> {
     let mut buf = Vec::new();
@@ -114,6 +166,14 @@ fn the_render_writers_write_the_boxed_envelope_byte_for_byte() {
     assert_eq!(
         written,
         bytes_of(&ClientMessage::RiRangeRequest(Box::new(ri)))
+    );
+
+    let pattern = pattern_score_request(5);
+    let mut written = Vec::new();
+    send_pattern_score_request(&mut written, &pattern).unwrap();
+    assert_eq!(
+        written,
+        bytes_of(&ClientMessage::PatternScore(Box::new(pattern)))
     );
 }
 
@@ -305,9 +365,43 @@ fn recv_ri_range_response_reads_back_each_variant() {
     }
 }
 
+#[cfg(feature = "render")]
+#[test]
+fn send_pattern_score_request_wraps_it_in_the_tagged_client_message_envelope() {
+    let request = pattern_score_request(9);
+    let mut buf = Vec::new();
+    send_pattern_score_request(&mut buf, &request).unwrap();
+    let mut cursor = Cursor::new(buf);
+    let decoded: ClientMessage = messages::read_message(&mut cursor).unwrap();
+    assert_eq!(decoded, ClientMessage::PatternScore(Box::new(request)));
+}
+
+#[cfg(feature = "render")]
+#[test]
+fn recv_pattern_score_response_reads_back_each_variant() {
+    use crate::messages::{ErrorMsg, PatternScoreResponse};
+
+    for response in [
+        PatternScoreResponse::Scored(Box::new(pattern_score_result(9))),
+        PatternScoreResponse::Cancelled { request_id: 9 },
+        PatternScoreResponse::Error(ErrorMsg {
+            code: 5,
+            message: "other pattern model".to_string(),
+            request_id: Some(9),
+        }),
+    ] {
+        let mut buf = Vec::new();
+        messages::write_message(&mut buf, &response).unwrap();
+        let mut cursor = Cursor::new(buf);
+        let decoded = recv_pattern_score_response(&mut cursor).unwrap();
+        assert_eq!(decoded, response);
+    }
+}
+
 /// A stream event that arrives where a single-reply family is read is refused, not taken for
-/// one of the reply's variants. `TiltCurvesResponse` and `RiRangeResponse` have the postcard
-/// indices 0 to 2, and `Pong` (5), `Error` (4) and `CapabilityChanged` (8 and up) are above
+/// one of the reply's variants. `TiltCurvesResponse`, `RiRangeResponse` and
+/// `PatternScoreResponse` have the postcard indices 0 to 2, and `Pong` (5), `Error` (4) and
+/// `CapabilityChanged` (8 and up) are above
 /// them, so each decodes as an unknown variant.
 #[cfg(feature = "render")]
 #[test]
@@ -334,10 +428,17 @@ fn a_reply_reader_refuses_a_stream_event_frame() {
         );
         assert!(
             matches!(
-                recv_ri_range_response(&mut Cursor::new(buf)),
+                recv_ri_range_response(&mut Cursor::new(buf.clone())),
                 Err(ClientError::Net(_))
             ),
             "ri reader, {event:?}"
+        );
+        assert!(
+            matches!(
+                recv_pattern_score_response(&mut Cursor::new(buf)),
+                Err(ClientError::Net(_))
+            ),
+            "pattern reader, {event:?}"
         );
     }
 }

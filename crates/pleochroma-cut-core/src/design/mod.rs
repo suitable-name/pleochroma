@@ -37,6 +37,12 @@
 //! [`Design::solve`] reports exactly which block(s) are missing one via
 //! [`MissingAnchor`], and the editor must ask the user for a real
 //! `MeetConstraint::ScaleReference` tier rather than silently picking a number.
+//!
+//! A crown or pavilion block can also be anchored without a number: a tier cut to a
+//! [`TierTarget::CenterPoint`] is placed by the program, which moves the whole block along
+//! the axis and so changes no stone (see the `targets` module docs, "Center points"). A
+//! depth, a girdle thickness or a table width stated on one of its tiers anchors the block
+//! like a scale reference.
 
 pub mod concave;
 mod construct;

@@ -22,7 +22,7 @@
 //!   pairs that exit through the same facet after the same number of bounces count.
 //! - **Scintillation**: the spatial contrast (coefficient of variation) of the per-cell
 //!   return fraction, squashed into 0-100, blended 60/40 with the temporal flicker of the
-//!   cells' return status as the camera yaws through +/-3 degrees.
+//!   cells' return status as the camera rocks by plus and minus 3 degrees about its two tilt axes.
 //!
 //! # Zones (ASET-style) and Contrast
 //!
@@ -178,6 +178,11 @@ pub use image_scint::{
     scintillation_spatial, scintillation_spatial_at,
 };
 pub use image_types::*;
+mod pattern;
+mod pattern_figures;
+#[cfg(test)]
+mod pattern_tests;
+mod pattern_tone;
 #[cfg(test)]
 mod pleochroic_tone_tests;
 mod pose_batch;
@@ -208,6 +213,13 @@ pub use evaluate::{
     evaluate_gem_optical_metrics_with_tone_geom, evaluate_gem_optical_metrics_with_tone_geom_core,
 };
 pub use finished::FinishedStone;
+pub use pattern::{
+    CellState, PATTERN_MODEL_VERSION, PatternCell, PatternPose, PatternRequest, PatternStack,
+    REGION_CENTER, REGION_MID, REGION_OFF_STONE, REGION_RIM, evaluate_pattern_stack_finished,
+    pattern_cell_point, pattern_grid_half_extent,
+};
+pub use pattern_figures::{PatternFigures, RegionFigures, dark_pocket_pct, pattern_figures};
+pub use pattern_tone::{REGION_LIGHTNESS_GRID, evaluate_region_lightness_finished};
 pub use profile::{
     EVALUATIONS_PER_AXIS, PROFILE_AZIMUTHS_DEG, TILT_ANGLES_DEG, evaluate_angular_profile,
     evaluate_angular_profile_at_azimuth, evaluate_angular_profile_at_azimuth_finished,
@@ -223,12 +235,16 @@ pub use profile::{
     evaluate_full_axis_profile_at_azimuth_stepped_geom,
     evaluate_full_axis_profile_at_azimuth_stepped_geom_threaded, profile_is_measured,
 };
+#[doc(hidden)]
+pub use scintillation::scintillation_yaw_term_for_calibration;
 pub use sweep::{
-    AxisProfile, SweepProgress, evaluate_all_axes_profiles,
-    evaluate_all_axes_profiles_finished_threaded, evaluate_all_axes_profiles_geom,
-    evaluate_all_axes_profiles_geom_threaded, evaluate_all_axes_profiles_stepped,
-    evaluate_all_axes_profiles_stepped_finished_threaded, evaluate_all_axes_profiles_stepped_geom,
-    evaluate_all_axes_profiles_stepped_geom_threaded, total_evaluations,
+    AxisProfile, PATHS_TILT_RATING_DEFAULT_DEG, SweepProgress, TiltMeans, TiltWindow,
+    evaluate_all_axes_profiles, evaluate_all_axes_profiles_finished_threaded,
+    evaluate_all_axes_profiles_geom, evaluate_all_axes_profiles_geom_threaded,
+    evaluate_all_axes_profiles_stepped, evaluate_all_axes_profiles_stepped_finished_threaded,
+    evaluate_all_axes_profiles_stepped_geom, evaluate_all_axes_profiles_stepped_geom_threaded,
+    evaluate_tilt_window_finished_threaded, small_tilt_windowing, tilt_window_means,
+    tilt_window_means_within, total_evaluations,
 };
 pub use tone::{FaceUpTone, ToneIlluminant};
 pub use types::{GemOpticalMetrics, PROFILE_ANGLES_DEG};

@@ -74,6 +74,12 @@ pub struct RenderContext {
     /// in the picture's axes after the roll); `[0.0, 0.0]` is centred. Applied with
     /// `Camera::with_pan` after the roll.
     pub camera_pan: [f32; 2],
+    /// How far the app's own framing (Fit, the framing on load, the startup framing) moved the
+    /// stone down in the picture, in image half-heights, so it sits in the free band the
+    /// overlays leave over the picture. Not the cutter's pan: it is never persisted and never
+    /// reaches an export, a render job, a snapshot or a wire scene. The live picture and what
+    /// lies over it draw with [`Self::view_pan`].
+    pub frame_shift: f32,
     /// Camera distance from the stone.
     pub distance: f32,
     /// Light yaw.

@@ -5,8 +5,8 @@
 use glam::Vec3;
 
 use super::{
-    BYTES_PER_RAY, CHUNK_BUDGET_BYTES, EwError, chunk_pixels_for, compare::compare_frames,
-    next_chunk_pixels,
+    BYTES_PER_RAY, CHUNK_BUDGET_BYTES, EwError, MIN_CHUNK_TUPLES, chunk_pixels_for,
+    compare::compare_frames, next_chunk_pixels,
 };
 use crate::{
     geometry::{GpuFacetPlane, cuts::StandardGemCuts},
@@ -440,6 +440,23 @@ fn next_chunk_pixels_uses_first_dispatch_cap_then_the_ema() {
     assert_eq!(next_chunk_pixels(Some(ns), 5, 2, usize::MAX), 5);
     assert_eq!(next_chunk_pixels(Some(ns), usize::MAX, 2, 3), 3);
     assert!(next_chunk_pixels(Some(1.0e12), 100, 1, 100) >= 1);
+    // An estimate that is all overhead cannot shrink a chunk below the floor in ray tuples;
+    // the byte budget and the pixels left still win where they are smaller.
+    let overhead = 1.0e12;
+    assert_eq!(
+        next_chunk_pixels(Some(overhead), usize::MAX, 1, usize::MAX),
+        MIN_CHUNK_TUPLES
+    );
+    assert_eq!(
+        next_chunk_pixels(Some(overhead), usize::MAX, 64, usize::MAX),
+        MIN_CHUNK_TUPLES / 64
+    );
+    assert_eq!(
+        next_chunk_pixels(Some(overhead), usize::MAX, 1_000_000, usize::MAX),
+        1
+    );
+    assert_eq!(next_chunk_pixels(Some(overhead), 7, 1, usize::MAX), 7);
+    assert_eq!(next_chunk_pixels(Some(overhead), usize::MAX, 1, 9), 9);
     // A non-positive EMA is ignored like a missing one.
     assert_eq!(
         next_chunk_pixels(Some(0.0), usize::MAX, 4, usize::MAX),

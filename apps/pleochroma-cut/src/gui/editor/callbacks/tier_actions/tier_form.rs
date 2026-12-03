@@ -331,6 +331,11 @@ fn save_tier_now(ui: &MainWindow, services: &SaveServices<'_>, form: &TierFormIn
     // The tier's side first, then (for a new tier left unnamed) its name -- see
     // `settle_saved_tier`.
     settle_saved_tier(&mut tier, &st.design, index, &other_tier_names);
+    // The form shows a tier that has no name of its own by its code, in the Name field and in
+    // other tiers' Meets lists, and the design keeps the names the solver reads. Read back
+    // here, before the tier is compared with the stored one below, so a form that was left as
+    // it was shown is no change.
+    let tier = pleochroma_editor::tier_save::as_stored(&st.design, index, tier);
     // The solver silently drops an unresolved `MeetNamed` token (see `MeetNameResolver` in
     // the meet solver), so it is refused here, naming the facet.
     if let MeetConstraint::MeetNamed(names) = &tier.constraint

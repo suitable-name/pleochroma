@@ -126,6 +126,9 @@ export component EditorInspector inherits Rectangle {
     property <string> tier_angle: "0.0";
     property <int> tier_constraint_kind: 0;
     property <string> tier_constraint_text: "";
+    // The unit of a girdle or table value: `true` is percent of the stone's width, `false`
+    // millimeters. Only meaningful for Meets kinds 4 and 5; `save_form` sends it as a trailing `%`.
+    property <bool> tier_constraint_share: false;
     property <string> tier_name: "";
     property <string> tier_indices: "";
     // Per-facet scratch fields: typed position for "+ Add" and tooth count for
@@ -166,6 +169,7 @@ export component EditorInspector inherits Rectangle {
     property <string> loaded_angle_snapshot: "0.0";
     property <int> loaded_constraint_kind_snapshot: 0;
     property <string> loaded_constraint_text_snapshot: "";
+    property <bool> loaded_constraint_share_snapshot: false;
     property <string> loaded_name_snapshot: "";
     property <string> loaded_indices_snapshot: "";
     property <string> loaded_concave_snapshot: "";
@@ -178,6 +182,7 @@ export component EditorInspector inherits Rectangle {
     property <bool> form_dirty: root.tier_angle != root.loaded_angle_snapshot
         || root.tier_constraint_kind != root.loaded_constraint_kind_snapshot
         || root.tier_constraint_text != root.loaded_constraint_text_snapshot
+        || root.tier_constraint_share != root.loaded_constraint_share_snapshot
         || root.tier_name != root.loaded_name_snapshot
         || root.tier_indices != root.loaded_indices_snapshot
         || root.concave_signature != root.loaded_concave_snapshot;
@@ -209,6 +214,16 @@ export component EditorInspector inherits Rectangle {
     // own convention. Only meaningful while `show_dirty_warning` is true.
     property <int> pending_load_index: -1;
     property <bool> show_dirty_warning: false;
+    // The notice is up because the design refused the saved tier's pending change (it then
+    // names the marked field), not because a new tier's draft or a locked form kept the form.
+    property <bool> dirty_warning_refused: false;
+    // Set by `mark_user_move` for a selection the cutter made in the tier table; read and
+    // cleared by the next `load_tier_into_form`.
+    property <bool> user_move: false;
+    // The last `EditorModel.user_pick_serial` this form has seen; set from the model at start
+    // (below) so the first load after start does not count as a pick.
+    property <int> seen_pick_serial: 0;
+    init => { root.seen_pick_serial = EditorModel.user_pick_serial; }
     // A dirty draft's tier changed in the design after the form loaded it (a drag,
     // nudge or pin landed while the cutter was typing). The draft is kept; the form
     // shows a notice with "Reload From Design"/"Keep Draft". Cleared by every
@@ -310,6 +325,7 @@ export component EditorInspector inherits Rectangle {
         root.loaded_angle_snapshot = root.tier_angle;
         root.loaded_constraint_kind_snapshot = root.tier_constraint_kind;
         root.loaded_constraint_text_snapshot = root.tier_constraint_text;
+        root.loaded_constraint_share_snapshot = root.tier_constraint_share;
         root.loaded_name_snapshot = root.tier_name;
         root.loaded_indices_snapshot = root.tier_indices;
         root.loaded_concave_snapshot = root.concave_signature;
@@ -326,14 +342,69 @@ export component EditorInspector inherits Rectangle {
     // silently overwriting the draft.
     public function load_tier_into_form(idx: int) {
         if idx < 0 || idx >= EditorModel.tiers.length {
+            // A move to "no selection" is `request_new`'s, which reads the cutter's mark.
+            if idx >= 0 {
+                root.consume_user_move();
+            }
             return;
         }
         if root.form_dirty && idx != root.loaded_tier_index {
+            root.dirty_warning_refused = false;
+            // A saved tier's pending change is applied first (the save Enter does) when the
+            // cutter made the move (`cutter_moved`: a row click, the keyboard, the row menu, a
+            // facet click in the 3D view or the diagram); a refused change, a new tier's draft,
+            // a locked form or a move that was not the cutter's (Undo, Redo) raises the notice.
+            if root.cutter_moved() && root.apply_pending_change() {
+                root.consume_user_move();
+                root.apply_load(idx);
+                return;
+            }
+            root.consume_user_move();
             root.pending_load_index = idx;
             root.show_dirty_warning = true;
             return;
         }
+        root.consume_user_move();
         root.apply_load(idx);
+    }
+
+    // The tier table reported a selection the cutter made; the next `load_tier_into_form` may
+    // apply a pending change first. Consumed by that call, whatever it decides.
+    public function mark_user_move() {
+        root.user_move = true;
+    }
+
+    // Whether the selection move being handled is one the cutter made: the table's mark, or a
+    // pick / new-tier start that bumped `EditorModel.user_pick_serial` since the last move seen.
+    // Read when the handler runs, so no order between the setter and the handlers matters.
+    function cutter_moved() -> bool {
+        return root.user_move || EditorModel.user_pick_serial != root.seen_pick_serial;
+    }
+
+    function consume_user_move() {
+        root.user_move = false;
+        root.seen_pick_serial = EditorModel.user_pick_serial;
+    }
+
+    // Applies the form's unapplied change to the SAVED tier it shows, with the save Enter does (`save_form`).
+    // Returns true when the design took it. Returns false, with `dirty_warning_refused` set when the
+    // design refused it, and with it cleared when nothing was tried (a new tier's draft, a form
+    // the guide locks, or a draft whose tier changed in the design meanwhile, which a save would
+    // overwrite). `save_form` snapshots the form even after a refusal, so only the two error
+    // properties tell whether the save was taken.
+    function apply_pending_change() -> bool {
+        root.dirty_warning_refused = false;
+        if root.loaded_tier_index < 0 || root.loaded_tier_index >= EditorModel.tiers.length
+            || root.external_change_pending || !GuideModel.allows_tier_form()
+            || (root.concave_loaded && !GuideModel.allows_concave_tier()) {
+            return false;
+        }
+        root.save_form();
+        if EditorModel.tier_form_error == "" && EditorModel.tier_form_error_field == "" {
+            return true;
+        }
+        root.dirty_warning_refused = true;
+        return false;
     }
 
     function apply_load(idx: int) {
@@ -368,6 +439,7 @@ export component EditorInspector inherits Rectangle {
             : EditorModel.tiers[idx].constraint_kind;
         EditorModel.suggested_constraint_kind = -1;
         root.tier_constraint_text = EditorModel.tiers[idx].constraint_text;
+        root.tier_constraint_share = EditorModel.tiers[idx].constraint_share;
         root.tier_name = EditorModel.tiers[idx].name;
         // Same full-precision reasoning as `tier_angle` above, for a fractional
         // gear-index shorthand (e.g. "13.71" rounds a real "x7" position).
@@ -382,6 +454,14 @@ export component EditorInspector inherits Rectangle {
     // rather than moving it out from under a draft the cutter chose to keep.
     function request_new() {
         if root.form_dirty && root.loaded_tier_index != -1 {
+            // Reached by every move to "no selection". Only a start the cutter made with a
+            // control (+ Add Tier and its menu: `EditorModel.user_pick_serial` bumped) applies
+            // first; Escape, a click on empty space, Undo and the rest keep the notice.
+            root.dirty_warning_refused = false;
+            if root.cutter_moved() && root.apply_pending_change() {
+                root.apply_new();
+                return;
+            }
             root.pending_load_index = -1;
             root.show_dirty_warning = true;
             return;
@@ -428,12 +508,16 @@ export component EditorInspector inherits Rectangle {
         if root.tracked_selection_for_new < 0 && root.loaded_tier_index != -1 {
             root.request_new();
         }
+        if root.tracked_selection_for_new < 0 {
+            root.consume_user_move();
+        }
     }
 
     // The dirty-warning banner's two answers -- see `show_dirty_warning`'s own
     // call sites above for what deferred this.
     function confirm_discard_and_load() {
         root.show_dirty_warning = false;
+        root.dirty_warning_refused = false;
         if root.pending_load_index < 0 {
             root.apply_new();
         } else {
@@ -444,6 +528,7 @@ export component EditorInspector inherits Rectangle {
 
     function keep_draft() {
         root.show_dirty_warning = false;
+        root.dirty_warning_refused = false;
         root.pending_load_index = -1;
     }
 
@@ -470,12 +555,14 @@ export component EditorInspector inherits Rectangle {
         root.tier_angle = "0.0";
         root.tier_constraint_kind = 0;
         root.tier_constraint_text = "";
+        root.tier_constraint_share = false;
         root.tier_name = "";
         root.tier_indices = "";
         root.blank_concave();
         root.loaded_tier_index = -1;
         root.snapshot_form();
         root.show_dirty_warning = false;
+        root.dirty_warning_refused = false;
         root.pending_load_index = -1;
     }
 
@@ -535,6 +622,7 @@ export component EditorInspector inherits Rectangle {
         return root.angle_seed(root.loaded_tier_index) != root.loaded_angle_snapshot
             || EditorModel.tiers[root.loaded_tier_index].constraint_kind != root.loaded_constraint_kind_snapshot
             || EditorModel.tiers[root.loaded_tier_index].constraint_text != root.loaded_constraint_text_snapshot
+            || EditorModel.tiers[root.loaded_tier_index].constraint_share != root.loaded_constraint_share_snapshot
             || EditorModel.tiers[root.loaded_tier_index].name != root.loaded_name_snapshot
             || EditorModel.tiers[root.loaded_tier_index].indices_full != root.loaded_indices_snapshot;
     }
@@ -582,7 +670,11 @@ export component EditorInspector inherits Rectangle {
             root.snapshot_form();
             return;
         }
-        EditorModel.save_tier(root.loaded_tier_index, root.tier_angle, root.tier_constraint_kind, root.tier_constraint_text, root.tier_name, root.tier_indices);
+        EditorModel.save_tier(root.loaded_tier_index, root.tier_angle, root.tier_constraint_kind,
+            (root.tier_constraint_share && (root.tier_constraint_kind == 4 || root.tier_constraint_kind == 5))
+                ? root.tier_constraint_text + "%"
+                : root.tier_constraint_text,
+            root.tier_name, root.tier_indices);
         // Optimistic: the cutter just committed these values, so the form is
         // clean against them regardless of whether Rust's own validation
         // actually accepted the save. On validation failure, the text is still
@@ -661,6 +753,7 @@ export component EditorInspector inherits Rectangle {
                     c_reciprocating <=> root.c_reciprocating;
                     loaded_tier_index: root.loaded_tier_index;
                     show_dirty_warning: root.show_dirty_warning;
+                    dirty_warning_refused: root.dirty_warning_refused;
                     show_external_change: root.show_external_change;
                     pending_load_index: root.pending_load_index;
                     missing: root.concave_missing;
@@ -678,12 +771,14 @@ export component EditorInspector inherits Rectangle {
                     tier_angle <=> root.tier_angle;
                     tier_constraint_kind <=> root.tier_constraint_kind;
                     tier_constraint_text <=> root.tier_constraint_text;
+                    tier_constraint_share <=> root.tier_constraint_share;
                     tier_name <=> root.tier_name;
                     tier_indices <=> root.tier_indices;
                     new_facet_position <=> root.new_facet_position;
                     rotate_by_text <=> root.rotate_by_text;
                     loaded_tier_index: root.loaded_tier_index;
                     show_dirty_warning: root.show_dirty_warning;
+                    dirty_warning_refused: root.dirty_warning_refused;
                     show_external_change: root.show_external_change;
                     pending_load_index: root.pending_load_index;
                     angle_field_invalid: root.angle_field_invalid;
@@ -708,6 +803,7 @@ export component EditorInspector inherits Rectangle {
                 if EditorModel.inspector_tab == 2: OptimizeTab {
                     unlocked: GuideModel.allows_advanced();
                     optimize_preview_checked <=> root.optimize_preview_checked;
+                    lively_weight <=> EditorModel.optimize_weight_lively;
                 }
                 }
             }

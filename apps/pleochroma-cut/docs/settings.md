@@ -307,6 +307,8 @@ optional: a file without it loads the default shown.
 | `local_preview_scale` | `"Off"`, `"Half"`, `"Quarter"`: resolution while the camera moves, full size once it settles | `"Off"` |
 | `tilt_video_compute_target` | `"Local"`, `"Remote"`, `"Both"` (the tilt video's Compute pill) | `"Both"` |
 | `plan_time_limit_secs` | seconds; the Rough planner's scan plan time limit, `0` is no limit | `120` |
+| `color_search_budget` | how many trial recipes one search of a color pick may try (the Search Budget field under Pick color in the Gem Material Editor); `0` is no limit, any other value below `2000` counts as `2000` | `40000` |
+| `color_search_max_elements` | `1` to `8`: the most elements the search of a color pick combines in one recipe (the Maximum Elements box under Pick color in the Gem Material Editor); a value outside the range counts as the nearest one inside it | `3` |
 | `env_map_path` | path of the last loaded Radiance `.hdr` map; empty means the built-in lighting | empty |
 | `env_map_yaw_deg` | `0` to `360` degrees: how far the loaded HDR map is turned around the stone (the "Map Rotation" slider, or a right-drag in the viewport); a hand-edited value wraps into the range, NaN loads `0`; the key is left out when it is `0` | `0` |
 | `env_map_follows_camera` | `true` / `false`: the "Turns with the Camera" switch. On, the map's yaw gets the camera yaw added, so the map stays fixed relative to the view and the stone orbits under it; off, the map is fixed in the room. The key is left out when it is `false` | `false` |

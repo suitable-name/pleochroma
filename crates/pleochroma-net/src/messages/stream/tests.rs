@@ -284,6 +284,35 @@ fn ri_range_request_is_appended_last_at_discriminant_13() {
     assert_eq!(decoded, msg);
 }
 
+/// Pins [`ClientMessage::PatternScore`] at `postcard` variant index 14, appended after
+/// `RiRangeRequest` (index 13) -- the order the `ClientMessage` docs require -- and checks that
+/// it round-trips inside the tagged envelope.
+#[cfg(feature = "render")]
+#[test]
+fn pattern_score_is_appended_last_at_discriminant_14() {
+    use pleochroma::color::metrics::{PATTERN_MODEL_VERSION, PatternRequest};
+
+    let scene = crate::messages::test_scene::scene(1, 1);
+    let msg = ClientMessage::PatternScore(Box::new(super::super::pattern::PatternScoreRequest {
+        request_id: 3,
+        scene,
+        model_version: PATTERN_MODEL_VERSION,
+        tilt_rating_range_deg: 30,
+        rock: PatternRequest::rock(),
+        second: PatternRequest::second_grid(),
+        dark_pocket_min_poses: 10,
+    }));
+    let bytes = postcard::to_allocvec(&msg).unwrap();
+    assert_eq!(
+        bytes[0], 14,
+        "PatternScore must be discriminant 14 -- appended after RiRangeRequest"
+    );
+    let mut buf = Vec::new();
+    write_message(&mut buf, &msg).unwrap();
+    let decoded: ClientMessage = read_message(&mut std::io::Cursor::new(buf)).unwrap();
+    assert_eq!(decoded, msg);
+}
+
 #[test]
 fn stream_event_frame_and_preview_round_trip_with_their_payload() {
     let xyz_bytes = vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];

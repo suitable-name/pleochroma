@@ -243,8 +243,12 @@ fn constraint_summary(kind: i32, text: &str, concave: bool) -> String {
         1 => format!("Meets {text}"),
         2 => format!("Anchored at {text}"),
         3 => format!("Cut to depth {text} mm"),
+        // A text ending in `%` is a share of the stone's width, not millimeters.
+        4 if text.ends_with('%') => format!("Girdle thickness {text} of the width"),
         4 => format!("Girdle thickness {text} mm"),
+        5 if text.ends_with('%') => format!("Table width {text} of the width"),
         5 => format!("Table width {text} mm"),
+        6 => "Cut to the center point".to_owned(),
         _ => String::new(),
     }
 }
@@ -610,5 +614,24 @@ mod light_tests {
         assert!(note.contains("(34.4\u{b0})"), "{note}");
         let estimate = light_note(&row("+22.6\u{b0} (est.)", 0), 1.77);
         assert!(estimate.starts_with("Light (estimate):"), "{estimate}");
+    }
+
+    #[test]
+    fn the_constraint_summary_reads_the_targets() {
+        assert_eq!(constraint_summary(6, "", false), "Cut to the center point");
+        assert_eq!(
+            constraint_summary(4, "2%", false),
+            "Girdle thickness 2% of the width"
+        );
+        assert_eq!(
+            constraint_summary(5, "55%", false),
+            "Table width 55% of the width"
+        );
+        assert_eq!(
+            constraint_summary(4, "0.14", false),
+            "Girdle thickness 0.14 mm"
+        );
+        assert_eq!(constraint_summary(5, "4.1", false), "Table width 4.1 mm");
+        assert_eq!(constraint_summary(6, "", true), "Tool cut");
     }
 }

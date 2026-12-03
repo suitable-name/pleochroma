@@ -111,6 +111,25 @@ pub(crate) fn viewport_rendering_disabled() -> bool {
     VIEWPORT_RENDERING_DISABLED.load(Ordering::Relaxed)
 }
 
+/// Whether a render job waits after its first progress (see [`hold_render_jobs`]).
+static RENDER_JOBS_HELD: AtomicBool = AtomicBool::new(false);
+
+/// With `true`, a render job that is rendering stops after its first progress and waits
+/// between two sample batches, still Running, until it is paused, cancelled or the app closes,
+/// or until this is called with `false`.
+///
+/// The tutorial video of Start Queue and Pause Queue needs a job that is still running when the
+/// cursor reaches Pause Queue. Frame capture is slow, so a fast computer could otherwise finish
+/// the picture before the step is filmed.
+pub fn hold_render_jobs(held: bool) {
+    RENDER_JOBS_HELD.store(held, Ordering::Relaxed);
+}
+
+/// See [`hold_render_jobs`].
+pub(crate) fn render_jobs_held() -> bool {
+    RENDER_JOBS_HELD.load(Ordering::Relaxed)
+}
+
 /// Queues the answer for the next file dialog the app opens. Answers are consumed in order.
 pub fn queue_picker_answer(answer: PickerAnswer) {
     uiprobe_hooks::picker::queue(answer);
@@ -234,6 +253,16 @@ pub fn design_from_library_record(
     full: &pleochroma_vault::model::entry::FullDiagramRecord,
 ) -> Result<pleochroma_cut_core::Design, String> {
     crate::gui::harness_design_from_record(full)
+}
+
+/// The lesson with the id `id` as the app runs it, or `None` when the app knows no such lesson.
+///
+/// It can be a built-in lesson or one the app generated: the "Build this design" lesson of a
+/// library design, once it has been started. Call it on the UI thread, where the app keeps its
+/// lessons.
+#[must_use]
+pub fn running_guide(id: &str) -> Option<pleochroma_editor::guide::Guide> {
+    crate::gui::harness_running_guide(id)
 }
 
 /// The name of the plan [`seed_rough_color_plan`] stores, as the Saved Plans list shows it.

@@ -5,9 +5,11 @@
 //! frames, no ffmpeg. Every call the video code makes exists here with the recorder's own
 //! signature. The input calls that move the pointer, click, scroll, type or press keys first
 //! record the action in the debug log (a no-op while debug mode is off). No route needs to know
-//! about the log or the mode.
+//! about the log or the mode. The calls that move the cursor or type also tell the log of a
+//! design video (`series_track`, a no-op for a tutorial) where the cursor went and when, which is
+//! what the camera of the vertical video follows.
 
-use crate::{debug_driver::PlainDriver, debug_log};
+use crate::{debug_driver::PlainDriver, debug_log, series_track};
 use std::time::Duration;
 use uiprobe::recording::{Recorder, RecorderOptions, RecordingSummary};
 
@@ -88,10 +90,13 @@ impl<'w> DebugRec<'w> {
     /// As [`Recorder::move_to`].
     pub fn move_to(&mut self, to: (f32, f32), d: Duration) -> Result<(), String> {
         debug_log::cursor_move(to);
-        match self {
+        let from = self.video_time();
+        let moved = match self {
             Self::Recording(rec) => rec.move_to(to, d),
             Self::Plain(plain) => plain.move_to(to, d),
-        }
+        };
+        series_track::cursor(from, self.video_time(), to);
+        moved
     }
 
     /// [`Recorder::click`]: the ripple only, nothing is pressed.
@@ -118,10 +123,14 @@ impl<'w> DebugRec<'w> {
         origin: (f32, f32),
     ) -> Result<(), String> {
         debug_log::pointer("click", window, at_logical, origin, "");
-        match self {
+        let from = self.video_time();
+        let clicked = match self {
             Self::Recording(rec) => rec.click_at(window, at_logical, origin),
             Self::Plain(plain) => plain.click_at(window, at_logical, origin),
-        }
+        };
+        let at = (at_logical.0 + origin.0, at_logical.1 + origin.1);
+        series_track::cursor(from, self.video_time(), at);
+        clicked
     }
 
     /// [`Recorder::type_text`], logged as typed text.
@@ -136,10 +145,13 @@ impl<'w> DebugRec<'w> {
         per_key: Duration,
     ) -> Result<(), String> {
         debug_log::text(text);
-        match self {
+        let from = self.video_time();
+        let typed = match self {
             Self::Recording(rec) => rec.type_text(window, text, per_key),
             Self::Plain(plain) => plain.type_text(window, text, per_key),
-        }
+        };
+        series_track::typed(from, self.video_time());
+        typed
     }
 
     /// [`Recorder::scroll_at`], logged as a wheel turn.
@@ -154,10 +166,13 @@ impl<'w> DebugRec<'w> {
         delta_y: f32,
     ) -> Result<(), String> {
         debug_log::pointer("wheel", window, at, (0.0, 0.0), &format!("delta {delta_y}"));
-        match self {
+        let from = self.video_time();
+        let scrolled = match self {
             Self::Recording(rec) => rec.scroll_at(window, at, delta_y),
             Self::Plain(plain) => plain.scroll_at_in(window, at, (0.0, 0.0), delta_y),
-        }
+        };
+        series_track::cursor(from, self.video_time(), at);
+        scrolled
     }
 
     /// [`Recorder::scroll_at_in`], logged as a wheel turn.
@@ -173,10 +188,13 @@ impl<'w> DebugRec<'w> {
         delta_y: f32,
     ) -> Result<(), String> {
         debug_log::pointer("wheel", window, at, origin, &format!("delta {delta_y}"));
-        match self {
+        let from = self.video_time();
+        let scrolled = match self {
             Self::Recording(rec) => rec.scroll_at_in(window, at, origin, delta_y),
             Self::Plain(plain) => plain.scroll_at_in(window, at, origin, delta_y),
-        }
+        };
+        series_track::cursor(from, self.video_time(), (at.0 + origin.0, at.1 + origin.1));
+        scrolled
     }
 
     /// [`Recorder::press_keys`], logged as a key chord.

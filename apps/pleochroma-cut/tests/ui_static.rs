@@ -732,13 +732,13 @@ fn callback_check_follows_bodies_bindings_and_forwarding() {
 /// its parts): a binding on the new name counts for the component's own callbacks.
 #[test]
 fn callback_check_follows_renamed_exports_and_imports() {
-    let kit = r#"
+    let kit = r"
 export component Card inherits Rectangle {
     callback shown();
     callback folded(bool);
     callback unseen();
 }
-"#;
+";
     let names = r#"export { Card as KitCard } from "card.slint";"#;
     let page = r#"
 import { KitCard as Panel, Other } from "names.slint";

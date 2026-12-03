@@ -50,7 +50,8 @@ pub(super) struct PreparedEval<'a> {
     /// The illumination an exit direction is judged against: the radiance the tracer lights
     /// the image with, relative to its ambient level (see `ExitLighting`).
     pub(super) lighting: ExitLighting<'a>,
-    /// The material name when `DIAG_FIRE_DEBUG` is set (the diagnostic lines print it),
+    /// The material name when `DIAG_FIRE_DEBUG` is a non-empty value other than `0` (the
+    /// diagnostic lines print it),
     /// `None` otherwise. Looked up once here, not once per pose.
     pub(super) diag_material: Option<String>,
     /// The material's principal frame when its absorption is pleochroic (`None` otherwise):
@@ -109,8 +110,8 @@ impl<'a> PreparedEval<'a> {
             n_f,
             n_c,
             lighting: ExitLighting::new(environment),
-            diag_material: std::env::var("DIAG_FIRE_DEBUG")
-                .is_ok()
+            diag_material: std::env::var_os("DIAG_FIRE_DEBUG")
+                .is_some_and(|value| !value.is_empty() && value != "0")
                 .then(|| material.name.clone()),
             principal: PrincipalFrame::for_pleochroic(material),
             modes: Modes::for_material(material, [nd, n_f, n_c]),

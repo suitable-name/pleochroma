@@ -62,6 +62,16 @@ export struct PhysicsAddOption {
     reason: string,
 }
 
+// One recipe of the last solve, in the list to choose from.
+export struct PhysicsFound {
+    // What it holds ("Cr (Chromium) + Fe (Iron)", or "Pure host").
+    label: string,
+    // Its distance from the picked color ("dE 12.4", with the Greek delta).
+    delta_text: string,
+    // It is the recipe in use.
+    current: bool,
+}
+
 // A treatment valid for the host (`selectable_treatments`).
 export struct PhysicsTreatment {
     id: string,
@@ -184,7 +194,23 @@ export global PhysicscolorModel {
     // dE above 2.0: shown in the warning color.
     in property <bool> match_warn: false;
     in property <bool> solving: false;
+    // Where the running solve is ("Solving... round 2 ..."), refreshed while it runs; empty
+    // when none runs.
+    in property <string> solve_progress: "";
+    // The running solve can be asked to stop with the closest recipe it has found.
+    in property <bool> can_stop: false;
+    // The recipes of the last solve when it found more than one: its answer first, then the
+    // other recipes that come about as close. Empty otherwise.
+    in property <[PhysicsFound]> found: [];
     in property <string> note_text: "";
+    // The search budget of a pick: an app setting, shown as text ("0" is no limit). Rust
+    // fills it when the dialog opens and reads it when a pick is solved.
+    in-out property <string> search_budget: "40000";
+    // Why the typed budget was not taken; empty when it was.
+    in property <string> search_budget_error: "";
+    // The most elements the search of a pick combines in one recipe (1 to 8): an app
+    // setting too, filled and read with the budget.
+    in-out property <int> search_max_elements: 3;
 
     // ---- undo ----
     in property <bool> can_undo: false;
@@ -250,6 +276,10 @@ export global PhysicscolorModel {
     callback total_changed(float);
     // Solve for this picked color (sRGB) on the worker; the latest request wins.
     callback pick_solve(color);
+    // End the running solve with the closest recipe it has found so far.
+    callback stop_solve();
+    // Make recipe `index` of `found` the recipe (one undo step).
+    callback choose_found(int);
     // The fantasy picker's result: fits the three legacy bands on a thread; the preset to select
     // arrives through `fantasy_idx` / `fantasy_serial`.
     callback fantasy_pick(color);

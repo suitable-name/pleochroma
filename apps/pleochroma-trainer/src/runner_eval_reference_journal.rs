@@ -102,7 +102,7 @@ pub(super) fn identity(
         environment_math: if job.execution.is_some() {
             pleochroma_ai::env::CUDA_ENVIRONMENT_MATH
         } else {
-            "cpu-env-v1"
+            super::super::runner::CPU_ENVIRONMENT_MATH
         },
         teacher_search: pleochroma_ai::env::TEACHER_SEARCH_RECOVERY_REVISION,
         noise_policy_math: super::POLICY_MATH,

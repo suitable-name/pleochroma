@@ -63,6 +63,7 @@ fn plan(state: &AppState) -> RunPlan {
             weight_tilt_brilliance: "",
             yield_weight: 0.0,
             tone: 0.0,
+            weight_lively: 0.0,
             vary_anchored: false,
             keep_girdle: true,
             keep_look: false,

@@ -255,8 +255,10 @@ impl AtrousDenoiser {
     /// Filters `inputs.color` into `output` in place. `output` is resized to
     /// `inputs.color.len()` if it does not already match.
     ///
-    /// Robustness guarantees: never panics, regardless of image size (including 0x0 and
-    /// 1x1), `spp` (including 0), or buffer contents. A non-finite color texel never
+    /// Robustness guarantees: never panics, regardless of the inputs: image size (including
+    /// 0x0 and 1x1), `spp` (including 0), or buffer contents. The guarantee covers the inputs
+    /// only: the parallel copy phases spawn their helper threads unchecked, so an operating
+    /// system that refuses a thread makes them panic. A non-finite color texel never
     /// reaches another pixel (see the module docs), so whenever the filter runs every
     /// output value is finite; the two paths that copy `color` verbatim -- the
     /// converged-taper identity short-circuit and the guide-buffer fallback below -- pass

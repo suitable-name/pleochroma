@@ -191,3 +191,23 @@ fn the_order_is_the_same_every_time() {
     // lands right after that; in the crown section Crown A waits for Crown B.
     assert_eq!(first, [2, 0, 3, 1, 5, 4]);
 }
+
+/// A center point tier has no depth of its own, so it never sets the stone's size: with no other
+/// explicit depth there is no sizing tier, and with a girdle on a scale value the girdle is it.
+#[test]
+fn a_center_point_tier_is_never_the_sizing_tier() {
+    let mut design = design(vec![
+        meeting("Crown Main", 34.5, MeetConstraint::MeetExisting),
+        meeting("Girdle", 90.0, MeetConstraint::MeetExisting),
+        pinned("Pavilion Main", -41.0),
+    ]);
+    assert_eq!(design.sizing_tier(), Some(2));
+    let id = design.tier_id_at(2).expect("tier must exist");
+    design
+        .tier_targets
+        .insert(id, crate::design::TierTarget::CenterPoint);
+    assert_eq!(design.sizing_tier(), None);
+
+    design.tiers[1].constraint = MeetConstraint::ScaleReference(1.0);
+    assert_eq!(design.sizing_tier(), Some(1));
+}

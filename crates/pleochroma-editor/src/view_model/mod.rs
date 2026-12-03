@@ -68,7 +68,8 @@ pub struct TierRow {
     /// The index list, full precision (see [`Self::angle_full`]).
     pub indices_full: String,
     /// `0` meet existing, `1` meet named, `2` scale reference, `3`/`4`/`5` a
-    /// depth/girdle-thickness/table-width target.
+    /// depth/girdle-thickness/table-width target (`4` and `5` with a text ending in `%` are a
+    /// share of the stone's width), `6` a center point (no text).
     pub constraint_kind: i32,
     /// The constraint's text (names, or a number).
     pub constraint_text: String,

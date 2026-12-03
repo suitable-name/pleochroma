@@ -270,6 +270,8 @@ fn register_window_callbacks(window: &CompareWindow, deps: &CompareDeps) {
     // The metrics strip's tilt average (the Retarget dialog's pane has no strip).
     model.on_tilt_requested(|| host::start_tilt(Surface::Window));
     model.on_tilt_cancelled(|| host::cancel_tilt(Surface::Window));
+    // "Rate the Pattern": traces both sides' rock stack on demand (never by itself).
+    model.on_pattern_requested(|| host::start_pattern(Surface::Window));
     // The window's "?" button: its own `HelpModel` instance hands the topic to the main window,
     // which owns the help window.
     let help_ui = deps.ui.clone();
@@ -571,6 +573,7 @@ pub(super) fn setup_entry_callbacks(ui: &MainWindow, deps: &CompareDeps) {
     model.on_close(host::close_embedded_session);
     model.on_tilt_requested(|| host::start_tilt(Surface::Embedded));
     model.on_tilt_cancelled(|| host::cancel_tilt(Surface::Embedded));
+    model.on_pattern_requested(|| host::start_pattern(Surface::Embedded));
     let reference_deps = deps.clone();
     model.on_reference_changed(move |index| {
         change_reference(&reference_deps, Surface::Embedded, index);

@@ -288,6 +288,8 @@ pub(super) const fn write_product_shot(ctx: &mut RenderContext, shot: &ProductSh
     ctx.camera_roll = shot.roll;
     ctx.distance = shot.distance;
     ctx.camera_pan = shot.pan;
+    // The shot's own layout, as the exports show it: no framing shift of the editor's picture.
+    ctx.frame_shift = 0.0;
     ctx.dirty = true;
 }
 

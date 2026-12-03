@@ -81,3 +81,11 @@ pub(in crate::gui::editor) fn setup_guide(
 pub(in crate::gui::editor) fn register_generated_guide(guide: Guide) -> Result<(), String> {
     runtime::register_generated(guide)
 }
+
+/// The guide with the id `id` as the app runs it, a generated one included, for the UI
+/// harness's recordings; not part of the app.
+#[cfg(feature = "ui-harness")]
+#[must_use]
+pub(in crate::gui::editor) fn harness_guide(id: &str) -> Option<Guide> {
+    runtime::guide(id)
+}

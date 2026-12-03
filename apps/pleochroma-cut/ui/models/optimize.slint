@@ -51,10 +51,10 @@ export struct OptimizeCandidateRow {
 
 export global OptimizeModel {
     // --- Objective ---
-    // The five presets, then "Custom".
+    // The seven presets, "Lively", then "Custom".
     in property <[string]> preset_labels: [];
-    // Position in `preset_labels`; the last entry shows the three weight boxes and the
-    // yield slider.
+    // Position in `preset_labels`; the last entry shows the three weight boxes, the
+    // yield slider and the Lively slider.
     in-out property <int> preset_index: 0;
     // One line saying what the chosen preset favours.
     in property <string> preset_description: "";
@@ -103,6 +103,12 @@ export global OptimizeModel {
     in property <[OptimizeCandidateRow]> candidate_rows: [];
     // The face-up colour of the starting stone and of the picked candidate.
     in property <OptimizeToneSwatches> tone_swatches;
+    // The line under the pattern rows of the picked candidate's figures; empty while the rows
+    // are not shown.
+    in property <string> result_note: "";
+    // The sentence of the "Explore Paths" offer after a run that found nothing or little; empty
+    // hides the offer box.
+    in property <string> paths_offer: "";
     // The picked candidate, or -1 for none (the starting stone).
     in-out property <int> selected_candidate: -1;
     // How many starting arrangements the search tries, as typed (1 to 32).
@@ -122,6 +128,8 @@ export global OptimizeModel {
     callback settings_edited();
     // A row of the candidate list was clicked; -1 is the starting stone.
     callback select_candidate(int);
+    // The "Explore Paths" offer was clicked: open Paths on the same design.
+    callback explore_paths_clicked();
 
     // Whether a setting the Simple interface hides is not at its default, so the tab can say
     // "Some advanced settings are in use." Arguments, in order: "Vary anchored tiers" ticked,

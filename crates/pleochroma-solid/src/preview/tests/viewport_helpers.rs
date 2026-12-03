@@ -475,6 +475,17 @@ fn a_pinned_design_plans_without_the_solver_and_a_free_tier_does_not() {
     assert!(view::plans_without_solver(&design));
     design.tiers[3].constraint = MeetConstraint::MeetExisting;
     assert!(!view::plans_without_solver(&design));
+
+    // A tier target keeps the tier at its `ScaleReference(0.0)` placeholder: it needs a solve.
+    let mut targeted = pin_design();
+    let id = targeted.tier_id_at(2).expect("tier 2 exists");
+    targeted.tiers[2].constraint = MeetConstraint::ScaleReference(0.0);
+    targeted
+        .tier_targets
+        .insert(id, pleochroma_cut_core::design::TierTarget::DepthMm(2.2));
+    assert!(!view::plans_without_solver(&targeted));
+    targeted.tier_targets.clear();
+    assert!(view::plans_without_solver(&targeted));
 }
 
 #[test]

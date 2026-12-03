@@ -78,9 +78,11 @@ or an Apply Optimize Result.
 - **Mast**: the solved distance of a facet's plane from the center, along
   its own normal — this is the number a real cutting machine's mast gauge
   would read. It is always a solver *output*, never something you type in.
-- **Anchor**: a tier whose scale is stated directly rather than derived from
-  meeting other facets. Every block (crown, pavilion, girdle) needs at
-  least one anchor, or its overall size has nothing to be measured against.
+- **Anchor**: a tier whose depth is fixed without reference to other facets:
+  a **Center Point** (the facets meet in one point on the stone's axis) or a
+  stated depth (an exact scale value, a depth, a girdle thickness or a table
+  width). Every block (crown, pavilion, girdle) needs at least one anchor, or
+  its overall size has nothing to be measured against.
 
 ## Loading a Design from the Catalog
 
@@ -205,7 +207,7 @@ left, a row reads:
 | **Code** | The tier's label on the cutting sheet (Chapter 11): P1, P2, ... for pavilion tiers, G1, ... for girdle tiers, C1, C2, ... for crown tiers, T for the table and Culet for the culet. The codes are numbered separately for each letter, in the order the tiers are cut, so the numbers do not have to follow the order of the rows; a concave tier carries on the count of its side. The letter is the block this tier's angle actually classifies into: Crown, Pavilion, or Girdle, regardless of what you meant it to be (see "Anchors and Blocks" below). At exactly 0 degrees the code is a button: click it to flip the facet to the other block. Hover for the full block name. |
 | **Angle** | An editable cell: the facet's cutting angle, in degrees off the girdle plane, always shown as a plain positive number. Which side of the girdle the facet is on is not in the number: the letter of the code says it (a pavilion facet sits below the girdle, a crown facet above it), and a tier keeps its side when you edit its angle. Only the files keep the older convention of a negative angle for the pavilion (Chapters 4 and 11). A single click on this cell selects the row, like clicking anywhere else in it; double-click it (or press F2 on the selected row) to edit the value in place. See Chapter 4. |
 | **Index positions** | The index position(s) the tier occupies, in full; a long list wraps to a second line. This part stretches with the width of the side panel. |
-| **Detail line** | A small line under the index positions: the tier's name when it has one that differs from its code, then what the tier's constraint is: "scale" and the value for an exact scale value, "meets" and the names for named facets, the depth, girdle or table figure in mm for a depth target, "meet point" for an unspecified vertex, or "Concave tool" for a concave tier. When the tier's orbit is incomplete the line also gives the count, such as "6/8 orbit" (see "Orbits" below); a complete orbit is not listed. A detached tier says "detached". |
+| **Detail line** | A small line under the index positions: the tier's name when it has one that differs from its code, then what the tier's constraint is: "scale" and the value for an exact scale value, "meets" and the names for named facets, "center point" for a center point, the depth, girdle or table figure for a target (in mm, or as "girdle 2%" and "table 55%" for a share of the stone's width), "meet point" for an unspecified vertex, or "Concave tool" for a concave tier. When the tier's orbit is incomplete the line also gives the count, such as "6/8 orbit" (see "Orbits" below); a complete orbit is not listed. A detached tier says "detached". |
 | **Marks** | At the right end, a margin mark for a tier that has one (a pavilion tier; a crown tier gets an estimate, Chapter 6): how far its angle sits above the design's critical angle, in green (for example "+15.6°"), in amber with "thin" in front when it is small, and in red with "window" in front (for example "window -0.5°") when the facet would let light leak. See Chapter 6. A frost icon marks a frosted tier, a link icon marks an angle that follows another tier, and the last mark is the state mark: a green tick when the tier is solved and clear, an amber triangle when it needs a look ("Not solved yet", "Needs an anchor", or its own manufacturability warning). Hover a mark to read it. |
 | **"..." menu** | A button at the very end of the row, labeled "Actions for Tier N" to a screen reader. Right-clicking the row opens the same menu. It holds the row's actions, described below. |
 
@@ -245,7 +247,9 @@ one-time card explains why the solver needs one before Add Anchor even
 does anything: relative "this meets that" statements fix a block's shape
 but never its size, so one tier per block has to state a real, authored
 depth. Click **Got It** to dismiss it, or tick **Don't Show Again** to
-stop it appearing for good — that choice is remembered across sessions.
+stop it appearing for good — that choice is remembered across sessions. The
+card also names **Center Point**, the choice for a crown or pavilion that needs
+no number (Chapter 4).
 
 A tier whose solve method is trusted (see below) also offers **Pin** in
 its "..." menu, the mirror image of Adopt (Chapter 8): click it to freeze that
@@ -285,7 +289,7 @@ method. The filter box matches it too. The exact label is one of:
 
 | Label | Meaning | Trust it? |
 |---|---|---|
-| **Scale reference** | An anchor tier (Meets: Exact Scale Value) — the mast is exactly the number you typed, not derived. | Yes |
+| **Scale reference** | An anchor tier (Meets: Exact Scale Value, or a depth, girdle or table target) — the mast is exactly the number you typed, not derived. | Yes |
 | **Dependency order** | A real meet vertex, settled directly in the solver's first pass. | Yes |
 | **Joint group** | A real meet vertex from a mutually-dependent group the solver had to settle together rather than in strict order. | Yes |
 | **Least-squares est.** | No usable meet-vertex candidate; this is a per-block estimate, not real solved geometry. | No — treat the design as not actually finished |
@@ -329,9 +333,10 @@ values, and the tier's whole symmetric orbit tints in both the Solid
 viewport and the Diagram view. Selecting a tier one way always shows up
 everywhere else.
 
-If you were mid-edit on an unsaved tier draft when the selection moves, the
-inspector does not silently throw your draft away — see "Losing an
-Unsaved Draft" in Chapter 4.
+If the tier form holds a change when the selection moves, the change is
+applied to its tier first and the form then shows the tier you picked. A new
+tier's draft, or a change the design cannot take, is never thrown away
+silently — see "Losing an Unsaved Draft" in Chapter 4.
 
 Orbiting the 3D view (dragging to rotate the stone) does not select the facet
 under the cursor on release; only a click that barely moved between press and
@@ -359,7 +364,7 @@ index.
   from a real `.asc` file starts with *every* tier pinned to its exact
   original mast, so the geometry reproduces the source file precisely.
 - A **free** tier is one whose constraint is **Unspecified Vertex** or
-  **Named Facet(s)** — its depth is derived by the solver from where its
+  **Named Facet(s)** (or a **Center Point** that follows from its meets) — its depth is derived by the solver from where its
   plane actually meets its neighbours.
 
 This distinction matters for two later chapters: Optimize (Chapter 8) can
@@ -370,10 +375,14 @@ one with **Adopt** when you want to let the solver (or Optimize) move it.
 ### Anchors and Blocks
 
 Each of the three blocks — crown, pavilion, girdle — needs **at least one**
-tier of kind **Exact Scale Value** in it. Meet-point geometry alone can
+anchor in it. For the girdle that is a tier of kind **Exact Scale Value**. For
+a crown or a pavilion it is a tier set to **Center Point** (no number
+needed), or a tier that states a depth (an Exact Scale Value, a Cut to Depth,
+a girdle thickness or a table width). Meet-point geometry alone can
 never fix a whole block's overall size, because shifting every facet in a
 block along its own axis by the same amount preserves every internal meet
-point — something has to state the real-world size directly. If a block
+point — something has to place the block. With Center Point the program
+places it, and where it places it changes nothing about the stone. If a block
 has no such anchor, Solve fails with a message naming exactly which
 block(s) are missing one; see Chapter 5. Every tier the app puts in that
 missing block also grows a row-level **Add Anchor** button (see "Reading

@@ -99,6 +99,12 @@ pub struct Camera {
 impl Camera {
     /// Builds an orbit camera from yaw and pitch in radians, distance in scene units and
     /// vertical field of view in degrees.
+    ///
+    /// `distance` must be finite and positive and `fov_deg` finite and inside `(0, 180)`: the
+    /// constructor does not check them, and a zero or non-finite distance makes the basis `NaN`.
+    /// Scenes from the network are rejected before they get here
+    /// (`pleochroma-net` `scene/validate.rs`), and the interactive orbit controls clamp the
+    /// distance.
     #[must_use]
     pub fn new(yaw: f32, pitch: f32, distance: f32, fov_deg: f32) -> Self {
         let cos_p = pitch.cos();

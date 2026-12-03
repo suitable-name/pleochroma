@@ -6,27 +6,9 @@ use cudarc::{
 };
 use std::sync::{Arc, Mutex};
 
-// Mirrors gpu_solid/normalize.rs pow2_scale_norm, including subnormal inputs.
-fn arrangement_scale(value: f64) -> f64 {
-    const MANTISSA: u64 = (1 << 52) - 1;
-    if !(value.is_finite() && value > 0.0) {
-        return 1.0;
-    }
-    let raw = value.to_bits();
-    let (bits, lift) = if raw >> 52 == 0 {
-        ((value * 18_446_744_073_709_551_616.0).to_bits(), 64_i64)
-    } else {
-        (raw, 0_i64)
-    };
-    let biased = i64::from(u16::try_from(bits >> 52).unwrap_or(1023));
-    let mantissa = f64::from_bits((bits & MANTISSA) | (1023_u64 << 52));
-    let mut exponent = biased - 1023 - lift;
-    if mantissa >= std::f64::consts::SQRT_2 {
-        exponent += 1;
-    }
-    let biased_out = u64::try_from((exponent + 1023).clamp(1, 2046)).unwrap_or(1023);
-    f64::from_bits(biased_out << 52)
-}
+// The arrangement proof's scaling must stay bit-identical to the solid path, so both call the
+// one implementation in `gpu_solid::normalize`.
+use crate::gpu_solid::pow2_scale_norm as arrangement_scale;
 
 pub(super) enum ArrangementOutcome {
     Refuted,

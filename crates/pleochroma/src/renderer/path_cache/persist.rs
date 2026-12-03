@@ -27,7 +27,8 @@ use std::{
 
 #[cfg(all(feature = "path-cache-disk", feature = "beam"))]
 use super::compress::{
-    ZSTD_LEVEL, compression_code, compression_from_code, shuffle_words, unshuffle_words,
+    ZSTD_LEVEL, compression_code, compression_from_code, decompress_payload, shuffle_words,
+    unshuffle_words,
 };
 use super::{
     compress::file_extension,
@@ -49,8 +50,8 @@ pub const BEAM_CHUNK_MAGIC: [u8; 8] = *b"PCBEAM1\0";
 #[cfg(all(feature = "path-cache-disk", feature = "beam"))]
 pub const BEAM_CHUNK_HEADER_LEN: usize = 48;
 
-/// Largest uncompressed beam chunk a header may claim (guards the decoder's allocation, which the
-/// compression libraries make up front from the claimed size).
+/// Largest uncompressed beam chunk a header may claim. The decoder also refuses a claim the
+/// payload cannot hold, as the tile decoder does.
 #[cfg(all(feature = "path-cache-disk", feature = "beam"))]
 pub const MAX_BEAM_CHUNK_BYTES: u64 = 1 << 31;
 
@@ -179,16 +180,7 @@ pub fn decode_beam_chunk(bytes: &[u8], beam_version: u32) -> Result<BeamChunk, C
     if payload.len() > payload_len {
         return Err(ChunkError::BadLength);
     }
-    let shuffled = match compression {
-        CacheCompression::None => payload.to_vec(),
-        CacheCompression::Zstd => zstd::bulk::decompress(payload, uncompressed_len)
-            .map_err(|error| ChunkError::Codec(error.to_string()))?,
-        CacheCompression::Lz4 => lz4_flex::block::decompress(payload, uncompressed_len)
-            .map_err(|error| ChunkError::Codec(error.to_string()))?,
-    };
-    if shuffled.len() != uncompressed_len {
-        return Err(ChunkError::BadLength);
-    }
+    let shuffled = decompress_payload(compression, payload, uncompressed_len)?;
     let words = unshuffle_words(&shuffled);
     let actual = crc32fast::hash(&beam_words_le_bytes(&words));
     let expected = u32_at(32);

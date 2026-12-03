@@ -356,6 +356,58 @@ export component TrialsView inherits Rectangle {
                         }
                     }
                 }
+                // The figures of the picked trial: value and change against the Baseline (a trial of a
+                // Paths run: against the run's base design). Any trial without pattern figures says so
+                // and offers to measure them; nothing is measured until that link is pressed.
+                if TrialsModel.selected_figures.length > 0 || TrialsModel.pattern_missing: VerticalLayout {
+                    spacing: 1px;
+                    HorizontalLayout {
+                        height: 14px;
+                        Rectangle { horizontal-stretch: 1; }
+                        Text { width: 64px; text: "VALUE"; font-size: 9px; font-weight: 700; color: Theme.text-muted; horizontal-alignment: right; vertical-alignment: center; }
+                        Text { width: 84px; text: "VS BASELINE"; font-size: 9px; font-weight: 700; color: Theme.text-muted; horizontal-alignment: right; vertical-alignment: center; }
+                    }
+                    for group in TrialsModel.selected_figures: VerticalLayout {
+                        spacing: 1px;
+                        Text { height: 18px; text: group.title.to-uppercase(); font-size: 9px; font-weight: 700; color: Theme.text-muted; vertical-alignment: bottom; overflow: elide; accessible-role: AccessibleRole.text; }
+                        for line in group.rows: Rectangle {
+                            height: 17px;
+                            accessible-role: AccessibleRole.list-item;
+                            accessible-label: group.title + ": " + line.label + " " + line.value + (line.change != "" ? ", change " + line.change : "");
+                            Tooltip { text: @markdown("\{line.tooltip}"); }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text { horizontal-stretch: 1; min-width: 0px; text: line.label; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; overflow: elide; }
+                                Text { width: 64px; text: line.value; font-size: 11px; font-weight: 700; color: Theme.text-primary; horizontal-alignment: right; vertical-alignment: center; }
+                                Text {
+                                    width: 84px;
+                                    text: line.change;
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: line.tone == 1 ? Theme.success : (line.tone == 2 ? Theme.danger : Theme.text-muted);
+                                    horizontal-alignment: right;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+                    if TrialsModel.pattern_missing: VerticalLayout {
+                        spacing: 1px;
+                        Text { height: 18px; text: "PATTERN, CENTER (GRADING TRAY)"; font-size: 9px; font-weight: 700; color: Theme.text-muted; vertical-alignment: bottom; overflow: elide; accessible-role: AccessibleRole.text; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            height: 22px;
+                            Text { text: "Pattern not measured."; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; }
+                            R3Link {
+                                text: TrialsModel.pattern_measuring ? "Measuring…" : "Measure the Pattern";
+                                hint: "Trace this trial's design rocked by up to 6° under the grading tray, about as long as one pattern rating (a few seconds), and show its pattern figures here. It never starts by itself.";
+                                enabled: root.usable && !TrialsModel.pattern_measuring;
+                                clicked => { TrialsModel.measure_pattern(); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                    }
+                }
                 HorizontalLayout {
                     spacing: 6px;
                     height: 30px;

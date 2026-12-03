@@ -148,6 +148,7 @@ fn capture_material(ctx: &RenderContext) -> Restore {
 fn capture_camera(ctx: &RenderContext) -> Restore {
     let (yaw, pitch, roll) = (ctx.yaw, ctx.pitch, ctx.camera_roll);
     let pan = ctx.camera_pan;
+    let shift = ctx.frame_shift;
     let distance = ctx.distance;
     let pose = ctx.stone_pose;
     let bounces = ctx.max_bounces;
@@ -157,6 +158,7 @@ fn capture_camera(ctx: &RenderContext) -> Restore {
         ctx.pitch = pitch;
         ctx.camera_roll = roll;
         ctx.camera_pan = pan;
+        ctx.frame_shift = shift;
         ctx.distance = distance;
         ctx.stone_pose = pose;
         ctx.max_bounces = bounces;

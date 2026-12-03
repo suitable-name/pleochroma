@@ -784,11 +784,22 @@ fn one_imitation_round_labels_states_and_trains_on_them() {
         ("cosine", metrics.cosine),
         ("gain_loss", metrics.gain_loss),
         ("grad_norm", metrics.grad_norm),
+        ("zero_loss", metrics.zero_loss),
+        ("zero_sens", metrics.zero_sens),
+        ("zero_action", metrics.zero_action),
+        ("zero_gain", metrics.zero_gain),
     ] {
         assert!(value.is_finite(), "{name} = {value}");
     }
     assert!(
         metrics.updates > 0 && metrics.labelled_tiers > 0,
+        "{metrics:?}"
+    );
+    // The batch carries real labels, so the zero prediction cannot be lossless: both the raw
+    // per-entry baseline and the composed zero-baseline total are strictly positive. A
+    // collapsed run would report its trained loss exactly at that total.
+    assert!(
+        metrics.zero_sens > 0.0 && metrics.zero_loss > 0.0,
         "{metrics:?}"
     );
     assert_eq!(report.train, TrainingMetrics::default());

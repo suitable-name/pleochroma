@@ -590,3 +590,82 @@ fn timing_resolve_dirty_on_crackotto_step_103_tier() {
              (DEFAULT_PREVIEW_BUDGET = {DEFAULT_PREVIEW_BUDGET:?})"
     );
 }
+
+/// The Rich Teaching Design (four `ScaleReference` tiers) with a 6.5 mm girdle diameter.
+fn rich_teaching_design() -> Design {
+    let spec = pleochroma_cut_core::templates::TEMPLATES
+        .iter()
+        .find(|spec| spec.name == "Rich Teaching Design")
+        .expect("the Rich Teaching Design template exists");
+    let mut design = Design::new(spec.preform.clone(), spec.schedule_meta(), spec.tiers());
+    design.girdle_diameter_mm = Some(6.5);
+    design
+}
+
+/// Authors a target the way the editor does: the tier holds the `ScaleReference(0.0)`
+/// placeholder and `tier_targets` gets the entry.
+fn author_target_as_the_editor_does(
+    design: &mut Design,
+    tier: usize,
+    target: pleochroma_cut_core::design::TierTarget,
+) {
+    let id = design.tier_id_at(tier).expect("tier must exist");
+    design.tiers[tier].constraint = MeetConstraint::ScaleReference(0.0);
+    design.tier_targets.insert(id, target);
+}
+
+#[test]
+fn a_pinned_design_with_a_tier_target_is_solved_not_read_off() {
+    let mut design = rich_teaching_design();
+    assert_eq!(design.tiers[0].name, "Pavilion Main");
+    // Without a target the fast path stays.
+    let untargeted = plan_preview(
+        &design,
+        None,
+        &BTreeSet::new(),
+        DEFAULT_PREVIEW_BUDGET,
+        &PanicSolver,
+        &ZeroClock,
+        None,
+    );
+    assert_eq!(untargeted.freshness, Freshness::Pinned);
+    assert!(is_pinned(&design));
+
+    author_target_as_the_editor_does(
+        &mut design,
+        0,
+        pleochroma_cut_core::design::TierTarget::DepthMm(2.2),
+    );
+    assert!(
+        !is_pinned(&design),
+        "a target keeps the design off the fast path"
+    );
+    let plan = plan_preview(
+        &design,
+        None,
+        &BTreeSet::new(),
+        DEFAULT_PREVIEW_BUDGET,
+        &RealSolver,
+        &ZeroClock,
+        None,
+    );
+    assert_ne!(plan.freshness, Freshness::Pinned);
+    let expected: Vec<f64> = design
+        .solve()
+        .expect("the targeted design solves")
+        .iter()
+        .map(|tier| tier.mast)
+        .collect();
+    let masts: Vec<f64> = plan
+        .solved
+        .expect("a solved plan")
+        .iter()
+        .map(|tier| tier.mast)
+        .collect();
+    assert_eq!(masts, expected);
+    assert!(
+        masts[0] > 0.1,
+        "the target tier is resolved, not the 0.0 placeholder: {}",
+        masts[0]
+    );
+}

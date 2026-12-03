@@ -67,6 +67,11 @@ impl VertexAccumulator {
 /// [`normals_coincide`] (the rule the `.asc` plane builder uses, which holds for
 /// `f32`-normalised inputs widened to `f64`) and their offsets differ by less
 /// than `1e-9`.
+///
+/// The threshold only separates exact repeats from everything else. It runs before the
+/// offsets are divided by `pow2_scale_norm`, so it is an absolute bound on the raw
+/// offsets; planes that are merely close are merged afterwards, at normalised scale,
+/// by [`merge_near_parallel`].
 pub(super) fn dedup_planes(planes: &[(DVec3, f64)]) -> Vec<(DVec3, f64)> {
     let mut out: Vec<(DVec3, f64)> = Vec::with_capacity(planes.len());
     for &(n, m) in planes {

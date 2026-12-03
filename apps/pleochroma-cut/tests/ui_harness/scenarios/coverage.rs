@@ -56,6 +56,7 @@ mod states_gaps_editor;
 mod states_gaps_planner;
 mod states_gaps_sweep;
 mod states_more;
+mod states_paths;
 mod states_physics;
 mod states_popups;
 mod states_radv;
@@ -87,6 +88,7 @@ pub fn pieces() -> Vec<Piece> {
     all.extend(windows_reach::pieces());
     all.extend(states_gaps_planner::pieces());
     all.extend(states_gaps_sweep::pieces());
+    all.extend(states_paths::pieces());
     all.extend(reach_presses::pieces());
     all.extend(invoke_pieces());
     all

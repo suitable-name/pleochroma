@@ -352,7 +352,10 @@ Click **Trials** at the top of the History tab.
   (Chapter 21), applying an Optimize candidate and applying a Retarget (Chapter 8,
   Chapter 6) each add a trial. Before an Optimize or a Retarget is applied, the design
   as it was is recorded too, as **Before Optimize** or **Before Retarget**, so the
-  way back is one click. **Accept** in Tune (Chapter 8) adds a trial.
+  way back is one click. **Accept** in Tune (Chapter 8) adds a trial. Applying a path
+  of Design Paths (Chapter 31) records the design as it was, as **Before Design
+  Paths**, and the new design, as **Design Path**; **Keep as Trial** in a card's
+  menu keeps the path without applying it.
 - **Record Every Change**, a check box (off by default), adds a trial for every
   change you make, at most one per second. Undo, Redo and going to a step in the Steps
   view never add one.
@@ -364,7 +367,8 @@ The list holds up to 50 trials; when it is full the oldest trial that is not sta
 The top row is the **Baseline**, marked "The Baseline: the figures every trial is read
 against." Each trial then has a two-line row: its number, an automatic label that says
 what changed (for example "P1 40.75 -> 41.25"), its **Origin** (Manual, Sweep,
-Two-Tier Sweep, Optimize Candidate, Before Optimize, Before Retarget or Tune), your
+Two-Tier Sweep, Optimize Candidate, Before Optimize, Before Retarget, Tune, Design
+Path or Before Design Paths), your
 **Note** and the figures. The figures are colored against the Baseline by the same rule as
 the strip: green better, red worse, gray within the noise threshold. The best figure in
 each column has an outline. A trial scored in another material shows its figures gray
@@ -386,6 +390,22 @@ was. Then use the buttons under the table:
   (see "Saving a Variant" above), not the design as it is now.
 - **Delete** removes the trial from the list; the design is not changed.
 - **Star** keeps a trial when the list is full. The **Note** field takes a short remark.
+
+**The figures of one trial.** Under the Note field the detail of the selected trial shows
+its figures as value and change against the Baseline, in groups:
+
+- **Table up**: Scintillation.
+- **Tilt average, all tilts to ±90°**: brilliance, windowing and extinction, when the trial
+  carries tilt averages. A trial's tilt figures are the ones Optimize scores with, so this
+  caption does not follow the Tilt Average Range preference. A **Design Path** or **Before
+  Design Paths** trial has its tilt figures from the Paths run instead, so its group is
+  headed "Rated tilt, to ±30°" (or the range of that run) and its changes are against the
+  design the run started from, which was rated over the same range.
+- **Pattern, center (grading tray)**: Viewer's reflection, Static area, Light mix and the
+  Contrast of the face. A Design Path or Before Design Paths trial has these from the run.
+  Any other trial says "Pattern not measured." with the link **Measure the Pattern**, which
+  measures that one trial, and the Baseline's design, on request (a few seconds; the link
+  reads "Measuring…" meanwhile). With no Baseline design the values show without a change.
 
 ### Trials Live Only for the Session
 

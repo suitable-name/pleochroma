@@ -1,0 +1,212 @@
+name: Publish Crates
+
+# Publishes the workspace's packages to crates.io when a release is published, from the
+# release's tag, beside the macOS and worker builds.
+#
+# Which packages: every member of the workspace (`[workspace] members` in Cargo.toml) that may
+# be published, except `pleochroma-mobile-android`. A member with `publish = false` (such as
+# `pleochroma-converter`) is left out, and so is every package outside the workspace
+# (`apps/pleochroma-trainer`, `crates/pleochroma-ai`), which `cargo metadata` does not list.
+# The list is read from the manifests on each run, so a new member needs no change here.
+#
+# One `cargo publish` takes them all: Cargo packages and builds every package first (the
+# "verify" step, with two jobs, which the hosted runners' memory has room for), then uploads
+# them in dependency order and waits for each to appear in the crates.io index before the
+# packages that need it. A package whose version is on crates.io already is skipped, so a run
+# that stopped half way (a rate limit, a network error) is finished by starting this workflow
+# again by hand for the same release.
+#
+# The token: the repository secret CARGO_REGISTRY_TOKEN, a crates.io API token with the
+# publish-update scope (and publish-new for a package that is not on crates.io yet).
+#
+# By hand: `release_tag` publishes an existing release (empty selects the latest published
+# release). `dry_run` packages and builds every package of the branch the run was started on
+# without uploading anything, to check a coming release; it needs no token and no release.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag; empty selects the latest published release'
+        type: string
+        default: ''
+      dry_run:
+        description: 'Only package and build the run branch packages, upload nothing'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Two runs never upload at the same time; a second waits for the first.
+concurrency:
+  group: publish-crates
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: ${{ inputs.dry_run && 'Package and build (dry run)' || 'Publish to crates.io' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+      SLINT_NO_QT: '1'
+      RUSTC_WRAPPER: ''
+      RUSTC_WORKSPACE_WRAPPER: ''
+      CARGO_INCREMENTAL: '0'
+      # The verify step builds in the dev profile. Without debug info its target folder and the
+      # largest compiler process (the desktop app's Slint UI) stay well inside the runner's disk
+      # and memory. It changes nothing in the uploaded packages.
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      # How long Cargo waits for an uploaded package to appear in the index before it uploads
+      # the packages that depend on it (Cargo's default is 60 seconds).
+      CARGO_PUBLISH_TIMEOUT: '600'
+    steps:
+      - name: Find the release
+        id: release
+        if: env.DRY_RUN == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: |
+          tag="$RELEASE_TAG"
+          if [ -z "$tag" ]; then
+            tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          fi
+          if [ -z "$tag" ]; then echo "No published release found." >&2; exit 1; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Release: $tag"
+
+      # Before hours of building: an upload without a token would fail at the very end.
+      - name: Check the crates.io token
+        if: env.DRY_RUN == ''
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "No crates.io token: add the repository secret CARGO_REGISTRY_TOKEN." >&2
+            exit 1
+          fi
+
+      # A release publishes its tag; a dry run checks the commit the run was started on.
+      - name: Check out the source
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ steps.release.outputs.tag || github.sha }}
+          persist-credentials: false
+
+      # The runner's preinstalled Android SDK, .NET and GHC are not needed here; removing them
+      # gives the build of all the packages room on the disk.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h /
+
+      - name: Install the build libraries
+        run: |
+          sudo apt-get update
+          # The desktop app's and the coordinator's windows (Slint: fontconfig, xkbcommon,
+          # Wayland) and device enumeration (udev), as in the worker's Linux build.
+          sudo apt-get install -y pkg-config libfontconfig1-dev libudev-dev libxkbcommon-dev \
+            libwayland-dev clang
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo -V
+
+      # The packages to publish, from the workspace's manifests, without the ones whose version
+      # is on crates.io already (read from the crates.io index). A dry run takes them all: Cargo
+      # only warns about a version that exists.
+      - name: Choose the packages
+        id: pick
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          cargo metadata --no-deps --format-version 1 > "$RUNNER_TEMP/metadata.json"
+          python3 - "$RUNNER_TEMP/metadata.json" <<'PY'
+          import json, os, sys, urllib.error, urllib.request
+
+          SKIPPED = {"pleochroma-mobile-android"}
+          dry_run = os.environ.get("DRY_RUN") == "1"
+          tag = os.environ.get("RELEASE_TAG", "")
+
+          def index_path(name):
+              name = name.lower()
+              if len(name) <= 2:
+                  return f"{len(name)}/{name}"
+              if len(name) == 3:
+                  return f"3/{name[0]}/{name}"
+              return f"{name[:2]}/{name[2:4]}/{name}"
+
+          def published_versions(name):
+              request = urllib.request.Request(
+                  f"https://index.crates.io/{index_path(name)}",
+                  headers={"User-Agent": "publish-crates-workflow (GitHub Actions)"},
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      lines = response.read().decode("utf-8").splitlines()
+              except urllib.error.HTTPError as error:
+                  if error.code == 404:
+                      return set()
+                  raise
+              return {json.loads(line)["vers"] for line in lines if line.strip()}
+
+          with open(sys.argv[1], encoding="utf-8") as file:
+              metadata = json.load(file)
+          members = set(metadata["workspace_members"])
+
+          chosen, rows, wrong = [], [], []
+          for package in sorted(metadata["packages"], key=lambda p: p["name"]):
+              if package["id"] not in members:
+                  continue
+              name, version = package["name"], package["version"]
+              registries = package.get("publish")
+              if name in SKIPPED:
+                  rows.append((name, version, "left out (Android app)"))
+              elif registries is not None and "crates-io" not in registries:
+                  rows.append((name, version, "left out (publish = false)"))
+              elif dry_run:
+                  chosen.append(name)
+                  rows.append((name, version, "packaged and built"))
+              elif version != tag.removeprefix("v"):
+                  wrong.append(f"{name} {version}")
+                  rows.append((name, version, f"version does not match {tag}"))
+              elif version in published_versions(name):
+                  rows.append((name, version, "on crates.io already"))
+              else:
+                  chosen.append(name)
+                  rows.append((name, version, "to publish"))
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              title = "Dry run" if dry_run else f"Release {tag}"
+              summary.write(f"### {title}\n\n| Package | Version | |\n|---|---|---|\n")
+              for name, version, state in rows:
+                  summary.write(f"| `{name}` | {version} | {state} |\n")
+          for name, version, state in rows:
+              print(f"{name:32} {version:10} {state}")
+
+          if wrong:
+              print(f"Release {tag} does not match the version of: {', '.join(wrong)}.", file=sys.stderr)
+              sys.exit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"packages={' '.join(chosen)}\n")
+          if not chosen:
+              print("Nothing to publish: every package of this release is on crates.io.")
+          PY
+
+      - name: Publish (cargo publish, two jobs)
+        if: steps.pick.outputs.packages != ''
+        env:
+          PACKAGES: ${{ steps.pick.outputs.packages }}
+          CARGO_REGISTRY_TOKEN: ${{ !inputs.dry_run && secrets.CARGO_REGISTRY_TOKEN || '' }}
+        run: |
+          args=()
+          for package in $PACKAGES; do args+=(--package "$package"); done
+          if [ -n "$DRY_RUN" ]; then args+=(--dry-run); fi
+          cargo publish --jobs 2 "${args[@]}"
+          df -h /

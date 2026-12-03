@@ -316,6 +316,10 @@ export component ReferencePage inherits Rectangle {
     // tests/narrow_breakpoints.rs keeps both at 760 px.
     property <bool> mid: root.width >= 760px;
     property <int> selected: MaterialReferenceModel.selected;
+    // A row is chosen, and the chosen row is one of the user's own materials (tagged "Mine"):
+    // the footer then offers Edit Material... where the other rows offer Duplicate as Custom...
+    property <bool> has_selection: MaterialReferenceModel.selected >= 0 && MaterialReferenceModel.selected < MaterialReferenceModel.rows.length;
+    property <bool> selected_is_mine: root.has_selection && MaterialReferenceModel.rows[MaterialReferenceModel.selected].tag == "Mine";
     property <length> row_h: 30px;
 
     // Keeps the chosen row inside the visible part of the list.
@@ -473,38 +477,63 @@ export component ReferencePage inherits Rectangle {
                 }
             }
 
-            // Footer: the status line and the three actions.
-            HorizontalLayout {
-                height: 40px;
-                spacing: 8px;
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    alignment: center;
-                    // Wraps instead of being cut at 640 px.
-                    WrapText {
-                        text: MaterialReferenceModel.footer;
-                        font-size: 11px;
-                        ink: Theme.text-muted;
+            // Footer: the status line and the four actions (Copy Table, Preview As, Edit
+            // Material or Duplicate as Custom, Open Details). From the `wide` width on the status
+            // line shares one row with the actions; below it the line has a row of its own above
+            // them, at the full width, because beside four buttons it would be left too narrow
+            // and its wrapped text would run out of the window.
+            VerticalLayout {
+                vertical-stretch: 0;
+                spacing: 4px;
+                if !root.wide: WrapText {
+                    text: MaterialReferenceModel.footer;
+                    font-size: 11px;
+                    ink: Theme.text-muted;
+                }
+                HorizontalLayout {
+                    height: 40px;
+                    spacing: 8px;
+                    if root.wide: VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        WrapText {
+                            text: MaterialReferenceModel.footer;
+                            font-size: 11px;
+                            ink: Theme.text-muted;
+                        }
                     }
-                }
-                KitButton {
-                    text: "Copy Table";
-                    icon: KitIcons.copy;
-                    hint: "Copy the visible rows as tab-separated text, with a heading row.";
-                    clicked => { MaterialReferenceModel.copy_table(); }
-                }
-                KitButton {
-                    text: "Preview As";
-                    enabled: MaterialReferenceModel.selected >= 0 && MaterialReferenceModel.selected < MaterialReferenceModel.rows.length;
-                    hint: "Show the open design in the chosen material, for viewing only. The design is not changed.";
-                    clicked => { MaterialReferenceModel.preview_as(MaterialReferenceModel.rows[MaterialReferenceModel.selected].name); }
-                }
-                KitButton {
-                    text: "Open Details";
-                    kind: 1;
-                    enabled: MaterialReferenceModel.selected >= 0 && MaterialReferenceModel.selected < MaterialReferenceModel.rows.length;
-                    hint: "Open the chosen material's curves, spectra, colors and gem data.";
-                    clicked => { MaterialReferenceModel.row_opened(MaterialReferenceModel.selected); }
+                    if !root.wide: Rectangle { horizontal-stretch: 1; }
+                    KitButton {
+                        text: "Copy Table";
+                        icon: KitIcons.copy;
+                        hint: "Copy the visible rows as tab-separated text, with a heading row.";
+                        clicked => { MaterialReferenceModel.copy_table(); }
+                    }
+                    KitButton {
+                        text: "Preview As";
+                        enabled: MaterialReferenceModel.selected >= 0 && MaterialReferenceModel.selected < MaterialReferenceModel.rows.length;
+                        hint: "Show the open design in the chosen material, for viewing only. The design is not changed.";
+                        clicked => { MaterialReferenceModel.preview_as(MaterialReferenceModel.rows[MaterialReferenceModel.selected].name); }
+                    }
+                    KitButton {
+                        text: root.selected_is_mine ? "Edit Material..." : "Duplicate as Custom...";
+                        enabled: root.has_selection;
+                        hint: root.selected_is_mine ? "Open the Material Editor on this material of yours." : "Open the Material Editor with this material as the template for a new custom material.";
+                        clicked => {
+                            if (root.selected_is_mine) {
+                                MaterialReferenceModel.edit_material(MaterialReferenceModel.rows[MaterialReferenceModel.selected].name);
+                            } else {
+                                MaterialReferenceModel.duplicate_as_custom(MaterialReferenceModel.rows[MaterialReferenceModel.selected].name);
+                            }
+                        }
+                    }
+                    KitButton {
+                        text: "Open Details";
+                        kind: 1;
+                        enabled: MaterialReferenceModel.selected >= 0 && MaterialReferenceModel.selected < MaterialReferenceModel.rows.length;
+                        hint: "Open the chosen material's curves, spectra, colors and gem data.";
+                        clicked => { MaterialReferenceModel.row_opened(MaterialReferenceModel.selected); }
+                    }
                 }
             }
         }

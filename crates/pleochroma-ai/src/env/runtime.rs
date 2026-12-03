@@ -28,7 +28,11 @@ use crate::{
 ///
 /// Persisted validation and oracle caches must not mix this route with older math. A stalled
 /// projection certifies at most four deferred line trials, the smallest residual first.
-pub const CUDA_ENVIRONMENT_MATH: &str = "cuda-env-v7";
+///
+/// `cuda-env-v8` (0.12.3): the genuinely-biaxial branch of `wave_index` mirrors the CPU's
+/// shifted Fresnel solve, so weakly birefringent materials score with the CPU indices instead
+/// of the naive `B^2 - 4C` ones.
+pub const CUDA_ENVIRONMENT_MATH: &str = "cuda-env-v8";
 
 /// The physical execution route and cumulative work of one training run.
 #[derive(Clone, Debug, serde::Serialize)]
@@ -162,7 +166,7 @@ impl EnvExecution {
             .collect();
         let extent = self
             .solid
-            .measure_extent(&fan_planes)
+            .measure_extent(&fan_planes, &self.cancelled)
             .map_err(|_| EvalFailure::NonFiniteScore)?
             .filter(|extent| extent.width.is_finite() && extent.width > 0.0)
             .map_or(FanExtent::UNMEASURED, |extent| FanExtent {
@@ -325,7 +329,12 @@ impl PendingOptics {
                 }
             }
             Err(error) => {
-                self.execution.optical_failure(&error);
+                // Cancellation is a control outcome, not an infrastructure failure: latching
+                // it as the run's first fatal optical error would fail every later `check`
+                // with a "cancelled" verdict.
+                if !matches!(error, OpticalError::Cancelled) {
+                    self.execution.optical_failure(&error);
+                }
                 Err(EvalFailure::NonFiniteScore)
             }
         });

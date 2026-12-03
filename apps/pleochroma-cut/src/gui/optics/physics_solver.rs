@@ -16,7 +16,7 @@ use std::{
 };
 
 use pleochroma::optics::chromophore::{ChromophoreCatalogue, SolveResult};
-use pleochroma_cut_core::material::color::solve_cancellable;
+use pleochroma_cut_core::material::color::{PickSearch, solve_cancellable};
 
 use super::physics_state::SolveJob;
 
@@ -35,16 +35,22 @@ pub struct SolverWorker {
 }
 
 /// The real solve: the cancellable `solve_physics_with` through the cut-core wrapper. `None`
-/// when the job's cancel flag was set mid-solve (the solver returns nothing partial).
+/// when the job's cancel flag was set mid-solve (the solver returns nothing partial). A solve
+/// stopped through the job's progress answers with the closest recipe it had found.
 fn solve_real(job: &SolveJob) -> Option<SolveResult> {
     solve_cancellable(
         ChromophoreCatalogue::global(),
         &job.host,
         job.target_lab,
         job.reference_path_mm,
-        &job.locked,
+        PickSearch {
+            locked: &job.locked,
+            fermi: job.fermi,
+            max_evals: job.max_evals,
+            max_items: job.max_items,
+            progress: Some(&job.progress),
+        },
         &job.cancel,
-        job.fermi,
     )
 }
 
@@ -121,7 +127,10 @@ mod tests {
             reference_path_mm: 5.0,
             locked: Vec::new(),
             fermi: None,
+            max_evals: pleochroma::optics::chromophore::MAX_EVALS,
+            max_items: pleochroma::optics::chromophore::DEFAULT_MAX_ITEMS,
             cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(pleochroma::optics::chromophore::SolveProgress::new()),
         }
     }
 
@@ -139,6 +148,7 @@ mod tests {
             reachable: true,
             capped: false,
             evals: 0,
+            alternatives: Vec::new(),
         }
     }
 

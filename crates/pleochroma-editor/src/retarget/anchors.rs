@@ -58,8 +58,14 @@ pub struct AnchorChange {
 }
 
 /// The `ScaleReference` mast of tier `index`, if it has one.
+///
+/// A tier with a `TierTarget` has none: its `ScaleReference(0.0)` is a placeholder and the
+/// target resolves the real mast, so the tier is not anchored or refit here.
 #[must_use]
 pub fn scale_reference_mast(design: &Design, index: usize) -> Option<f64> {
+    if design.tier_target(index).is_some() {
+        return None;
+    }
     match design.tiers.get(index)?.constraint {
         MeetConstraint::ScaleReference(mast) => Some(mast),
         _ => None,
@@ -511,6 +517,21 @@ mod tests {
                 anchor.new_mast
             );
         }
+    }
+
+    #[test]
+    fn a_tier_with_a_target_has_no_scale_reference_mast() {
+        let mut design = brilliant();
+        design.ensure_tier_ids();
+        let index = tier_named(&design, "Lower Girdle");
+        design.tiers[index].constraint = MeetConstraint::ScaleReference(0.0);
+        assert_eq!(scale_reference_mast(&design, index), Some(0.0));
+
+        let id = design.tier_ids[index];
+        design
+            .tier_targets
+            .insert(id, pleochroma_cut_core::TierTarget::DepthMm(1.0));
+        assert_eq!(scale_reference_mast(&design, index), None);
     }
 
     #[test]

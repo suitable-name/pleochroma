@@ -225,3 +225,124 @@ fn stream_salts_and_flag_bits_match_between_cpu_and_wgsl() {
     assert_eq!(physics_concat.matches("fn discrete_draw(").count(), 1);
     assert!(physics_concat.contains("return hash_u32(rng_seed ^ hash_u32(bounce ^ stream));"));
 }
+
+/// The end of the run of ASCII digits in `bytes` that starts at `start`.
+fn digits_end(bytes: &[u8], start: usize) -> usize {
+    bytes
+        .get(start..)
+        .unwrap_or_default()
+        .iter()
+        .position(|byte| !byte.is_ascii_digit())
+        .map_or(bytes.len(), |count| start + count)
+}
+
+/// The decimal float literals of one line of WGSL code without its comment (`1.5`, `.5`, `2e3`,
+/// `3.4e38` of `3.4e38f`). Integers, hex literals and digits inside identifiers are none.
+fn wgsl_decimal_floats(code: &str) -> Vec<&str> {
+    let bytes = code.as_bytes();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let after_word = at
+            .checked_sub(1)
+            .and_then(|before| bytes.get(before))
+            .is_some_and(|before| before.is_ascii_alphanumeric() || matches!(before, b'_' | b'.'));
+        let digit_next = bytes.get(at + 1).is_some_and(u8::is_ascii_digit);
+        if after_word || !(byte.is_ascii_digit() || (byte == b'.' && digit_next)) {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        let mut end = digits_end(bytes, at);
+        let mut float = false;
+        if bytes.get(end) == Some(&b'.') {
+            float = true;
+            end = digits_end(bytes, end + 1);
+        }
+        if matches!(bytes.get(end), Some(b'e' | b'E')) {
+            let exponent = end + 1 + usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+            if bytes.get(exponent).is_some_and(u8::is_ascii_digit) {
+                float = true;
+                end = digits_end(bytes, exponent);
+            }
+        }
+        if float {
+            found.push(&code[start..end]);
+        }
+        // A suffix (`f`, `h`, `u`, `i`) or the rest of a hex literal (`0x7f7fffffu`) ends the
+        // token.
+        at = end;
+        while bytes
+            .get(at)
+            .is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'_')
+        {
+            at += 1;
+        }
+    }
+    found
+}
+
+/// The scanner of the test below finds the literals it must and nothing else.
+#[test]
+fn the_wgsl_float_scanner_reads_literals_only() {
+    let code = "vec3<f32>(3.402823466e38) + .5 * 2e-3f + 0x7f7fffffu + 7u + x1e5 + 1.0h";
+    assert_eq!(
+        wgsl_decimal_floats(code),
+        ["3.402823466e38", ".5", "2e-3", "1.0"]
+    );
+}
+
+/// Every `.wgsl` file under `src/renderer/shaders`, in the folders below it too.
+fn wgsl_source_files() -> Vec<std::path::PathBuf> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/renderer/shaders");
+    let mut folders = vec![root];
+    let mut files = Vec::new();
+    while let Some(folder) = folders.pop() {
+        let entries = std::fs::read_dir(&folder)
+            .unwrap_or_else(|e| panic!("cannot list {}: {e}", folder.display()));
+        for entry in entries {
+            let path = entry
+                .unwrap_or_else(|e| panic!("cannot list {}: {e}", folder.display()))
+                .path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "wgsl")
+            {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// Every decimal float literal of the WGSL sources lies inside the finite f32 range. naga rounds
+/// a literal such as `3.4028235e38` (how Rust prints `f32::MAX`, a decimal just above it) down
+/// to `f32::MAX`, but the browser's WGSL compiler (Tint) refuses it as "cannot be represented as
+/// 'f32'", so the web app lost its GPU renderer while every native check passed.
+#[test]
+fn every_wgsl_float_literal_fits_in_an_f32() {
+    let files = wgsl_source_files();
+    assert!(files.len() > 20, "only {} WGSL files found", files.len());
+    let mut too_large = Vec::new();
+    for file in &files {
+        let text = std::fs::read_to_string(file)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", file.display()));
+        for (index, line) in text.lines().enumerate() {
+            let code = line.split_once("//").map_or(line, |(code, _)| code);
+            for literal in wgsl_decimal_floats(code) {
+                let value: f64 = literal
+                    .parse()
+                    .unwrap_or_else(|e| panic!("{}: `{literal}`: {e}", file.display()));
+                if value.abs() > f64::from(f32::MAX) {
+                    too_large.push(format!("{}:{}: {literal}", file.display(), index + 1));
+                }
+            }
+        }
+    }
+    assert!(
+        too_large.is_empty(),
+        "WGSL float literals above f32::MAX (write 3.402823466e38): {too_large:#?}"
+    );
+}

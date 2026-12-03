@@ -120,7 +120,7 @@ pub(crate) use {
     color_pattern::{
         harness_open as harness_open_color_pattern, harness_window as harness_color_pattern_window,
     },
-    editor::{harness_compare_window, harness_design_from_record},
+    editor::{harness_compare_window, harness_design_from_record, harness_running_guide},
     library::local::apply_measured_metadata as harness_apply_measured_metadata,
     material_reference::harness_window as harness_material_reference_window,
     rough_plan::{

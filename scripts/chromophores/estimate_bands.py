@@ -18,6 +18,15 @@ d1 d-d 5e-20 (our Ti3+ 4e-20), 4d d-d 3e-19 (larger covalency), oxygen-to-metal 
 at the metal's charge-transition level above the valence band (Dorenbos 2025, Opt. Mater. 164,
 117007, Figs. 26/27: the VB -> TM charge-transfer energy IS that level). "Weak" described bands:
 4e-20 cm^2 (absorbance about 0.1 at 100 ppma over 5 mm).
+
+Cobalt is fitted to a crystal (2026-12-01): the one cobalt sapphire with measured amounts and
+colors, GIA 2020 GemNews (bicolor, flame fusion; teal end Co 140 and Cr 4 ppma, purple end Co 120
+and Cr 470 ppma; bands at 440 and 640 nm for Co3+ and near 600 nm for Co2+; no spectrum is
+published). With the generic charge-transfer width the tail of the Co3+ band took the blue, and no
+strength of a 600 nm band gave both colors. So that band has the width of the one measured
+charge-transfer band of a trivalent ion here (Ni3+, GIA 2023: 0.50 eV = 4033 cm^-1), and Co2+
+carries a 600 nm band of 3.0e-19 cm^2: the two ends then read teal and purple when the crystal is
+grown from the melt in a neutral atmosphere, where the model has half the cobalt as Co2+.
 """
 
 import csv
@@ -35,6 +44,8 @@ DD_D1 = 5.0e-20
 DD_4D = 3.0e-19
 CT = 2.0e-17
 CT_FWHM = 5650.0
+CT_FWHM_CO = 4033.0
+CO2_600 = 3.0e-19
 WEAK = 4.0e-20
 EV_TO_CM1 = 8065.544
 
@@ -95,8 +106,8 @@ def band(centre_nm, fwhm, sigma, pol, cls, conf, source):
     return dict(centre_nm=centre_nm, fwhm=fwhm, sigma=sigma, pol=pol, cls=cls, conf=conf, source=source)
 
 
-def ct_band(level_ev, conf, source):
-    return band(nm_of(level_ev * EV_TO_CM1), CT_FWHM, CT, {'o': 1.0, 'e': 1.0}, 'charge_transfer', conf, source)
+def ct_band(level_ev, conf, source, fwhm=CT_FWHM):
+    return band(nm_of(level_ev * EV_TO_CM1), fwhm, CT, {'o': 1.0, 'e': 1.0}, 'charge_transfer', conf, source)
 
 
 def dd_bands(cm1s, sigma, conf, source, fwhm=3000.0):
@@ -148,12 +159,21 @@ def estimated_rows():
     mg = 'Mueller & Guenthard 1966, J. Chem. Phys. 44, 365 ({}: Delta {} cm-1, B {}), Tanabe-Sugano; strength from the spin-allowed d-d anchor'
     row('Ni2+', 'Ni', 'Ni2+', 'derived', dd_bands(ts_d3(1070.0, 970.0), DD, 'derived', mg.format('Ni2+', 10700, 970)),
         'Reduced nickel (Fermi level above 3.1 eV): weak d-d bands, pale.')
-    row('Co2+', 'Co', 'Co2+', 'derived', dd_bands(ts_d7(1230.0, 915.0), DD, 'derived', mg.format('Co2+', 12300, 915)),
-        'Octahedral Co2+ (Fermi level above 3.72 eV); GIA 2025: lattice Co2+ in corundum is uncertain.')
+    co2 = ('GIA 2020 GemNews, bicolor flame-fusion sapphire (G&G 56(1)): a peak near 600 nm assigned to Co2+ '
+           '(after Schmetzer & Peretti 2000, J. Gemm. 27(1)); strength fitted so that the crystal\'s two measured '
+           'ends (Co 140, Cr 4 ppma: teal; Co 120, Cr 470 ppma: purple) read teal and purple when grown from the '
+           'melt in a neutral atmosphere')
+    row('Co2+', 'Co', 'Co2+', 'derived',
+        dd_bands(ts_d7(1230.0, 915.0), DD, 'derived', mg.format('Co2+', 12300, 915))
+        + [band(600.0, 3000.0, CO2_600, {'o': 1.0, 'e': 1.0}, 'spin_allowed', 'derived', co2)],
+        'Co2+ (Fermi level above 3.72 eV): turquoise blue, and with Co3+ the teal of grown cobalt sapphire; '
+        'GIA 2025: lattice Co2+ in corundum is uncertain.')
     co3 = 'Zhu et al. 2024 J. Lumin. (10.1016/j.jlumin.2023.120354) and GIA 2020 GemNews bicolor synthetic: bands near 440 and 645 nm'
+    co3_ct = (dor.format(26, 3.72) + '; width 0.50 eV as measured for the Ni3+ charge-transfer band (GIA 2023), '
+              'which the colors of the GIA 2020 cobalt crystal ask for')
     row('Co3+', 'Co', 'Co3+', 'derived',
-        dd_bands([1e7 / 645.0, 1e7 / 440.0], DD, 'derived', co3) + [ct_band(3.72, 'derived', dor.format(26, 3.72))],
-        'Low-spin Co3+, green to teal in grown cobalt sapphire.')
+        dd_bands([1e7 / 645.0, 1e7 / 440.0], DD, 'derived', co3) + [ct_band(3.72, 'derived', co3_ct, CT_FWHM_CO)],
+        'Low-spin Co3+: green in cobalt sapphire grown in air.')
     kh = 'Khomenko et al. 2022 (PMC9863017): Dq 1898 cm-1, Dq/B 2.77 in Al2O3, Tanabe-Sugano; strength from the d3 anchor (Cr3+)'
     row('Mn4+', 'Mn', 'Mn4+', 'derived',
         dd_bands(ts_d3(1898.0, 685.0)[:2], DD, 'derived', kh) + [ct_band(4.0, 'derived', dor.format(27, 4.0))],

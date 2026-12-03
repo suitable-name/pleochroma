@@ -318,6 +318,20 @@ impl SceneSnapshot {
         Self::capture_finished(ctx, None)
     }
 
+    /// [`Self::capture`] for the live remote view: the pan is the picture's
+    /// ([`RenderContext::view_pan`], the cutter's pan plus the app's framing shift), so the remote
+    /// image lies where the local one is drawn. Exports and render jobs use [`Self::capture`] and
+    /// [`Self::capture_finished`], which keep the cutter's own pan.
+    ///
+    /// # Errors
+    ///
+    /// The same refusals as [`Self::capture`].
+    pub fn capture_live(ctx: &Mutex<RenderContext>) -> Result<Self, String> {
+        let mut snapshot = Self::capture(ctx)?;
+        snapshot.camera_pan = RenderContext::lock(ctx).view_pan();
+        Ok(snapshot)
+    }
+
     /// [`Self::capture`] for a scene that leaves the program (the high-resolution export,
     /// the tilt video, the tilt curves): `finished` is the whole stone to draw in place of
     /// the planes and concave tools the context holds, which follow the Cut slider.
@@ -924,6 +938,23 @@ mod tests {
         }))
         .expect("default resolves");
         assert_eq!(panned.camera_pan, [0.4, -0.25]);
+    }
+
+    /// The app's framing shift (Fit, the framing on load) moves the live picture only: the
+    /// export's scene keeps the cutter's pan, and the live remote view's scene adds the shift.
+    #[test]
+    fn the_framing_shift_reaches_the_live_view_and_never_the_export() {
+        let ctx = Mutex::new(RenderContext {
+            camera_pan: [0.4, -0.25],
+            frame_shift: 0.25,
+            ..Default::default()
+        });
+        let export = SceneSnapshot::capture(&ctx).expect("default resolves");
+        assert_eq!(export.camera_pan, [0.4, -0.25]);
+        let finished = SceneSnapshot::capture_finished(&ctx, None).expect("default resolves");
+        assert_eq!(finished.camera_pan, [0.4, -0.25]);
+        let live = SceneSnapshot::capture_live(&ctx).expect("default resolves");
+        assert_eq!(live.camera_pan, [0.4, -0.5]);
     }
 
     /// The export takes the clamped Stone Pose from the context, and an untouched context

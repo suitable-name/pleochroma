@@ -15,7 +15,7 @@ use slint::{ComponentHandle, SharedString, Timer, TimerMode};
 
 use super::{misc::bump_form_reset_pulse, new_design::do_new_design_create, planned_stone};
 use crate::{
-    EditorModel, GuideModel, LibraryModel, MainWindow, ViewportModel,
+    EditorModel, GuideModel, LibraryModel, MainWindow, PathsModel, ViewportModel,
     bridge::{library::source::LibrarySource, render_thread::RenderContext},
     gui::{
         editor::{
@@ -66,6 +66,7 @@ pub(in crate::gui::editor) fn setup_solve_callback(
             if model.get_solve_running()
                 || model.get_deep_solve_running()
                 || model.get_optimize_running()
+                || ui.global::<PathsModel>().get_running()
             {
                 return;
             }

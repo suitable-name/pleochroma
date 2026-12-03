@@ -20,6 +20,11 @@ pub const PALETTE_COMMANDS: &[(&str, &str)] = &[
     ("help.manual", "User Manual"),
     ("help.shortcuts", "Keyboard Shortcuts"),
     ("help.tutorials", "Tutorials..."),
+    // The design videos start the lesson of the library's design with it (`director::episode`).
+    (
+        "help.build_library_design",
+        "Build the Selected Library Design",
+    ),
     ("tools.plan_rough", "Plan Rough..."),
     ("tools.export_render", "Export Render Image..."),
     ("tools.angle_sweep", "Angle Sweep..."),
@@ -306,6 +311,8 @@ pub const SCRIPTED: &[(&str, usize, &str)] = &[
 /// the guide id and its step count.
 pub const MODULE_SCRIPTED: &[(&str, usize)] = &[
     ("viewing-optical-diagnostics", 5),
+    // The Explore Paths lesson (`paths_routes.rs`).
+    ("optimizing-explore-paths", 6),
     // The Rough Planner in-depth lessons (`planner_routes.rs`).
     ("library-planner-model-rough", 6),
     ("library-planner-results", 6),

@@ -16,7 +16,8 @@ use crate::{
     optimize::{
         candidate::{
             CandidateOutcome, ScoredStone, SearchContext, build_free_angle_candidate,
-            evaluate_in_context, measure_with_tone_cancellable, shape_penalty, yield_loss_pct,
+            evaluate_in_context, measure_with_tone_cancellable, pattern_penalty, shape_penalty,
+            yield_loss_pct,
         },
         look::{LookGuard, LookReport},
         objective::{ObjectiveComponents, ObjectiveFidelity, ToneGoal},
@@ -118,6 +119,17 @@ fn score_state(
     let mut score = ctx.weights.score_with_tone(&after, loss, tone_loss);
     if ctx.shape_target.is_some() {
         score += shape_penalty(ctx.shape_target, metrics.as_ref(), &mesh, &planes);
+    }
+    if ctx.pattern_term.is_some() {
+        // The accepted incumbent is finished even after a cancellation, like its Full sweep.
+        let cancel = if allow_cancel { hooks.cancel } else { None };
+        score += pattern_penalty(
+            ctx.pattern_term,
+            stone.finished(),
+            ctx.material,
+            ctx.lighting,
+            cancel,
+        )?;
     }
     if !score.is_finite() {
         #[cfg(test)]

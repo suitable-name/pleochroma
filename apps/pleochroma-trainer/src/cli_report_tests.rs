@@ -46,11 +46,22 @@ fn proposal_diagnostics_distinguish_preservation_noops_and_replay_reuse() {
 
 #[test]
 fn the_schedule_is_described_for_the_banner() {
-    assert_eq!(describe_schedule(LrSchedule::Constant), "constant");
-    let text = describe_schedule(LrSchedule::Linear {
-        total_updates: 6400,
-    });
+    assert_eq!(describe_schedule(LrSchedule::Constant, 0.0), "constant");
+    let text = describe_schedule(
+        LrSchedule::Linear {
+            total_updates: 6400,
+        },
+        0.0,
+    );
     assert!(text.contains("linear") && text.contains("6400"), "{text}");
+    // A non-default floor is visible in the banner instead of pretending to decay to zero.
+    let floored = describe_schedule(
+        LrSchedule::Linear {
+            total_updates: 6400,
+        },
+        0.1,
+    );
+    assert!(floored.contains("0.100 x peak") && floored.contains("6400"), "{floored}");
 }
 
 #[test]
@@ -102,6 +113,7 @@ fn the_algorithm_and_the_objectives_are_described_for_the_banner() {
 fn the_imitation_progress_line_shows_loss_cosine_and_labels_instead_of_the_critic() {
     let mut point = blank_point();
     point.imitation_loss = 0.123;
+    point.zero_loss = 0.987;
     point.update_of_iteration = Some(4);
     point.train_cosine = Some(0.71);
     point.labelled_samples = 4096;
@@ -112,7 +124,7 @@ fn the_imitation_progress_line_shows_loss_cosine_and_labels_instead_of_the_criti
     point.rollout_forward_ms = 6.0;
     point.explained_variance = Some(0.97);
     let line = progress_line(&point, true, 5, 10, &[0.5, 1.0]);
-    assert!(line.contains("loss 0.123"), "{line}");
+    assert!(line.contains("loss 0.123 (zero 0.987)"), "{line}");
     assert!(line.contains("cos +0.71"), "{line}");
     assert!(line.contains("labels 4096"), "{line}");
     assert!(line.contains("support 10/9/8/7/6/5/4"), "{line}");
@@ -195,7 +207,7 @@ fn the_first_iteration_shows_no_update_yet() {
     let mut point = blank_point();
     point.labelled_samples = 512;
     let line = progress_line(&point, true, 1, 10, &[]);
-    assert!(line.contains("loss - |"), "{line}");
+    assert!(line.contains("loss - (zero -) |"), "{line}");
     assert!(line.contains("upd -"), "{line}");
     assert!(line.contains("labels 512"), "{line}");
     // A PPO line has no update segment.

@@ -1,0 +1,511 @@
+import { LineEdit, ComboBox } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { EditorModel } from "../models/editor.slint";
+import { SliderModel } from "../models/sliders.slint";
+import { TipButton } from "compact_controls.slint";
+import { WrapWarning } from "editor_inspector/wrap_note.slint";
+import { TierMenuItem } from "editor_tier_table/tier_menu_parts.slint";
+
+// The window of the four manual Design Paths commands: Add Culet Facets and Add Break Facets (the
+// Add Tier menu, under "TO A MEET POINT"), Split Tier and Merge with (a tier row's menu). Each is one
+// builder of the Paths search plus its whole gate, so only choices the builder can cut are listed.
+// While the window is open the stone shows the result as a ghost; "Add", "Split" or "Merge" applies it
+// as one Undo step.
+//
+// `TierBuilderPopover` is the view: every value comes in through a property, so a picture of any
+// state is a few lines. `TierBuilderPanel` is the view bound to `EditorModel.builder_*`, which is
+// what the menus mount inside a `PopupWindow`. The angle is the app's own angle field, not a SpinBox:
+// a plain number in degrees, Up and Down step it by 0.1 (Shift 1, Ctrl 0.01).
+
+// One choice of a small row of exclusive choices (the side, the tooth offset).
+component BuilderChoice inherits Rectangle {
+    in property <string> text;
+    // The accessible name.
+    in property <string> label;
+    in property <bool> on: false;
+    in property <bool> enabled: true;
+    callback picked();
+
+    height: 28px;
+    border-radius: 6px;
+    opacity: root.enabled ? 1.0 : 0.45;
+    background: root.on ? Theme.bg-card-hover : ((choice_touch.has-hover && root.enabled) ? Theme.overlay-hover : transparent);
+    border-width: choice_focus.has-focus ? 2px : 0px;
+    border-color: Theme.accent-cyan-hover;
+    accessible-role: AccessibleRole.button;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled {
+            root.picked();
+        }
+    }
+
+    choice_focus := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.picked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    Text {
+        text: root.text;
+        font-size: 12px;
+        font-weight: root.on ? 700 : 400;
+        color: root.on ? Theme.text-primary : Theme.text-secondary;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    choice_touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.picked(); }
+    }
+}
+
+// The angle field of the window: the app's own angle field (a `LineEdit` with a "°" after it), not a
+// SpinBox, which holds whole numbers. A plain number only: no arithmetic and no relation, a builder
+// needs one number. Up and Down step it by 0.1 (Shift 1, Ctrl 0.01) through
+// `SliderModel.stepped_angle_text`, as the Tier form and the tier table's cell do.
+//
+// `committed()` says the number is to be built: Enter, a step, leaving the field, or a short pause
+// after the last key. The red border marks a number the builder refuses.
+component AngleField inherits Rectangle {
+    in-out property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> invalid: false;
+    callback committed();
+    callback cancel();
+    // The field took or lost the keyboard focus.
+    callback focus_changed(bool);
+
+    // Typed in since the last `committed()`.
+    property <bool> dirty: false;
+    property <bool> focused: angle_edit.has-focus;
+
+    border-width: root.invalid ? 1px : 0px;
+    border-color: Theme.danger;
+    border-radius: Theme.radius-sm;
+
+    // Up and Down step the angle by 0.1 degrees (Shift 1, Ctrl 0.01), as the tier form does.
+    function step_size(shift: bool, ctrl: bool) -> float {
+        return shift ? 1.0 : (ctrl ? 0.01 : 0.1);
+    }
+
+    // The typing pause: the stone is built once the number has rested for a moment, not per key.
+    Timer {
+        interval: 600ms;
+        running: root.dirty;
+        triggered => {
+            root.dirty = false;
+            root.committed();
+        }
+    }
+
+    changed focused => {
+        root.focus_changed(root.focused);
+        if !root.focused && root.dirty {
+            root.dirty = false;
+            root.committed();
+        }
+    }
+
+    HorizontalLayout {
+        padding: 1px;
+        angle_edit := LineEdit {
+            enabled: root.enabled;
+            text <=> root.text;
+            font-size: 14px;
+            accessible-label: "Angle in Degrees";
+            accessible-description: "A plain number of degrees from the horizontal. Up and Down change it by 0.1, Shift by 1, Ctrl by 0.01.";
+            accepted => {
+                root.dirty = false;
+                root.committed();
+            }
+            edited => { root.dirty = true; }
+            key-pressed(event) => {
+                if event.text == Key.Escape {
+                    root.cancel();
+                    return accept;
+                }
+                if event.text == Key.UpArrow || event.text == Key.DownArrow {
+                    if SliderModel.stepped_angle_text(root.text, (event.text == Key.UpArrow ? 1.0 : -1.0) * root.step_size(event.modifiers.shift, event.modifiers.control)) != "" {
+                        root.text = SliderModel.stepped_angle_text(root.text, (event.text == Key.UpArrow ? 1.0 : -1.0) * root.step_size(event.modifiers.shift, event.modifiers.control));
+                        root.dirty = false;
+                        root.committed();
+                    }
+                    return accept;
+                }
+                return reject;
+            }
+        }
+    }
+}
+
+// The window, as a view of the values it is given.
+//
+// `kind`: 1 Add Culet Facets, 2 Add Break Facets, 3 Split Tier, 4 Merge with.
+// `status`: 0 closed, 1 reading the stone, 2 the stone can be cut, 3 it cannot (`refusal` says why),
+// 4 working out new inputs. "Add" is usable in 2 and 4: pressed in 4 it waits for the new stone.
+export component TierBuilderPopover inherits Rectangle {
+    in property <int> kind: 1;
+    in property <int> status: 2;
+    in property <string> title;
+    in property <string> intro;
+    in property <[string]> index_sets;
+    in property <[string]> meets;
+    in property <bool> meets_enabled: true;
+    // What "Meet At" reads while it cannot be used.
+    in property <string> meets_placeholder;
+    in property <[string]> partners;
+    in property <string> angle_hint;
+    in property <string> note;
+    in property <string> refusal;
+    // The refusal is about the angle: it stands under the field and the field turns red.
+    in property <bool> refusal_on_angle: false;
+    in-out property <int> index_set: 0;
+    in-out property <int> meet: 0;
+    in-out property <int> partner: 0;
+    // Break facets: 0 pavilion side, 1 crown side.
+    in-out property <int> side: 0;
+    // Split: the tooth offset, 1 to 3.
+    in-out property <int> teeth: 1;
+    in-out property <string> angle;
+    // A choice or the angle changed: build the stone again.
+    callback edited();
+    callback apply();
+    callback cancel();
+    // The angle field took or lost the keyboard focus.
+    callback focus_changed(bool);
+
+    property <bool> shows_angle: root.kind != 4;
+    property <bool> busy: root.status == 1;
+
+    height: lay.preferred-height;
+    // A form over the busy tier table: the opaque dialog card, not a small popup's glass, so the
+    // rows under it do not show through its fields.
+    background: Theme.surface-dialog;
+    border-radius: Theme.radius-md;
+    border-width: 1px;
+    border-color: Theme.border-dialog;
+    accessible-role: AccessibleRole.groupbox;
+    accessible-label: root.title;
+
+    lay := VerticalLayout {
+        padding: 14px;
+        spacing: 8px;
+        alignment: start;
+
+        Text {
+            vertical-stretch: 0;
+            text: root.title;
+            font-size: 14px;
+            font-weight: 700;
+            color: Theme.text-primary;
+            overflow: elide;
+            accessible-role: AccessibleRole.text;
+        }
+        // The first line, up to two lines of 10 px text.
+        Rectangle {
+            vertical-stretch: 0;
+            height: 30px;
+            clip: true;
+            Text {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: root.intro;
+                font-size: 10px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+                vertical-alignment: top;
+                accessible-role: AccessibleRole.text;
+            }
+        }
+
+        // Add Culet Facets, Add Break Facets: which facets.
+        if root.kind == 1 || root.kind == 2: VerticalLayout {
+            vertical-stretch: 0;
+            spacing: 4px;
+            Text { text: "Index Set"; font-size: 10px; color: Theme.text-muted; }
+            ComboBox {
+                enabled: !root.busy;
+                model: root.index_sets;
+                current-index <=> root.index_set;
+                accessible-label: "Index Set of the New Facets";
+                selected(value) => { root.edited(); }
+            }
+        }
+
+        // Add Break Facets: which side of the girdle.
+        if root.kind == 2: VerticalLayout {
+            vertical-stretch: 0;
+            spacing: 4px;
+            Text { text: "Side"; font-size: 10px; color: Theme.text-muted; }
+            HorizontalLayout {
+                alignment: start;
+                Rectangle {
+                    width: 202px;
+                    height: 34px;
+                    background: Theme.bg-input;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    HorizontalLayout {
+                        padding: 3px;
+                        spacing: 2px;
+                        alignment: start;
+                        BuilderChoice {
+                            width: 96px;
+                            text: "Pavilion";
+                            label: "Pavilion Side";
+                            on: root.side == 0;
+                            enabled: !root.busy;
+                            picked => { root.side = 0; root.edited(); }
+                        }
+                        BuilderChoice {
+                            width: 96px;
+                            text: "Crown";
+                            label: "Crown Side";
+                            on: root.side == 1;
+                            enabled: !root.busy;
+                            picked => { root.side = 1; root.edited(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Split Tier: how far apart the two new facets sit.
+        if root.kind == 3: VerticalLayout {
+            vertical-stretch: 0;
+            spacing: 4px;
+            Text { text: "Tooth Offset"; font-size: 10px; color: Theme.text-muted; }
+            HorizontalLayout {
+                alignment: start;
+                Rectangle {
+                    width: 182px;
+                    height: 34px;
+                    background: Theme.bg-input;
+                    border-radius: 8px;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    HorizontalLayout {
+                        padding: 3px;
+                        spacing: 2px;
+                        alignment: start;
+                        for step in 3: BuilderChoice {
+                            width: 56px;
+                            text: "\u{b1}" + (step + 1);
+                            label: "Tooth Offset of " + (step + 1);
+                            on: root.teeth == step + 1;
+                            enabled: !root.busy;
+                            picked => { root.teeth = step + 1; root.edited(); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // The angle, a plain number of degrees from the horizontal.
+        if root.shows_angle: VerticalLayout {
+            vertical-stretch: 0;
+            spacing: 4px;
+            Text { text: "Angle"; font-size: 10px; color: Theme.text-muted; }
+            HorizontalLayout {
+                spacing: 6px;
+                height: 34px;
+                // At least 150 px, wider when the style's line edit asks for more (a wider font):
+                // a fixed width let the field run under the "°" after it.
+                AngleField {
+                    min-width: 150px;
+                    horizontal-stretch: 0;
+                    enabled: !root.busy;
+                    invalid: root.refusal_on_angle && root.status == 3;
+                    text <=> root.angle;
+                    committed => { root.edited(); }
+                    cancel => { root.cancel(); }
+                    focus_changed(focused) => { root.focus_changed(focused); }
+                }
+                Text {
+                    text: "\u{b0}";
+                    font-size: 14px;
+                    color: Theme.text-muted;
+                    vertical-alignment: center;
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: root.angle_hint;
+                    font-size: 10px;
+                    color: Theme.text-muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            if root.refusal_on_angle && root.status == 3: Rectangle {
+                height: 28px;
+                clip: true;
+                Text {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    text: root.refusal;
+                    font-size: 9px;
+                    color: Theme.danger;
+                    wrap: word-wrap;
+                    vertical-alignment: top;
+                    accessible-role: AccessibleRole.text;
+                }
+            }
+        }
+
+        // Add Culet Facets, Add Break Facets: the corner of the stone the facets are cut to. With no
+        // corner it is off and says so.
+        if root.kind == 1 || root.kind == 2: VerticalLayout {
+            vertical-stretch: 0;
+            spacing: 4px;
+            Text { text: "Meet At"; font-size: 10px; color: Theme.text-muted; }
+            ComboBox {
+                enabled: root.meets_enabled && !root.busy;
+                model: root.meets_enabled ? root.meets : [root.meets_placeholder];
+                current-index <=> root.meet;
+                accessible-label: "Meet At";
+                selected(value) => { root.edited(); }
+            }
+        }
+
+        // Merge with: the tiers the builder can merge into this one.
+        if root.kind == 4: VerticalLayout {
+            vertical-stretch: 0;
+            spacing: 2px;
+            Text { text: "WITHIN 2.5\u{b0}"; font-size: 10px; font-weight: 700; color: Theme.text-muted; }
+            for name[at] in root.partners: TierMenuItem {
+                text: name;
+                label: "Merge with " + name;
+                hint: "Merge this tier into the one you opened the menu on.";
+                checked: root.partner == at;
+                activated => { root.partner = at; root.edited(); }
+            }
+        }
+
+        // What the command makes (Split Tier, Merge with).
+        if root.note != "": Rectangle {
+            vertical-stretch: 0;
+            height: 28px;
+            clip: true;
+            Text {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                text: root.note;
+                font-size: 10px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+                vertical-alignment: top;
+                accessible-role: AccessibleRole.text;
+            }
+        }
+
+        // The work in progress, or the gate's reason; the height is fixed so the window does not jump.
+        Rectangle {
+            vertical-stretch: 0;
+            height: 30px;
+            clip: true;
+            if root.status == 1 || root.status == 4: Text {
+                x: 0px;
+                width: parent.width;
+                height: parent.height;
+                horizontal-alignment: left;
+                text: root.status == 1 ? "Reading the stone..." : "Working it out...";
+                font-size: 10px;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+                accessible-role: AccessibleRole.text;
+            }
+            if root.status == 3 && !root.refusal_on_angle: WrapWarning {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                text: root.refusal;
+                font_size: 10px;
+            }
+        }
+
+        HorizontalLayout {
+            vertical-stretch: 0;
+            spacing: 8px;
+            alignment: end;
+            TipButton {
+                text: "Cancel";
+                reader_label: "Cancel the Command";
+                hint: "Close this window and take the ghost off the stone. The design is not changed.";
+                clicked => { root.cancel(); }
+            }
+            TipButton {
+                text: root.kind == 3 ? "Split" : (root.kind == 4 ? "Merge" : "Add");
+                reader_label: root.kind == 1 ? "Add the Culet Facets" : (root.kind == 2 ? "Add the Break Facets" : (root.kind == 3 ? "Split the Tier" : "Merge the Tiers"));
+                hint: "Make this change to the design as one Undo step.";
+                primary: true;
+                enabled: root.status == 2 || root.status == 4;
+                clicked => { root.apply(); }
+            }
+        }
+    }
+}
+
+// The window bound to `EditorModel.builder_*`: what a menu mounts inside its `PopupWindow`. `kind` is
+// the command this panel is for; the panel says `closed()` when the model stops showing that command
+// (a click on Cancel or "Add", a design that changed, another command that opened), and the menu then
+// closes its popup. The popup must not close itself on a click elsewhere: the ghost stays on the stone
+// while the window is open, and the stone is clicked and turned meanwhile.
+export component TierBuilderPanel inherits Rectangle {
+    in property <int> kind: 1;
+    callback closed();
+
+    property <int> open_kind: EditorModel.builder_kind;
+    changed open_kind => {
+        if root.open_kind != root.kind {
+            root.closed();
+        }
+    }
+
+    height: pop.height;
+
+    pop := TierBuilderPopover {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        kind: root.kind;
+        status: EditorModel.builder_status;
+        title: EditorModel.builder_title;
+        intro: EditorModel.builder_intro;
+        index_sets: EditorModel.builder_index_sets;
+        meets: EditorModel.builder_meets;
+        meets_enabled: EditorModel.builder_meets_enabled;
+        meets_placeholder: EditorModel.builder_meets_placeholder;
+        partners: EditorModel.builder_partners;
+        angle_hint: EditorModel.builder_angle_hint;
+        note: EditorModel.builder_note;
+        refusal: EditorModel.builder_refusal;
+        refusal_on_angle: EditorModel.builder_refusal_on_angle;
+        index_set <=> EditorModel.builder_index_set;
+        meet <=> EditorModel.builder_meet;
+        partner <=> EditorModel.builder_partner;
+        side <=> EditorModel.builder_side;
+        teeth <=> EditorModel.builder_teeth;
+        angle <=> EditorModel.builder_angle;
+        edited => { EditorModel.builder_update(); }
+        apply => { EditorModel.builder_apply(); }
+        cancel => { EditorModel.builder_cancel(); }
+        focus_changed(focused) => { EditorModel.text_focus = focused; }
+    }
+}

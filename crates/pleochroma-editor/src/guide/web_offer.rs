@@ -158,7 +158,7 @@ const fn reworded_after(id: &'static str, needs: WebFeature) -> WebLesson {
 
 /// Every lesson of the learning path, once, in browser order, with its place on the web.
 ///
-/// The class counts are 11 `A`, 9 `B`, 43 `C` (including the two desktop-only color variant
+/// The class counts are 11 `A`, 9 `B`, 44 `C` (including the two desktop-only color variant
 /// lessons and the desktop-only corner pick) and 36 `D`; `tests.rs` pins them. The variants
 /// lesson and a design's own lighting are `C` because the browser stores both but has no
 /// screen for them. The one `D` lesson that needs an imported design (adopting imported meets)
@@ -213,6 +213,8 @@ pub const WEB_LESSONS: &[WebLesson] = &[
     blocked("optimizing-sweep-two-tiers"),
     blocked("solving-trials"),
     blocked("optimizing-tune-by-hand"),
+    // Design Paths is a desktop feature: the browser has no Paths view.
+    blocked("optimizing-explore-paths"),
     // History, Variants and Comparing
     reworded("solving-history"),
     // No Variants view in the browser (the store exists, the screen does not).

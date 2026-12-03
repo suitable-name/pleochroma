@@ -95,9 +95,10 @@ pub fn pixel_error_with_offset(
         mean_a += beam;
         mean_b += beam;
     }
-    // A non-finite half mean (one bad sample in the pixel) shows black whichever half holds it;
-    // the pixel carries no noise information, so it reports no error and zero lightness for both
-    // parities of the bad sample alike.
+    // The accumulators drop non-finite samples, so a non-finite half mean comes only from an f32
+    // overflow of finite samples (or a caller's own buffer). More samples cannot repair such a
+    // sum, so spending them would not help: the pixel reports no error and zero lightness, the
+    // same for either half that holds the overflow.
     if !(mean_a.is_finite() && mean_b.is_finite()) {
         return Some((0.0, 0.0));
     }

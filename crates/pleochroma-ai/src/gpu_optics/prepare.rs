@@ -18,10 +18,14 @@ pub(super) fn validate(
     stone: FinishedStone<'_>,
     material: &GemMaterial,
 ) -> Result<(), OpticalError> {
-    if stone.geom.planes.len() > 4096 {
-        return Err(OpticalError::Unsupported(
-            "more than 4096 facet planes".into(),
-        ));
+    // The shared bound: the CUDA solid enumerator needs six bounding-box planes of its own,
+    // so a design above this limit would pass the optical gate and then hard-fail on the width
+    // measurement with no CPU fallback.
+    if stone.geom.planes.len() > crate::gpu_solid::REAL_PLANE_LIMIT {
+        return Err(OpticalError::Unsupported(format!(
+            "more than {} facet planes",
+            crate::gpu_solid::REAL_PLANE_LIMIT
+        )));
     }
     if stone.geom.tools.len() > MAX_TOOL_PRIMITIVES {
         return Err(OpticalError::Unsupported(format!(

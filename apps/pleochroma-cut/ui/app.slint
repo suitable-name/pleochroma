@@ -8,6 +8,8 @@ import { AttachmentsView } from "components/attachments_view.slint";
 import { Toast } from "components/toast.slint";
 import { CompareWindow } from "compare_window.slint";
 import { CompareModel, CompareMetricRow } from "models/compare.slint";
+import { PathsWindow } from "paths_window.slint";
+import { PathsModel, PathsBadge, PathsChip, PathsWeaknessRow, PathsCard, PathsBaseTile, PathsPictures, PathsTriedRow, PathsFigureRow, PathsFigureGroup, PathsRegionSplit, PathsRegionBar, PathsSheetRow } from "models/paths.slint";
 import { MaterialReferenceWindow, MaterialReferenceModel, RefRow, RefChip, RefHeader, RefTick, RefGuide, RefHover, CurveSeries, BandRow, ColorRow, VariantRow, DataRow } from "material_reference_window.slint";
 import { RoughPlannerWindow } from "rough_planner_window.slint";
 import { LocateWindow } from "locate_window.slint";
@@ -29,7 +31,7 @@ import { ManipulateModel } from "models/manipulate.slint";
 import { ActivityModel, ActivityItem } from "models/activity.slint";
 import { OpticalModel } from "models/optical.slint";
 import { ViewportModel } from "models/viewport.slint";
-import { PhysicscolorModel, PhysicsRow, PhysicsAddOption, PhysicsTreatment, PhysicsFermiColumn, PhysicsFermiLevel, PhysicsCheckReason } from "models/physics_color.slint";
+import { PhysicscolorModel, PhysicsRow, PhysicsAddOption, PhysicsTreatment, PhysicsFermiColumn, PhysicsFermiLevel, PhysicsCheckReason, PhysicsFound } from "models/physics_color.slint";
 import { DispersionEditorModel, DispersionView } from "models/dispersion_editor.slint";
 import { CrystalAxisEditorModel } from "components/material_editor/crystal_axis_row.slint";
 import { AxisCurvesModel } from "components/material_editor/axis_curves.slint";
@@ -71,7 +73,7 @@ import { HelpWindow } from "components/help_window.slint";
 import { RoughPlanModel, RoughPlanResult, RoughPlanStoneGroup, RoughMetric, RoughCutRow, SavedRoughPlanRow, RoughStoneRow, RoughFinding } from "models/rough_plan.slint";
 import { SweepModel, SweepCellItem, SweepRowItem, SweepColumnItem, SweepPathItem, SweepLegendItem } from "models/sweep.slint";
 import { BaselineModel, BaselineCell } from "models/baseline.slint";
-import { TrialsModel, TrialRow, TrialCellItem } from "models/trials.slint";
+import { TrialsModel, TrialRow, TrialCellItem, TrialFigureGroup, TrialFigureRow } from "models/trials.slint";
 import { TuneModel, TuneTierRow, TuneBand, TuneMetricRow } from "models/tune.slint";
 import { CuttingModeModel, CmChip, CmWheelMark, CmWheelScale, CmScheduleRow } from "models/cutting_mode.slint";
 import { CuttingModeScreen } from "components/cutting_mode/cutting_mode_screen.slint";
@@ -100,7 +102,7 @@ export {
     LightingPresetItem, WorkerItem, PerformanceFilterRow, EditorTierItem,
     OptimizeResultRow, OptimizeToneSwatches, GearRemapRow, RetargetRowItem,
     PhysicscolorModel, PhysicsRow, PhysicsAddOption, PhysicsTreatment,
-    PhysicsFermiColumn, PhysicsFermiLevel, PhysicsCheckReason,
+    PhysicsFermiColumn, PhysicsFermiLevel, PhysicsCheckReason, PhysicsFound,
     DispersionEditorModel, DispersionView,
     CrystalAxisEditorModel,
     AxisCurvesModel, InclusionFamiliesModel, FamilyRow, StructureParamsModel,
@@ -146,6 +148,11 @@ export {
     RawTextModel, RawTextDiffRow,
     // The visual compare window and its model -- see ui/models/compare.slint.
     CompareWindow, CompareModel, CompareMetricRow,
+    // The Design Paths window, its global and its row structs -- see ui/paths_window.slint and
+    // ui/models/paths.slint.
+    PathsWindow, PathsModel, PathsBadge, PathsChip, PathsWeaknessRow, PathsCard, PathsBaseTile,
+    PathsPictures, PathsTriedRow, PathsFigureRow, PathsFigureGroup, PathsRegionSplit,
+    PathsRegionBar, PathsSheetRow,
     // The Material Reference window, global and row structs -- see ui/material_reference_window.slint.
     MaterialReferenceWindow, MaterialReferenceModel, RefRow, RefChip, RefHeader, RefTick, RefGuide,
     RefHover, CurveSeries, BandRow, ColorRow, VariantRow, DataRow,
@@ -160,7 +167,7 @@ export {
     // The Baseline strip's global and its cell struct -- see ui/models/baseline.slint.
     BaselineModel, BaselineCell,
     // The Trials view's global and its row and cell structs -- see ui/models/trials.slint.
-    TrialsModel, TrialRow, TrialCellItem,
+    TrialsModel, TrialRow, TrialCellItem, TrialFigureGroup, TrialFigureRow,
     // The Optimize tab's Tune view: its global and its row and band structs -- see ui/models/tune.slint.
     TuneModel, TuneTierRow, TuneBand, TuneMetricRow,
     // Cutting mode's global and its chip and wheel structs -- see ui/models/cutting_mode.slint.

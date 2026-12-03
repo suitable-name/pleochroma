@@ -1,6 +1,21 @@
 //! Pack only verified policy actions; component derivatives remain independent targets.
+//!
+//! Measured-flat component slopes are masked, not supervised: a flat finite difference carries
+//! no direction information (a symmetric improving valley reads as exactly zero, and the
+//! quantized scorer's ray-count plateaus read zero far more often than the true derivative is
+//! zero), so supervising "predict zero" there only rewards zero-collapse and dilutes the gradient
+//! of the informative entries. The residual action head exists precisely for those states.
+//! Oracle gains of a bounded-search miss (`Some(0.0)`) are masked for the same reason: a miss
+//! teaches nothing.
 
 use super::*;
+
+/// Component slopes at or below this magnitude (points per degree) are masked out of the
+/// sensitivity supervision and of every support count.
+pub(super) const FLAT_SENS_EPS: f32 = 1e-4;
+/// Oracle gains at or below this magnitude (points) are masked out of the gain supervision:
+/// `Some(0.0)` means the bounded search found no improving move.
+const GAIN_EPS: f32 = 1e-3;
 
 /// Host-side label rows padded to the prepared window's real maximum tier count.
 #[derive(Debug, Default)]
@@ -42,7 +57,7 @@ pub(super) fn label_rows(batch: &ImitationBatch<'_>, idx: &[usize], max_tiers: u
             rows.action_mask.push(flag(action.is_some()));
             has_labels |= action.is_some();
         }
-        let gain = Some(batch.oracle_gain[i]).filter(|g| g.is_finite());
+        let gain = Some(batch.oracle_gain[i]).filter(|g| g.is_finite() && g.abs() > GAIN_EPS);
         rows.rejected.push(flag(batch.is_rejected_action(i)));
         rows.gain_target.push(gain.unwrap_or(0.0));
         rows.gain_mask.push(flag(gain.is_some()));

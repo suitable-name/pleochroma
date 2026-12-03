@@ -1,6 +1,6 @@
 [package]
 name = "pleochroma-ai"
-version = "0.12.2"
+version = "0.12.3"
 edition = "2024"
 rust-version = "1.95"
 authors = ["Suitable-Name"]
@@ -45,3 +45,9 @@ pleochroma-cut-core = { path = "../pleochroma-cut-core", features = ["test-fixtu
 [[bench]]
 name = "env_step"
 harness = false
+
+# The optical-throughput probe drives native CUDA services, so it must not be built by
+# `--all-targets`/`--examples` without the `cuda` feature.
+[[example]]
+name = "optical_throughput"
+required-features = ["cuda"]

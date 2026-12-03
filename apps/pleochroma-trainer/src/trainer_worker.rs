@@ -183,6 +183,11 @@ fn status_line(
         } else {
             "-".to_owned()
         };
+        let zero = if point.has_update() {
+            format!("{:.3}", point.zero_loss)
+        } else {
+            "-".to_owned()
+        };
         let component_support = point
             .component_support
             .iter()
@@ -191,7 +196,7 @@ fn status_line(
             .join("/");
         return format!(
             "Iter #{iteration}: step reward {smoothed_reward:+.3}, \
-             {steps_per_sec:.0} steps/s{rate}, loss {loss}, cosine {cosine}, \
+             {steps_per_sec:.0} steps/s{rate}, loss {loss} (zero {zero}), cosine {cosine}, \
              {} labels this round ({} in the aggregate; support {component_support}), host ms pack/update/export/fwd {:.0}/{:.0}/{:.0}/{:.0}, accepted {accepted:.0}%",
             point.labels_this_round,
             point.labelled_samples,

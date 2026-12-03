@@ -11,6 +11,11 @@ pub(super) struct Anchors {
     pub(super) sizing_tier: Option<usize>,
     /// The first tier in cutting order whose facets all end in one point on the axis.
     pub(super) centerpoint_tier: Option<usize>,
+    /// Per tier: a center point tier ([`crate::design::TierTarget::CenterPoint`]) whose block
+    /// the program places. Such a tier is cut to the centerpoint whether or not its facets
+    /// end in one point on the axis of the finished stone, unless it meets the stone cut so
+    /// far.
+    pub(super) placed_centerpoint: Vec<bool>,
     /// The first crown tier in cutting order (the table excepted), or the table when the design
     /// has no other flat crown tier, when one of its facets shares a vertex with a girdle tier's
     /// (or the design has no girdle tier, so the preform's walls are the girdle).
@@ -28,6 +33,13 @@ pub(super) struct Anchors {
 }
 
 impl Anchors {
+    /// Whether `tier` is cut to the centerpoint: the first tier in cutting order whose facets
+    /// end in one point on the axis, or a center point tier whose block the program places.
+    pub(super) fn is_centerpoint(&self, tier: usize) -> bool {
+        self.centerpoint_tier == Some(tier)
+            || self.placed_centerpoint.get(tier).copied().unwrap_or(false)
+    }
+
     /// The anchors of `design` cut in `order` (its flat tiers in cutting order), from the
     /// finished stone's `contacts`, by the module docs' precedence rules.
     pub(super) fn of(design: &Design, order: &[usize], contacts: &StoneContacts) -> Self {
@@ -63,9 +75,16 @@ impl Anchors {
                     .iter()
                     .any(|&earlier| tiers[earlier].is_girdle() && contacts.touch(tier, earlier));
         }
+        let mut placed_centerpoint = vec![false; tiers.len()];
+        for tier in design.placed_center_point_tiers() {
+            if let Some(slot) = placed_centerpoint.get_mut(tier) {
+                *slot = true;
+            }
+        }
         Self {
             sizing_tier: design.sizing_tier(),
             centerpoint_tier,
+            placed_centerpoint,
             girdle_width_tier,
             reaches_earlier_girdle,
             table: tiers.iter().map(ConstraintTier::is_table).collect(),

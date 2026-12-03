@@ -52,9 +52,10 @@ with these optical models:
 | `crates/pleochroma-web-core` | The compute side of the browser app (no DOM, no Slint): the Web Worker protocol, the CPU chunk tracer and its accumulation, the worker-side solve, Optimize, metrics and tilt sweeps, and the persisted settings. Tested natively. |
 | [`crates/pleochroma-formats`](crates/pleochroma-formats/README.md) | Reader/writer for GemCAD-style `.asc` cutting-instructions files. Zero runtime dependencies. |
 | [`crates/pleochroma-vault`](crates/pleochroma-vault/README.md) | Local SQLite-backed design library — models, storage, and local `.asc` import/export. |
+| `crates/pleochroma-library-mirror` | Mirror sync of a coordinator's design library into the local one, and live browsing of it, shared by the desktop app and the Android app. Opens no sockets: the caller supplies the transport. |
 | [`apps/pleochroma-cut`](apps/pleochroma-cut/README.md) | The desktop faceting-design editor, built with [Slint](https://slint.dev/): browse, search, and render your library in 3D, with a faceting editor for material retargeting and a solid inspection view. |
 | [`apps/pleochroma-web`](apps/pleochroma-web/README.md) | The browser build (Slint compiled to WebAssembly, static files): edit a design and view Solid, Diagram, Path-Traced or Ray-Traced. CPU Web Workers handle rendering and slow solves. WebGPU supports every material class in Ray-Traced and isotropic materials in Path-Traced, with separate qualification and CPU fallback. No desktop catalogue or remote rendering; designs live in the browser's own library. Built with `trunk`. |
-| [`apps/pleochroma-mobile-android`](apps/pleochroma-mobile-android/README.md) | The Android phone and tablet app: a touch-first Slint UI over `pleochroma-mobile-core`, the JNI platform services (files, share, print) and a desktop preview of the same UI. Not in an app store yet; build and install it yourself. |
+| [`apps/pleochroma-mobile-android`](apps/pleochroma-mobile-android/README.md) | The Android phone and tablet app: a touch-first Slint UI over `pleochroma-mobile-core`, the JNI platform services (files, share, print) and a desktop preview of the same UI. On [Google Play](https://play.google.com/store/apps/details?id=com.indicatrixsuite.mobile). |
 | [`crates/pleochroma-mobile-core`](crates/pleochroma-mobile-core/README.md) | The UI-free core of the mobile app: app state, settings, the library, the compute threads (render, solve, analysis), cutting progress and the platform-service trait. Shared by the Android app and any later iOS app; tested natively. |
 | [`apps/pleochroma-worker`](apps/pleochroma-worker/README.md) | Headless render CLI and remote server — `serve` is a coordinator that serves a design library over mutual TLS and (on a `worker` build) spreads render requests over the machines that `join` it, rendering itself too with `--render`. |
 | [`apps/pleochroma-cli`](apps/pleochroma-cli/README.md) | Headless command-line tool for designs, no GUI and no GPU: `info`, `solve`, `metrics`, `validate`, `optimize`, `retarget`, `sweep` and `export` on `.psdd`, `.asc`, `.gem` and `.gcs` files, with the editor's own engines, deterministic text, JSON and CSV output, and exit codes a script can branch on. |
@@ -62,7 +63,7 @@ with these optical models:
 ## Build and run
 
 ```
-git clone https://github.com/<your-username>/pleochroma.git
+git clone https://github.com/suitable-name/pleochroma.git
 cd pleochroma
 cargo build --workspace
 cargo run -p pleochroma-cut
@@ -313,7 +314,11 @@ The architectures run sequentially (`max-parallel: 1`), overlapping workflow run
 are serialized, and Cargo uses one build job (`CARGO_BUILD_JOBS=1`, `--jobs 1`).
 The workflow builds only the desktop executable and uses the lockfile. To reduce
 memory/disk use it turns off the release profile's thin LTO, debug information and
-incremental compilation, and compiles each crate as one codegen unit.
+incremental compilation, and compiles each crate as one codegen unit. The desktop
+app's own crate, which is mostly Slint-generated UI code, is optimised for size
+(`opt-level = "s"`) so that its compile fits the runners' memory and time limits;
+the tracer, the solver and Slint's renderer keep `opt-level = 3`. The build step
+logs its wall time and peak compiler memory (`/usr/bin/time -l`).
 These are ordinary release builds, not PGO builds. It installs current stable
 Rust; the manifest's `rust-version` is a minimum, not a compiler pin.
 
@@ -324,6 +329,21 @@ in macOS Privacy & Security. Optional FFmpeg-backed video exports still need
 FFmpeg on the user's machine. The packaging script checks the executable's
 architecture, property list and dynamic libraries, rejecting unbundled non-system
 dependencies. The workflow and packaged application still need a first macOS run.
+
+## crates.io publishing with GitHub Actions
+
+The [publish workflow](.github/workflows/publish-crates.yml) publishes the workspace's
+packages to crates.io when a release is published, from the release's tag. It takes every
+workspace member that may be published, except `pleochroma-mobile-android`; members with
+`publish = false` and packages outside the workspace stay out. One `cargo publish` packages
+and builds them all with two Cargo jobs, then uploads them in dependency order. A package
+whose version is on crates.io already is skipped, so a run that stopped half way is finished
+by running the workflow again by hand (**Actions > Publish Crates > Run workflow**) for the
+same release. **Dry run** packages and builds the packages of the selected branch without
+uploading anything.
+
+It needs the repository secret `CARGO_REGISTRY_TOKEN`: a crates.io API token with the
+`publish-update` scope (and `publish-new` for a package not yet on crates.io).
 
 ## Feature flags
 
@@ -411,8 +431,8 @@ All screenshots live in [`assets/`](assets/); click one for full size.
 
 ### Mobile app
 
-Pleochroma also runs on Android phones and tablets. The app is not in an app store yet, but you
-can build it and install it on your own device (a debug APK from Android Studio, or `gradlew
+Pleochroma also runs on Android phones and tablets: install it from
+[Google Play](https://play.google.com/store/apps/details?id=com.indicatrixsuite.mobile), or build it and install it on your own device (a debug APK from Android Studio, or `gradlew
 assembleDebug` plus `adb install`; see
 [`apps/pleochroma-mobile-android/README.md`](apps/pleochroma-mobile-android/README.md)). The
 same UI also runs on the desktop:
@@ -452,9 +472,11 @@ Environment variables: `PLEOCHROMA_VIDEOS_OUT` (output folder), `PLEOCHROMA_VIDE
 downscale to 1920 x 1080), `PLEOCHROMA_VIDEOS_FPS` (24 to 60, default 30),
 `PLEOCHROMA_VIDEOS_DEBUG` (debug mode, see below),
 `PLEOCHROMA_HARNESS_LIBRARY` (optional: a `facet_diagrams.sqlite` to copy into the throw-away
-profile; without it a small fixture library is used), `UIPROBE_JOBS=serial` (one tutorial at a
-time) and `UIPROBE_FFMPEG` (the ffmpeg executable). For videos, ffmpeg must be on `PATH` or named
-by `UIPROBE_FFMPEG`; debug mode needs no ffmpeg.
+profile; without it a small fixture library is used), `PLEOCHROMA_VIDEOS_REMOTE` (optional: a
+`settings.toml` whose remote worker renders the live pictures next to this computer, used only
+when it answers within three seconds; the two Render Jobs lessons always render locally),
+`UIPROBE_JOBS=serial` (one tutorial at a time) and `UIPROBE_FFMPEG` (the ffmpeg executable). For
+videos, ffmpeg must be on `PATH` or named by `UIPROBE_FFMPEG`; debug mode needs no ffmpeg.
 
 A tutorial whose run hits a step the recorder cannot show (a step that only a direct event can
 finish), a skipped step, a timeout, a panic, an error toast or private text on screen writes no
@@ -496,6 +518,13 @@ crate's own README, then its `docs/` folder if it has one:
 - [`apps/pleochroma-worker/docs/`](apps/pleochroma-worker/docs/) — the trust model
   behind its mutual-TLS server (viewer and worker roles), and its internal
   architecture, including the coordinator.
+
+## Contributors
+
+The people who have helped shape Pleochroma:
+
+- **Daniel Vandewalle**: thank you for supporting me with testing, ideas and feedback. Your time
+  and care help make Pleochroma a better program.
 
 ## License
 

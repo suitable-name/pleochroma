@@ -7,9 +7,11 @@
 //! # The three tiers
 //!
 //! 1. **Pinned.** Every tier is
-//!    [`pleochroma::geometry::meet_solver::MeetConstraint::ScaleReference`] -- each
-//!    mast is read directly off its own constraint, no solver call, so the design
-//!    previews instantly regardless of tier count. Checked first, unconditionally.
+//!    [`pleochroma::geometry::meet_solver::MeetConstraint::ScaleReference`] and the design
+//!    holds no tier target ([`is_pinned`]) -- each mast is read directly off its own
+//!    constraint, no solver call, so the design previews instantly regardless of tier
+//!    count. Checked first. A design with a target is never pinned: its target tier holds
+//!    a placeholder mast that only the solve resolves.
 //! 2. **Fresh.** At least one tier is free, `last_solved` is aligned with `design`'s
 //!    current tier count (the precondition `resolve_dirty` panics on otherwise), and
 //!    [`DirtySolver::resolve_dirty`] finishes within `budget`. The real solver's
@@ -392,6 +394,22 @@ pub fn display_tools(
     resolved.unwrap_or_default()
 }
 
+/// Whether `design` takes the pinned fast path: no solver call, masts read off the tiers.
+///
+/// True only when every tier is a [`MeetConstraint::ScaleReference`] and the design holds no
+/// tier target. A tier with a target (a depth, a table width, a girdle thickness, a share of
+/// the width, a center point) is authored as `ScaleReference(0.0)`, a placeholder, and
+/// `Design::solve` resolves the real mast from `tier_targets`; reading that tier off its
+/// constraint would draw it at mast 0.0. So a design with a target is never pinned.
+#[must_use]
+pub fn is_pinned(design: &Design) -> bool {
+    design.tier_targets.is_empty()
+        && design
+            .tiers
+            .iter()
+            .all(|tier| matches!(tier.constraint, MeetConstraint::ScaleReference(_)))
+}
+
 /// Every tier's mast read directly off its own [`MeetConstraint::ScaleReference`] --
 /// tier 1 of the module doc comment. Panics if any tier is not `ScaleReference`.
 fn masts_from_pinned_tiers(design: &Design) -> Vec<SolvedTier> {
@@ -470,11 +488,7 @@ pub fn plan_preview_limited(
     clock: &dyn Clock,
     limit: CutLimit,
 ) -> PreviewPlan {
-    if design
-        .tiers
-        .iter()
-        .all(|tier| matches!(tier.constraint, MeetConstraint::ScaleReference(_)))
-    {
+    if is_pinned(design) {
         let pinned = masts_from_pinned_tiers(design);
         let planes = narrow_planes(planes_for_display(design, &pinned, limit));
         return PreviewPlan {

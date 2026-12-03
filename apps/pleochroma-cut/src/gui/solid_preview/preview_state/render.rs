@@ -195,6 +195,7 @@ impl SolidPreviewState {
         let outlines = Arc::clone(&self.outlines);
         let warnings = Arc::clone(&self.warnings);
         let view_mode_note = Arc::clone(&self.view_mode_note);
+        let caption_inset = Arc::clone(&self.caption_inset);
         std::thread::spawn(move || {
             let mut mesh_cache = MeshCache::default();
             let mut rasterizer = SolidRasterizer::new(1, 1);
@@ -203,6 +204,7 @@ impl SolidPreviewState {
             // controller's shared handle at draw time (`SolidPreviewState::outlines`).
             let mut memory = WorkerMemory {
                 outlines: Some(outlines),
+                caption_inset: Some(caption_inset),
                 ..WorkerMemory::default()
             };
             // The last planned frame's `(generation, findings)` -- see below.

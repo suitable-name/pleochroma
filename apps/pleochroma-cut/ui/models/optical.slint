@@ -21,6 +21,17 @@ export global OpticalModel {
     in property <string> limitations: "Analytical light paths at this viewing angle.";
     in property <string> summary: "";
     in property <string> hover_text: "";
+    // The two rock layers of Design Paths (`bridge::optical_overlay::pattern_layers`): drawn from
+    // a look at the whole design, taken on request, and only while the camera is above the girdle.
+    in-out property <bool> static_when_rocked: false;
+    in-out property <bool> viewer_reflection: false;
+    in property <bool> pattern_sensed: false;
+    in property <bool> pattern_looking: false;
+    in property <bool> pattern_from_above: true;
+    in property <bool> pattern_ready: false;
+    in property <string> pattern_note: "";
+    in property <image> pattern_image;
+    callback look_at_design();
     // The viewport's pointer-down and size handlers call this; layer, opacity and map-mode
     // changes do not (the controller's tick republishes those without blanking the layer).
     callback invalidate();

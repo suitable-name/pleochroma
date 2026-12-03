@@ -1,0 +1,66 @@
+golden: Design Paths; floats have three decimals
+fixture: step_cut_emerald
+explore_model_version: 1
+pattern_model_version: 1
+tilt_rating_range_deg: 30
+scored_on: this computer
+stopped_early: false
+base.tier_count: 22
+base.facet_count: 57
+base.girdle: Level
+base.floating: []
+base.figure.table_up.brilliance_pct: 28.182
+base.figure.table_up.fire_index: 6.564
+base.figure.table_up.scintillation_pct: 38.930
+base.figure.table_up.windowing_pct: 27.273
+base.figure.table_up.extinction_pct: 44.545
+base.figure.table_up.doubling_arcmin: 0.540
+base.figure.table_up.contrast: 15.090
+base.figure.table_up.fire_and_scintillation_measured: true
+base.figure.pattern.center: lit=79.268 observer=20.732 dark=0.000 zone=[79.268, 0.000, 20.732] evenness=0.368 static=0.000 flip=6.911 grain=3.905 edge=4.381 spread_deg=2.043 virtual_facets=3 overhead_contrast=5.825
+base.figure.pattern.mid: lit=14.072 observer=85.501 dark=0.426 zone=[12.616, 0.000, 87.384] evenness=0.285 static=46.482 flip=8.760 grain=0.878 edge=9.307 spread_deg=1.458 virtual_facets=38 overhead_contrast=11.008
+base.figure.pattern.rim: lit=33.377 observer=23.598 dark=43.025 zone=[27.400, 32.997, 39.604] evenness=0.935 static=47.718 flip=6.117 grain=0.143 edge=4.802 spread_deg=15.042 virtual_facets=218 overhead_contrast=7.810
+base.figure.pattern.face: lit=32.286 observer=44.000 dark=23.714 zone=[28.900, 13.501, 57.598] evenness=0.911 static=41.714 flip=7.095 grain=0.358 edge=6.384 spread_deg=9.464 virtual_facets=213 overhead_contrast=8.757
+base.figure.pattern_second_grid.center: lit=69.055 observer=24.756 dark=6.189 zone=[73.611, 0.000, 26.389] evenness=0.558 static=0.000 flip=7.546 grain=1.511 edge=8.470 spread_deg=0.672 virtual_facets=7 overhead_contrast=6.620
+base.figure.pattern_second_grid.mid: lit=19.957 observer=79.176 dark=0.868 zone=[17.420, 0.000, 82.580] evenness=0.362 static=49.675 flip=10.756 grain=0.839 edge=8.171 spread_deg=0.985 virtual_facets=40 overhead_contrast=9.410
+base.figure.pattern_second_grid.rim: lit=32.129 observer=30.522 dark=37.349 zone=[25.307, 27.778, 46.915] evenness=0.946 static=46.319 flip=7.129 grain=0.189 edge=4.970 spread_deg=15.023 virtual_facets=182 overhead_contrast=8.190
+base.figure.pattern_second_grid.face: lit=32.170 observer=46.346 dark=21.484 zone=[28.442, 12.161, 59.397] evenness=0.892 static=42.233 flip=8.404 grain=0.424 edge=6.865 spread_deg=8.962 virtual_facets=185 overhead_contrast=8.884
+base.figure.dark_pocket_pct: 0.000
+base.figure.small_tilt_windowing_pct: [33.048, 45.682, 51.880, 53.410]
+base.figure.tilt_means: brilliance=38.650 windowing=46.990 extinction=14.360
+base.figure.tilt_rating_range_deg: 30
+base.figure.shape.volumetric_yield: 0.159
+base.figure.shape.carat_weight: none
+base.figure.shape.depth_pct: 64.000
+base.figure.shape.table_width_pct: 62.053
+base.figure.shape.crown_height_pct: 15.616
+base.figure.shape.pavilion_depth_pct: 45.634
+base.figure.shape.girdle_thickness_pct: 2.750 to 2.750
+base.figure.shape.facet_count: 57
+base.figure.shape.tier_count: 22
+base.figure.shape.smallest_facet_area_w2: 0.003
+base.figure.shape.smallest_facet_mm: none
+weakness.0: CoarseCenter region=Center severity=0.779
+weakness.0.CenterGrainPct: 3.905
+weakness.0.MidGrainPct: 0.878
+weakness.0.CenterVirtualFacets: 3.000
+weakness.1: YieldOrDepth region=Face severity=0.365
+weakness.1.YieldPct: 15.867
+weakness.1.DepthPct: 64.000
+weakness.2: OneNoteCenter region=Center severity=0.309
+weakness.2.CenterZoneEvenness: 0.368
+weakness.2.LargestZonePct: 79.268
+weakness.2.CenterDarkPct: 0.000
+path_count: 0
+tried.Culet: not_tried=None seeds=0 gate_failures=[] too_sensitive=0 worse=0 shown=0
+tried.Split: not_tried=None seeds=8 gate_failures=[GirdleNotLevel=2, UndersizedFacet=3, VanishedFacet=1] too_sensitive=0 worse=2 shown=0
+tried.Table: not_tried=Some(OverBudget) seeds=0 gate_failures=[] too_sensitive=0 worse=0 shown=0
+tried.Star: not_tried=Some(NotApplicable) seeds=0 gate_failures=[] too_sensitive=0 worse=0 shown=0
+tried.Crown: not_tried=None seeds=4 gate_failures=[MoreFloatingTiers=1, VanishedFacet=3] too_sensitive=0 worse=0 shown=0
+tried.Pavilion: not_tried=None seeds=4 gate_failures=[MoreFloatingTiers=1] too_sensitive=0 worse=3 shown=0
+tried.BreakFacets: not_tried=Some(NotApplicable) seeds=0 gate_failures=[] too_sensitive=0 worse=0 shown=0
+tried.Girdle: not_tried=Some(OptionOff) seeds=0 gate_failures=[] too_sensitive=0 worse=0 shown=0
+tried.Merge: not_tried=Some(NotRequested) seeds=0 gate_failures=[] too_sensitive=0 worse=0 shown=0
+tried.Remove: not_tried=Some(NotRequested) seeds=0 gate_failures=[] too_sensitive=0 worse=0 shown=0
+tried.Pair: not_tried=None seeds=2 gate_failures=[] too_sensitive=0 worse=2 shown=0
+tried.Turn: not_tried=None seeds=8 gate_failures=[GirdleNotLevel=4, VanishedFacet=2] too_sensitive=0 worse=2 shown=0

@@ -1122,6 +1122,13 @@ total_atom_density_cm3 = 1.175369e+23
   site = "Octahedral Al (C3)"
   conc_unit = "ppma_all"
   valence = "Fe3+"
+  # Growth chemistry: the bands below were fitted with Fe3+ = 0.15 of the iron (the fixed valence_split of that fit, see the host),
+  # while the fitted sapphires hold nearly all of their iron as Fe3+, which is also what the Fermi model gives. The coefficients
+  # therefore stand for 0.15 of the iron, and per real Fe3+ ion they are 0.15 of the stored value. Without this factor the blue
+  # recipe Fe 1000 + Ti 100 ppm comes out dark green with growth chemistry (L* 23, a* -11, b* +23 at 5 mm, test run of 2026-12-01)
+  # and 400 ppma of iron alone a saturated yellow (b* 91). With it the blue recipe is the blue of the recipe without growth chemistry
+  # again (dE00 2.0), and the iron alone a light yellow (b* 32).
+  growth_chemistry_scale = 0.15
   # Unit basis (review finding 4): the Report coefficients are per ppma of ALL atoms. Derivation: every sigma/alpha pair here implies
   # alpha/sigma = 1.175e17 cm-3 per ppm = 1e-6 x 1.175e23 cm-3 total atoms (docs/chromophores/corundum_chrysoberyl_spinel_garnet-synthetics.md,
   # Discrepancy 4), i.e. 1 ppma_all = 2.5 ppm of Al sites. conc_typical/conc_max are the old ppm_site ranges x 0.4. The coefficients are unchanged.
@@ -1682,7 +1689,7 @@ total_atom_density_cm3 = 1.175369e+23
   excludes = []
   quenched_by = []
   confidence = "derived"
-  # data_version 7 (Fermi model): Octahedral Co2+ (Fermi level above 3.72 eV); GIA 2025: lattice Co2+ in corundum is uncertain.
+  # data_version 7 (Fermi model): Co2+ (Fermi level above 3.72 eV): turquoise blue, and with Co3+ the teal of grown cobalt sapphire; GIA 2025: lattice Co2+ in corundum is uncertain.
 
     [[host.chromophore.band]]
     centre_nm = 914.86
@@ -1706,6 +1713,17 @@ total_atom_density_cm3 = 1.175369e+23
     confidence = "derived"
     source = "Mueller & Guenthard 1966, J. Chem. Phys. 44, 365 (Co2+: Delta 12300 cm-1, B 915), Tanabe-Sugano; strength from the spin-allowed d-d anchor"
 
+    [[host.chromophore.band]]
+    centre_nm = 600.00
+    fwhm_cm1 = 3000.0
+    shape = "gaussian_energy"
+    peak_coeff = 0.0352611
+    pol = { o = 1.0, e = 1.0 }
+    sigma_cm2 = 3.0000e-19
+    transition_class = "spin_allowed"
+    confidence = "derived"
+    source = "GIA 2020 GemNews, bicolor flame-fusion sapphire (G&G 56(1)): a peak near 600 nm assigned to Co2+ (after Schmetzer & Peretti 2000, J. Gemm. 27(1)); strength fitted so that the crystal's two measured ends (Co 140, Cr 4 ppma: teal; Co 120, Cr 470 ppma: purple) read teal and purple when grown from the melt in a neutral atmosphere"
+
   [[host.chromophore]]
   id = "Co3+"
   kind = "ion"
@@ -1719,7 +1737,7 @@ total_atom_density_cm3 = 1.175369e+23
   excludes = []
   quenched_by = []
   confidence = "derived"
-  # data_version 7 (Fermi model): Low-spin Co3+, green to teal in grown cobalt sapphire.
+  # data_version 7 (Fermi model): Low-spin Co3+: green in cobalt sapphire grown in air.
 
     [[host.chromophore.band]]
     centre_nm = 645.00
@@ -1745,14 +1763,14 @@ total_atom_density_cm3 = 1.175369e+23
 
     [[host.chromophore.band]]
     centre_nm = 333.29
-    fwhm_cm1 = 5650.0
+    fwhm_cm1 = 4033.0
     shape = "gaussian_energy"
     peak_coeff = 2.35074
     pol = { o = 1.0, e = 1.0 }
     sigma_cm2 = 2.0000e-17
     transition_class = "charge_transfer"
     confidence = "derived"
-    source = "Dorenbos 2025 Opt. Mater. 164 117007 Fig. 26 (charge-transition level 3.72 eV above the VBM = VB->metal charge-transfer energy)"
+    source = "Dorenbos 2025 Opt. Mater. 164 117007 Fig. 26 (charge-transition level 3.72 eV above the VBM = VB->metal charge-transfer energy); width 0.50 eV as measured for the Ni3+ charge-transfer band (GIA 2023), which the colors of the GIA 2020 cobalt crystal ask for"
 
   [[host.chromophore]]
   id = "Mn4+"
@@ -2171,7 +2189,7 @@ total_atom_density_cm3 = 1.175369e+23
   flux_temperature_k = 1500.0
   oxygen = { ref_ev = -2.02, ref_temperature_k = 1673.15, ref_po2_atm = 0.21, slope_ev_per_k = -0.00122, min_ev = -5.52, source = "Delta mu_O of air at 1400 C (standard O2 potential, slope about -1.22 meV/K); the lower bound is the Al/Al2O3 equilibrium, 3.5 eV below air at 1400 C (Chen et al. 2022 Fig. 1a vs 1b)" }
   carriers = { nc_300k_cm3 = 6.3e18, nv_300k_cm3 = 2.0e20 }
-  check = { vacancy_fail_ppma = 300.0, vacancy_risk_ppma = 100.0, total_dopant_risk_ppma = 500.0, radius_mismatch = 0.30, radius_min_ppma = 50.0, metal_reduction_ef_ev = 6.0, host_radius_angstrom = 0.535, ef_tolerance_ev = 0.05, source = "plan section 5: vacancy and total-dopant limits from GIA 2017 (Emmett et al., G&G 53(1), charge pairing breaks down above a few hundred ppma); radii Shannon 1976 Acta Cryst. A32 751; metal precipitation of Cu under reduction (arXiv 1709.06776), the other metals by analogy" }
+  check = { vacancy_fail_ppma = 300.0, vacancy_risk_ppma = 100.0, total_dopant_risk_ppma = 500.0, radius_mismatch = 0.30, radius_min_ppma = 50.0, metal_reduction_ef_ev = 6.0, host_radius_angstrom = 0.535, ef_tolerance_ev = 0.05, solubility_trust_k = 200.0, source = "plan section 5: vacancy and total-dopant limits from GIA 2017 (Emmett et al., G&G 53(1), charge pairing breaks down above a few hundred ppma); radii Shannon 1976 Acta Cryst. A32 751; metal precipitation of Cu under reduction (arXiv 1709.06776), the other metals by analogy; solubility_trust_k is a judgment, not a measurement: the solubility law of a source is trusted 200 K beyond its measured temperatures (Mg at the melt is 147 K above Greskovich & Brewer), farther out it is an extrapolation and the rule only warns" }
 
     [[host.fermi.atmosphere]]
     id = "reducing"

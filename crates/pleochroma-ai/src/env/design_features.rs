@@ -174,7 +174,16 @@ pub fn validate_design_representation(design: &Design) -> Result<(), String> {
     rough::validate(design)?;
     let inputs = design.meet_tier_inputs();
     let resolver = MeetNameResolver::new(&inputs);
+    let scale_mm = target_scale_mm(design);
     for (index, tier) in design.tiers.iter().enumerate() {
+        if let Some(target) = design.tier_target(index) {
+            if !target.is_usable() {
+                return Err(format!(
+                    "tier {index} carries an unusable target ({target:?}): its value must be \
+                     finite and above zero"
+                ));
+            }
+        }
         program::orbit(
             design,
             &tier.indices,
@@ -196,7 +205,9 @@ pub fn validate_design_representation(design: &Design) -> Result<(), String> {
                 MeetConstraint::ScaleReference(mast) => mast,
                 _ => 0.0,
             },
-            design.tier_target(index).map_or(0.0, target_value),
+            design
+                .tier_target(index)
+                .map_or(0.0, |target| target_value(target, scale_mm)),
         ];
         if !numbers
             .iter()
@@ -265,12 +276,27 @@ impl DesignFeatures {
     }
 }
 
-const fn target_value(target: TierTarget) -> f64 {
+/// The value feature of a target in millimeters: a share of the width is `share * girdle_mm`.
+/// A center point has no value.
+const fn target_value(target: TierTarget, girdle_mm: f64) -> f64 {
     match target {
         TierTarget::DepthMm(value)
         | TierTarget::GirdleThicknessMm(value)
         | TierTarget::TableWidthMm(value) => value,
+        TierTarget::GirdleThicknessRatio(share) | TierTarget::TableWidthRatio(share) => {
+            share * girdle_mm
+        }
+        TierTarget::CenterPoint => 0.0,
     }
+}
+
+/// The stone size a share of the width is converted through, the same rule as the target
+/// solver: the design's girdle diameter when finite and above zero, else `1.0`.
+fn target_scale_mm(design: &Design) -> f64 {
+    design
+        .girdle_diameter_mm
+        .filter(|mm| mm.is_finite() && *mm > 0.0)
+        .unwrap_or(1.0)
 }
 
 fn tier_context(
@@ -304,8 +330,11 @@ fn tier_context(
     let target_kind = match target {
         None => 0.0,
         Some(TierTarget::DepthMm(_)) => 1.0 / 3.0,
-        Some(TierTarget::GirdleThicknessMm(_)) => 2.0 / 3.0,
-        Some(TierTarget::TableWidthMm(_)) => 1.0,
+        // A share of the width is the same constraint as its millimeter twin: same code.
+        Some(TierTarget::GirdleThicknessMm(_) | TierTarget::GirdleThicknessRatio(_)) => 2.0 / 3.0,
+        Some(TierTarget::TableWidthMm(_) | TierTarget::TableWidthRatio(_)) => 1.0,
+        // A center point has no millimeter twin: its own code, one step past the dimensions.
+        Some(TierTarget::CenterPoint) => 4.0 / 3.0,
     };
     let mut values = vec![
         (tier.angle_deg / 90.0) as f32,
@@ -314,7 +343,7 @@ fn tier_context(
         anchor as f32,
         flag(fully),
         target_kind,
-        (target.map_or(0.0, target_value) / 100.0) as f32,
+        (target.map_or(0.0, |t| target_value(t, target_scale_mm(design))) / 100.0) as f32,
         flag(hinge.is_some()),
         hinge.map_or(0.0, |h| (h.point.x / width) as f32),
         hinge.map_or(0.0, |h| (h.point.y / width) as f32),

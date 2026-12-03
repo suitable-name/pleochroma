@@ -16,9 +16,12 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
+
+/// Cancellation flag for entry points without a cancel signal of their own.
+static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(feature = "cuda")]
 mod caliper;
@@ -30,6 +33,10 @@ mod concave;
 mod cuda;
 #[cfg(feature = "cuda")]
 mod normalize;
+#[cfg(feature = "cuda")]
+pub(crate) use cuda::REAL_PLANE_LIMIT;
+#[cfg(feature = "cuda")]
+pub(crate) use normalize::pow2_scale_norm;
 #[cfg(all(test, feature = "cuda"))]
 mod tests;
 #[cfg(feature = "cuda")]
@@ -202,21 +209,26 @@ impl GpuSolid {
     /// # Errors
     /// Returns and latches native CUDA/capacity failures.
     pub fn measure_width(&self, planes: &[(DVec3, f64)]) -> Result<Option<f64>, String> {
-        Ok(self.measure_extent(planes)?.map(|extent| extent.width))
+        Ok(self.measure_extent(planes, &NEVER_CANCELLED)?.map(|extent| extent.width))
     }
 
     /// Axis width and bounding radius, measured together under the rules of
     /// [`Self::measure_width`]. The radius is that of the sphere around the model origin
-    /// that holds every vertex of the arrangement.
+    /// that holds every vertex of the arrangement. `cancel` is polled once per enumerated
+    /// tile, so a cancelled run can interrupt the enumeration instead of waiting it out.
     /// # Errors
-    /// Returns and latches native CUDA/capacity failures.
-    pub fn measure_extent(&self, planes: &[(DVec3, f64)]) -> Result<Option<SolidExtent>, String> {
+    /// Returns and latches native CUDA/capacity failures and cancellations.
+    pub fn measure_extent(
+        &self,
+        planes: &[(DVec3, f64)],
+        cancel: &AtomicBool,
+    ) -> Result<Option<SolidExtent>, String> {
         self.check()?;
         #[cfg(feature = "cuda")]
-        let result = self.width_inner(planes);
+        let result = self.width_inner(planes, cancel);
         #[cfg(not(feature = "cuda"))]
         let result = {
-            let _ = planes;
+            let _ = (planes, cancel);
             Err("CUDA solid feature is unavailable".into())
         };
         self.latch(result)
@@ -311,6 +323,7 @@ impl GpuSolid {
     fn arrange(
         &self,
         planes: &[(DVec3, f64)],
+        cancel: &AtomicBool,
     ) -> Result<Result<topology::Arrangement, SolidStatus>, String> {
         let deduped = normalize::dedup_planes(planes);
         let mut origin = normalize::dedup_origin_indices(planes, &deduped);
@@ -327,7 +340,7 @@ impl GpuSolid {
         let scale = normalize::pow2_scale_norm(max);
         let mut deduped: Vec<_> = deduped.into_iter().map(|(n, m)| (n, m / scale)).collect();
         normalize::merge_near_parallel(&mut deduped, &mut origin);
-        let enumeration = self.runtime.enumerate(&deduped)?;
+        let enumeration = self.runtime.enumerate(&deduped, cancel)?;
         let c = &self.counters;
         let w = &enumeration.work;
         c.arrangements.fetch_add(1, Ordering::Relaxed);
@@ -408,7 +421,7 @@ impl GpuSolid {
         planes: &[(DVec3, f64)],
         tools: &[ToolPrimitive],
     ) -> Result<SolidResult, String> {
-        let arr = match self.arrange(planes)? {
+        let arr = match self.arrange(planes, &NEVER_CANCELLED)? {
             Ok(arr) => arr,
             Err(status) => {
                 Self::cache_width(&self.build_widths, planes, None);
@@ -445,7 +458,11 @@ impl GpuSolid {
     }
 
     #[cfg(feature = "cuda")]
-    fn width_inner(&self, planes: &[(DVec3, f64)]) -> Result<Option<SolidExtent>, String> {
+    fn width_inner(
+        &self,
+        planes: &[(DVec3, f64)],
+        cancel: &AtomicBool,
+    ) -> Result<Option<SolidExtent>, String> {
         let key = plane_key(planes);
         // Optical widths have their own cache, so build results cannot evict them.
         for cache in [&self.widths, &self.build_widths] {
@@ -460,7 +477,7 @@ impl GpuSolid {
                 return Ok(extent);
             }
         }
-        let extent = match self.arrange(planes)? {
+        let extent = match self.arrange(planes, cancel)? {
             Err(_) => None,
             Ok(arr) => {
                 let rings = topology::face_rings(&arr);

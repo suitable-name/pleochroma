@@ -11,7 +11,7 @@ use super::{
     },
     numbers::check_numbers,
     schema::{
-        CONCAVE_FRAME_V0, CONCAVE_FRAME_V1, DESIGN_FORMAT, DESIGN_VERSION_MEET_PICKS, DesignFile,
+        CONCAVE_FRAME_V0, CONCAVE_FRAME_V1, DESIGN_FORMAT, DESIGN_VERSION_TARGET_KINDS, DesignFile,
         MAX_DESIGN_TIERS, is_design_format,
     },
 };
@@ -190,10 +190,10 @@ pub fn check_header(text: &str) -> Result<u32, DesignFileError> {
     }
     match header.version {
         None => Err(DesignFileError::MissingVersion),
-        Some(v) if v > i64::from(DESIGN_VERSION_MEET_PICKS) => {
+        Some(v) if v > i64::from(DESIGN_VERSION_TARGET_KINDS) => {
             Err(DesignFileError::UnsupportedVersion {
                 found: v,
-                supported: DESIGN_VERSION_MEET_PICKS,
+                supported: DESIGN_VERSION_TARGET_KINDS,
             })
         }
         Some(v) if v < 1 => Err(DesignFileError::InvalidVersion(v)),
@@ -360,12 +360,12 @@ fn check_writable_header(file: &DesignFile) -> Result<(), DesignFileError> {
         });
     }
     let needed = file.needed_version();
-    if file.version < needed || file.version > DESIGN_VERSION_MEET_PICKS {
+    if file.version < needed || file.version > DESIGN_VERSION_TARGET_KINDS {
         return Err(DesignFileError::InvalidField {
             field: "version",
             reason: format!(
                 "{} is not between {needed}, the lowest version that can hold this document, \
-                 and {DESIGN_VERSION_MEET_PICKS}, the newest this build reads",
+                 and {DESIGN_VERSION_TARGET_KINDS}, the newest this build reads",
                 file.version
             ),
         });

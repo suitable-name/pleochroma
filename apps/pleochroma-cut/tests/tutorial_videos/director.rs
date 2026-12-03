@@ -40,6 +40,7 @@ use uiprobe::{
     screenshot,
 };
 
+pub mod episode;
 mod health;
 mod verdict_popup;
 
@@ -113,6 +114,8 @@ pub struct Film<'a> {
     pub(crate) perform_n: usize,
     /// The secondary window drawn into the video ("help" or "rough planner"), if any.
     pub(crate) attached_window: Option<&'static str>,
+    /// The captions of the steps of a design video; `None` while a tutorial is filmed.
+    pub(crate) cues: Option<episode::Cues>,
 }
 
 /// Films tutorial `id` into `<out>/<section>/<nn>-<id>.mp4` (and its `.srt` and `.chapters.txt`).
@@ -175,6 +178,7 @@ pub fn film(ctx: &mut Ctx<'_>, cfg: &Config, id: &str) -> Result<(), String> {
         stage_state: StageState::default(),
         perform_n: 0,
         attached_window: None,
+        cues: None,
     };
     if !needs_design {
         film.stage(&opening, false)?;
@@ -188,6 +192,8 @@ pub fn film(ctx: &mut Ctx<'_>, cfg: &Config, id: &str) -> Result<(), String> {
 /// With `rough_color_plan` (the Rough Color lessons) a saved plan with a stored rough color is
 /// written into the library before the app starts.
 fn launch(ctx: &mut Ctx<'_>, cfg: &Config, rough_color_plan: bool) -> Result<(), String> {
+    // A video that stopped between Start Queue and Pause Queue must not hold the next one's jobs.
+    pleochroma_cut::harness_support::hold_render_jobs(false);
     match &cfg.library {
         Some(database) => {
             relaunch_with_database_seeded(ctx, database, rough_color_plan)?;
@@ -205,6 +211,15 @@ fn launch(ctx: &mut Ctx<'_>, cfg: &Config, rough_color_plan: bool) -> Result<(),
             }
         }
     }
+    check_debug_info(ctx)
+}
+
+/// Checks, once per process, that the app was built with Slint debug info.
+///
+/// # Errors
+///
+/// The app has none. The run is then aborted: no scenario could find a control.
+fn check_debug_info(ctx: &Ctx<'_>) -> Result<(), String> {
     if !DEBUG_INFO_CHECKED.swap(true, Ordering::SeqCst)
         && let Err(message) = require_debug_info(&ctx.app.main_view().root)
     {
@@ -488,6 +503,10 @@ impl Film<'_> {
 
     /// The chapter, the caption cues and the reading hold of step `n`.
     fn read(&mut self, n: usize) -> Result<(), String> {
+        // A design video has a caption for the step, not a text to read.
+        if self.cues.is_some() {
+            return self.series_caption(n);
+        }
         let current = self.ui.global::<GuideModel>().get_current();
         let mut body: Vec<String> = vec![current.intro.to_string()];
         body.extend(

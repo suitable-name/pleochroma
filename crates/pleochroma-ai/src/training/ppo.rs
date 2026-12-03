@@ -34,11 +34,29 @@ impl LrSchedule {
     }
 }
 
+/// The learning rate an update actually applies: the schedule value at `update_index`, floored
+/// at `floor * base`, so a linear decay ends at the floor instead of zero (a floor of `1.0`
+/// keeps the base rate over the whole run). Shared by the PPO and imitation update bodies.
+#[must_use]
+pub fn effective_learning_rate(
+    base: f32,
+    schedule: LrSchedule,
+    floor: f32,
+    update_index: u64,
+) -> f32 {
+    schedule.learning_rate(base, update_index).max(base * floor)
+}
+
 /// Hyperparameters for PPO training of gemstone optimizer and retarget policies.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PpoConfig {
     /// Learning rate for Adam optimizer (peak value when a decaying schedule is used).
     pub learning_rate: f32,
+    /// Floor of the learning-rate decay, as a fraction of the base rate (see
+    /// [`crate::training::ImitationConfig::lr_floor`]); default `0.0`. Part of the recovery
+    /// identity, so a resume cannot change it silently.
+    #[serde(default)]
+    pub lr_floor: f32,
     /// Learning-rate schedule over optimizer updates.
     #[serde(default)]
     pub lr_schedule: LrSchedule,
@@ -69,6 +87,7 @@ pub struct PpoConfig {
     /// the optimizer state layout, so recovery snapshots stay compatible. Intended range
     /// `1e-5..1e-4` for the parameter-heavy input projections. Keep it identical across a resumed
     /// run (it is part of the recovery identity).
+    #[serde(default)]
     pub weight_decay: f32,
     /// Target KL divergence; the epoch loop stops after the first mini-batch whose approximate KL
     /// exceeds `1.5 * target_kl`, so a bad epoch cannot run to its end.
@@ -79,6 +98,7 @@ impl Default for PpoConfig {
     fn default() -> Self {
         Self {
             learning_rate: 1e-4,
+            lr_floor: 0.0,
             lr_schedule: LrSchedule::Constant,
             gamma: 0.99,
             gae_lambda: 0.95,
@@ -120,6 +140,7 @@ impl PpoConfig {
             }
         }
         positive("learning_rate", self.learning_rate)?;
+        unit("lr_floor", self.lr_floor)?;
         unit("gamma", self.gamma)?;
         unit("gae_lambda", self.gae_lambda)?;
         positive("clip_epsilon", self.clip_epsilon)?;
@@ -211,6 +232,24 @@ mod tests {
     }
 
     #[test]
+    fn the_effective_learning_rate_floors_a_linear_decay() {
+        let linear = LrSchedule::Linear { total_updates: 10 };
+        // No floor reproduces the historical decay-to-zero behavior.
+        assert_eq!(effective_learning_rate(1e-3, linear, 0.0, 0), 1e-3);
+        assert_eq!(effective_learning_rate(1e-3, linear, 0.0, 10), 0.0);
+        // A floor keeps the tail of the run moving, at and beyond the horizon.
+        assert!((effective_learning_rate(1e-3, linear, 0.1, 10) - 1e-4).abs() < 1e-12);
+        assert!((effective_learning_rate(1e-3, linear, 0.1, 99) - 1e-4).abs() < 1e-12);
+        // A floor of one keeps the base rate over the whole run; constant schedules are
+        // untouched by any floor.
+        assert_eq!(effective_learning_rate(1e-3, linear, 1.0, 7), 1e-3);
+        assert_eq!(
+            effective_learning_rate(2e-4, LrSchedule::Constant, 0.0, 1234),
+            2e-4
+        );
+    }
+
+    #[test]
     fn default_config_is_valid_and_bad_values_are_rejected() {
         assert!(PpoConfig::default().validate().is_ok());
         let bad = PpoConfig {
@@ -220,6 +259,16 @@ mod tests {
         assert!(bad.validate().is_err());
         let bad = PpoConfig {
             learning_rate: f32::NAN,
+            ..PpoConfig::default()
+        };
+        assert!(bad.validate().is_err());
+        let bad = PpoConfig {
+            lr_floor: 1.5,
+            ..PpoConfig::default()
+        };
+        assert!(bad.validate().is_err());
+        let bad = PpoConfig {
+            lr_floor: f32::NAN,
             ..PpoConfig::default()
         };
         assert!(bad.validate().is_err());
@@ -234,6 +283,7 @@ mod tests {
     fn defaults_are_the_documented_ones() {
         let c = PpoConfig::default();
         assert_eq!(c.learning_rate, 1e-4);
+        assert_eq!(c.lr_floor, 0.0);
         assert_eq!(c.mini_batch_size, 128);
         assert_eq!(c.entropy_coeff, 0.002);
         assert_eq!(c.target_kl, 0.02);

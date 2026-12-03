@@ -261,7 +261,14 @@ floats over it as glass:
   (**Copy the Face-Up Figures**); the chevron in its
   header folds it to one line such as "Bril 55.7 · Wind 12.1 · Ext 32.2". It folds by
   itself in a narrow view, and the choice is remembered. A flagged value carries an
-  amber dot and is announced as outside the usual range.
+  amber dot and is announced as outside the usual range. In the Advanced interface a
+  second card, **CENTER**, stands under it once the center of the face has been rated:
+  **Reflection** (the share of the center that mirrors the viewer; amber-flagged when high),
+  **Static** (the share that looks the same in every pose of a small rock) and **Light mix**
+  (0 to 100, how many directions the center returns light from). They are rated on request
+  and never per frame, table up and rocked under the Grading tray, whatever the viewport's
+  light: press **Look at This Design** in the Optical Diagnostics panel (Chapter 9) or in the
+  Paths view (Chapter 31). A change to the design takes the card away until the next look.
 - **Bottom right**, in a traced view: the **status pill**: a pause or resume button
   and the state ("Live" or "Paused"), the stage, "96 / 256 samples" and the time left. It turns
   amber when the render is paused or held back by an export, a batch, or a long action:

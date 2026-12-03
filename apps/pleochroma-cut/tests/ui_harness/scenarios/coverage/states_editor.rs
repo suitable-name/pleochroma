@@ -21,7 +21,9 @@
 use super::{
     super::{Piece, dialogs, existing_install},
     overlay_states::{Base, NONE, State, deny, design_tab, edit_tab, inspector, press},
-    overlays, state_pieces,
+    overlays,
+    rows_color::settle_design,
+    state_pieces,
     states_reach::{library_list_open, type_into},
 };
 use crate::support::{
@@ -243,10 +245,21 @@ fn viewport_states() -> Vec<State> {
             deny: NONE,
             open: |a| {
                 edit_tab(a);
-                wait_settled(a);
-                // The notice shows after a verdict that cut facets away; the harness writes the
-                // five properties the verdict presenter writes.
+                // The first verdict of a design hides a notice written before it (it only sets
+                // the baseline, `verdict::notice_change`), so the state waits for the verdict of
+                // the template's solve, not only for the solve. A later verdict on the same
+                // design (the frame of the picture asks for one) repeats it and changes nothing.
+                settle_design(a.ui());
                 let verdict = a.ui().global::<VerdictModel>();
+                // The problem banner has the slot before the notice (`VanishNoticeState.shown`)
+                // and shows for a design with a Problem once its verdict has landed. Its own
+                // cross closes it, and the app remembers that for the problem it words. Since
+                // this state waits for the verdict, its pass listed the controls without the
+                // notice (the runs of 2026-12-01 12:42 and 15:23); what held the notice back
+                // is reported by the press in `reach_presses::edit_banners`.
+                verdict.invoke_problem_banner_dismiss();
+                // The notice shows after a verdict that cut facets away; the harness writes the
+                // properties the verdict presenter writes.
                 verdict.set_vanish_notice_text("This cut away Pavilion Main.".into());
                 verdict.set_vanish_notice_tier(0);
                 verdict.set_vanish_notice_tier_label("Pavilion Main".into());
@@ -570,7 +583,8 @@ fn concave_data(name: &str, angle: &str) -> ConcaveFormData {
     }
 }
 
-/// The unsaved-draft banner (the selection moved on), the tier-changed-under-the-draft banner,
+/// The draft banner (the selection moved on over a value the design refuses, or over a new
+/// concave tier's draft), the tier-changed-under-the-draft banner,
 /// Remove Relation (a tier that follows another), and the same two banners of the concave form.
 #[expect(
     clippy::too_many_lines,
@@ -586,7 +600,9 @@ fn tier_form_states() -> Vec<State> {
             deny: NONE,
             open: |a| {
                 inspector(a, 0);
-                let _ = type_into(a, "Angle in Degrees", "33.3");
+                // A value the design refuses (an angle beyond 90 degrees): a value it takes is
+                // applied when the selection moves on, and no notice appears.
+                let _ = type_into(a, "Angle in Degrees", "95");
                 a.ui().global::<EditorModel>().set_selected_tier_index(1);
                 pump(300);
             },
@@ -602,6 +618,30 @@ fn tier_form_states() -> Vec<State> {
                 let _ = dialogs::nudge_first_tier(a.ui());
                 pump(400);
             },
+        },
+        State {
+            // Meets on Center Point: no value row, and the choice carries its own hint.
+            name: "Tier form, Meets on Center Point",
+            base: Base::Design,
+            scope,
+            deny: NONE,
+            open: |a| tier_on_meets(a, 6, "", false),
+        },
+        State {
+            // Girdle with the unit switch on "%": the field holds the number only.
+            name: "Tier form, Meets Girdle in percent",
+            base: Base::Design,
+            scope,
+            deny: NONE,
+            open: |a| tier_on_meets(a, 4, "2", true),
+        },
+        State {
+            // Girdle with the unit switch on "mm".
+            name: "Tier form, Meets Girdle in millimeters",
+            base: Base::Design,
+            scope,
+            deny: NONE,
+            open: |a| tier_on_meets(a, 4, "0.14", false),
         },
         State {
             name: "Tier form, tier that follows a relation",
@@ -725,6 +765,28 @@ fn tier_form_states() -> Vec<State> {
             open: concave_cone_selected,
         },
     ]
+}
+
+/// The Tier form on the second tier with its Meets set to `kind` (a form kind, 0 to 6), `text`
+/// and, for a girdle or table value, the unit `share` (percent of the stone's width). The model is
+/// `in`, Rust-owned: the row is patched, then the selection moves from tier 1 to tier 2 so the
+/// form loads it clean (the form is not dirty, so nothing is applied or asked).
+fn tier_on_meets(a: &HarnessApp, kind: i32, text: &str, share: bool) {
+    inspector(a, 0);
+    wait_settled(a);
+    let editor = a.ui().global::<EditorModel>();
+    let rows = editor.get_tiers();
+    let Some(mut row) = rows.row_data(1) else {
+        return;
+    };
+    row.constraint_kind = kind;
+    row.constraint_text = text.into();
+    row.constraint_share = share;
+    editor.set_selected_tier_index(0);
+    pump(200);
+    rows.set_row_data(1, row);
+    editor.set_selected_tier_index(1);
+    pump(300);
 }
 
 /// A saved concave tier cut with a cone, selected: the form's "Tool Included Angle in Degrees"

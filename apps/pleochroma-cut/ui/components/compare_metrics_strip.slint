@@ -17,6 +17,7 @@ import { Theme } from "../theme.slint";
 import { CompareModel } from "../models/compare.slint";
 import { TiltWindows } from "../shared/tilt_windows.slint";
 import { ActionButton } from "chip_toggle.slint";
+import { PatternMapPair } from "pattern_map_pair.slint";
 
 // A column heading of the figures table, with its plain-language tooltip.
 component StripHeading inherits Rectangle {
@@ -87,6 +88,40 @@ component ZoneKey inherits HorizontalLayout {
     Text { text: root.label; font-size: 10px; color: Theme.text-muted; vertical-alignment: center; }
 }
 
+// The "Rate the Pattern" row: stands in place of the three pattern rows while a side has no pattern
+// figures. The button measures both sides on demand (about 66 units) and never runs by itself; while
+// it runs it is disabled and reads "Rating…".
+component RateRow inherits Rectangle {
+    height: 26px;
+    background: Theme.accent-cyan.with-alpha(0.14);
+
+    HorizontalLayout {
+        spacing: 6px;
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            text: CompareModel.pattern_missing;
+            font-size: 11px;
+            color: Theme.text-primary;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        VerticalLayout {
+            alignment: center;
+            ActionButton {
+                width: 108px;
+                height: 22px;
+                text: CompareModel.pattern_state == 2 ? "Rating…" : "Rate the Pattern";
+                hint: "Measure the viewer's reflection, the static area and the light mix of both stones, rocked up to 6° under the grading tray. It takes a few seconds on a background thread and never starts by itself.";
+                fill: Theme.surface-control;
+                hover_fill: Theme.surface-control-hover;
+                enabled: CompareModel.pattern_state == 1;
+                clicked => { CompareModel.pattern_requested(); }
+            }
+        }
+    }
+}
+
 component MetricTable inherits VerticalLayout {
     alignment: start;
     in property <bool> with_header: true;
@@ -95,6 +130,9 @@ component MetricTable inherits VerticalLayout {
 
     for row[i] in CompareModel.metric_rows: VerticalLayout {
         spacing: 0px;
+
+        // Before the pattern rows are rated, one row with the button stands where they will be.
+        if (CompareModel.pattern_state == 1 || CompareModel.pattern_state == 2) && i == CompareModel.pattern_first_row: RateRow { }
 
         // The caption of the three tilt rows, which are always the last three once they are in.
         if CompareModel.tilt_done && i == CompareModel.metric_rows.length - 3: Text {
@@ -111,9 +149,14 @@ component MetricTable inherits VerticalLayout {
             height: 18px;
             // The three tilt rows are the last three once they are in.
             property <bool> is_tilt: CompareModel.tilt_done && i >= CompareModel.metric_rows.length - 3;
+            // The three pattern rows stand after Contrast, before the tilt rows.
+            property <bool> is_pattern: CompareModel.pattern_row_count > 0 && i >= CompareModel.pattern_first_row && i < CompareModel.pattern_first_row + CompareModel.pattern_row_count;
             property <string> note: self.is_tilt
                 ? "The mean over four tilt axes, tilted up " + TiltWindows.displayed_plain + " each way. See the glossary."
-                : "The figures are a table-up estimate. See the glossary.";
+                : (self.is_pattern
+                    ? "Rated table up and rocked by up to 6° under the grading tray. Not the viewport's light."
+                    : "The figures are a table-up estimate. See the glossary.");
+            background: self.is_pattern ? Theme.accent-cyan.with-alpha(0.14) : transparent;
 
             accessible-role: AccessibleRole.list-item;
             accessible-label: row.label + ": " + row.before + " before, " + row.after + " after, change " + row.change + ", " + row.verdict;
@@ -145,6 +188,9 @@ component MetricTable inherits VerticalLayout {
             }
         }
     }
+
+    // No tilt rows after the pattern rows: the "Rate the Pattern" row closes the table.
+    if (CompareModel.pattern_state == 1 || CompareModel.pattern_state == 2) && CompareModel.pattern_first_row >= CompareModel.metric_rows.length: RateRow { }
 
     // Zones (ASET-style): neutral, so no tone, only the two bars and what moved.
     if CompareModel.has_aset: Rectangle {
@@ -181,12 +227,58 @@ component MetricSummary inherits VerticalLayout {
     horizontal-stretch: 1;
     alignment: start;
     spacing: 6px;
+    // The pair draws 192 px maps where its room is narrower than 560 px; the strip works the room
+    // out from its own width, so the pair's size never feeds back into it.
+    in property <bool> pair_narrow: false;
 
     if CompareModel.metric_summary != "": Text {
         text: CompareModel.metric_summary;
         font-size: 13px;
         color: Theme.text-primary;
         wrap: word-wrap;
+    }
+
+    // Rated: the sentence built from the pattern figures, then the pair of maps.
+    if CompareModel.pattern_state == 3 && CompareModel.pattern_sentence != "": Text {
+        text: CompareModel.pattern_sentence;
+        font-size: 13px;
+        color: Theme.text-primary;
+        wrap: word-wrap;
+    }
+
+    if CompareModel.pattern_state == 3: PatternMapPair {
+        left_static: CompareModel.pattern_before_static;
+        right_static: CompareModel.pattern_after_static;
+        left_reflection: CompareModel.pattern_before_reflection;
+        right_reflection: CompareModel.pattern_after_reflection;
+        left_label: "Before";
+        right_label: "After";
+        narrow: root.pair_narrow;
+        layer <=> CompareModel.pattern_layer;
+    }
+
+    // Not rated: no pair, no segment and no single map, one frame as wide as the pair and no sentence.
+    if CompareModel.pattern_state == 1 || CompareModel.pattern_state == 2: HorizontalLayout {
+        alignment: start;
+        Rectangle {
+            width: root.pair_narrow ? 392px : 520px;
+            height: 120px;
+            background: Theme.bg-input;
+            border-radius: Theme.radius-sm;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            Text {
+                x: 12px;
+                width: parent.width - 24px;
+                height: parent.height;
+                text: "The maps show when both sides are rated.";
+                font-size: 11px;
+                color: Theme.text-muted;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                wrap: word-wrap;
+            }
+        }
     }
 
     if CompareModel.metric_note != "": Text {
@@ -222,9 +314,13 @@ component MetricSummary inherits VerticalLayout {
     }
 
     if CompareModel.metric_rows.length > 0: Text {
-        text: (CompareModel.tilt_done
-            ? "Table up under the viewport lighting. Tilt rows are means over four axes, tilted up " + TiltWindows.displayed_plain + " each way, under the Grading tray with a 16° head shadow."
-            : "Table up under the viewport lighting, each side in its own material.")
+        // Names both lightings: the viewport's for the table-up rows, the grading tray for the tilt
+        // and pattern rows.
+        text: (CompareModel.pattern_state == 0
+            ? "Table up under the viewport lighting, each side in its own material."
+            : "Table up under the viewport lighting."
+                + (CompareModel.tilt_done ? " Tilt rows are means over four axes, tilted up " + TiltWindows.displayed_plain + " each way." : "")
+                + " The pattern rows and maps are rated table up and rocked by up to 6° under the grading tray.")
             + (CompareModel.has_aset ? " The zones and Contrast do not depend on the lighting." : "");
         font-size: 11px;
         color: Theme.text-muted;
@@ -237,9 +333,14 @@ export component CompareMetricsStrip inherits Rectangle {
     in property <length> height_budget: 1000px;
     property <bool> has_rows: CompareModel.metric_rows.length > 0;
     property <bool> narrow: root.width < 650px;
+    // The room the right column has: the whole strip when it is narrow, else what the table leaves.
+    property <length> summary_room: root.narrow ? root.width - 40px : root.width - 48px - (root.width >= 900px ? 460px : 340px);
     // Rows, the zones row and its legend.
-    property <length> table_height: (CompareModel.metric_rows.length + 1 + (CompareModel.has_aset ? 2 : 0) + (CompareModel.tilt_done ? 1 : 0)) * 18px + (CompareModel.has_aset ? 2px : 0px);
-    property <length> content_height: root.has_rows ? (root.narrow ? root.table_height + 228px : max(root.table_height + 16px, 150px)) : 80px;
+    property <bool> rate_row: CompareModel.pattern_state == 1 || CompareModel.pattern_state == 2;
+    property <length> table_height: (CompareModel.metric_rows.length + 1 + (CompareModel.has_aset ? 2 : 0) + (CompareModel.tilt_done ? 1 : 0)) * 18px + (CompareModel.has_aset ? 2px : 0px) + (root.rate_row ? 26px : 0px);
+    // The right column: the sentences and notes, and the pair (a segment, two maps, their captions) or the frame.
+    property <length> pair_height: CompareModel.pattern_state == 3 ? (root.narrow ? 300px : 380px) : (root.rate_row ? 132px : 0px);
+    property <length> content_height: root.has_rows ? (root.narrow ? root.table_height + 228px + root.pair_height : max(root.table_height + 16px, 150px + root.pair_height)) : 80px;
     height: min(root.content_height, root.height_budget);
     border-radius: Theme.radius-sm;
     background: Theme.bg-card;
@@ -260,7 +361,7 @@ export component CompareMetricsStrip inherits Rectangle {
                 width: max(1px, root.width - 16px - 12px);
                 spacing: 8px;
                 if root.has_rows: MetricTable { with_header: false; }
-                MetricSummary { }
+                MetricSummary { pair_narrow: root.summary_room < 560px; }
             }
         }
     }
@@ -269,16 +370,16 @@ export component CompareMetricsStrip inherits Rectangle {
     if !root.narrow: ScrollView {
         width: root.width;
         height: root.height;
-        Rectangle {
+        // A layout, not a Rectangle of fixed height: a scroll area centers a child that is taller
+        // than itself, and the strip's content grows with the pair of maps.
+        HorizontalLayout {
             width: max(1px, root.width - 16px);
-            height: root.content_height;
-            HorizontalLayout {
-                padding: 8px;
-                spacing: 16px;
-                // A wide window gives the table room to breathe instead of leaving the strip's right half empty.
-                if root.has_rows: MetricTable { width: root.width >= 900px ? 460px : 340px; }
-                MetricSummary { horizontal-stretch: 1; }
-            }
+            padding: 8px;
+            spacing: 16px;
+            alignment: start;
+            // A wide window gives the table room to breathe instead of leaving the strip's right half empty.
+            if root.has_rows: MetricTable { width: root.width >= 900px ? 460px : 340px; }
+            MetricSummary { horizontal-stretch: 1; pair_narrow: root.summary_room < 560px; }
         }
     }
 }

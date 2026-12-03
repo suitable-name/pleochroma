@@ -264,6 +264,10 @@ pub(super) fn narrow_compat(
                     DirectionMatch::Exact => directions_match(da, db),
                 }
             } else {
+                // A `None` direction is a channel that cannot transmit here, so its `path_pdf`
+                // is already zero and its radiance is zero. Leaving the pair compatible adds
+                // nothing to any family's density sum and no radiance to any leaf, so the
+                // bit never changes a weight; clearing it would give the same result.
                 true
             };
             if !matches {

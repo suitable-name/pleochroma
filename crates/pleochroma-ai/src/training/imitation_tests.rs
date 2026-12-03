@@ -254,6 +254,10 @@ fn all_finite(m: &ImitationMetrics) -> bool {
         m.cosine,
         m.action_loss,
         m.gain_loss,
+        m.zero_loss,
+        m.zero_sens,
+        m.zero_action,
+        m.zero_gain,
         m.grad_norm,
         m.packing_ms,
         m.update_ms,
@@ -281,6 +285,10 @@ fn older_serialized_imitation_metrics_default_component_support_and_timings() {
     assert_eq!(metrics.component_support, [0; N_COMPONENTS]);
     assert_eq!((metrics.packing_ms, metrics.update_ms), (0.0, 0.0));
     assert_eq!(metrics.stages, ImitationStageDiagnostics::default());
+    assert_eq!(metrics.zero_loss, 0.0);
+    assert_eq!(metrics.zero_sens, 0.0);
+    assert_eq!(metrics.zero_action, 0.0);
+    assert_eq!(metrics.zero_gain, 0.0);
 }
 
 fn metric_core(mut metrics: ImitationMetrics) -> ImitationMetrics {
@@ -334,6 +342,7 @@ fn bounded(updates: usize, mini_batch: usize) -> ImitationConfig {
 fn defaults_are_the_documented_ones() {
     let config = ImitationConfig::default();
     assert_eq!(config.learning_rate, 3e-4);
+    assert_eq!(config.lr_floor, 0.0);
     assert_eq!(config.lr_schedule, LrSchedule::Constant);
     assert_eq!(config.mini_batch_size, 256);
     assert_eq!(config.epochs_per_round, 2);
@@ -348,12 +357,15 @@ fn defaults_are_the_documented_ones() {
 #[test]
 fn validate_refuses_every_out_of_range_field() {
     type Damage = fn(&mut ImitationConfig);
-    let cases: [(&str, Damage); 15] = [
+    let cases: [(&str, Damage); 18] = [
         ("zero mini-batch", |c| c.mini_batch_size = 0),
         ("zero epochs", |c| c.epochs_per_round = 0),
         ("zero learning rate", |c| c.learning_rate = 0.0),
         ("negative learning rate", |c| c.learning_rate = -1e-3),
         ("NaN learning rate", |c| c.learning_rate = f32::NAN),
+        ("negative lr floor", |c| c.lr_floor = -1e-3),
+        ("lr floor above one", |c| c.lr_floor = 1.5),
+        ("NaN lr floor", |c| c.lr_floor = f32::NAN),
         ("negative cosine coefficient", |c| c.cosine_coeff = -0.1),
         ("NaN cosine coefficient", |c| c.cosine_coeff = f32::NAN),
         ("negative action coefficient", |c| c.action_coeff = -0.1),

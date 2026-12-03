@@ -44,12 +44,23 @@ __device__ float wave_index(Mat m,V k,int mode){
  if(ab&&bg)return (m.na+m.nb+m.ng)/3.0f;
  if(ab||bg){float no=ab?(m.na+m.nb)*0.5f:(m.nb+m.ng)*0.5f;
  float ne=ab?m.ng:m.na;float e=effective(no,ne,k,ab?m.g:m.a,false);return mode?fmaxf(no,e):fminf(no,e);}
+ // Genuinely biaxial: the shifted solve in y = x - 1/n_beta^2, mirroring
+ // BiaxialIndicatrix::wave_indices op for op. The coefficient differences come from the
+ // index differences (Sterbenz-exact) and the roots are paired via their product, so no
+ // result is a difference of nearly equal numbers; the naive B^2 - 4C form keeps only two
+ // digits in f32 for weakly birefringent gems. Mode 0 is the fast ray (x_hi), mode 1 the
+ // slow ray (x_lo), as before.
  V l=local(m,k);float a=l.x*l.x,b=l.y*l.y,g=l.z*l.z;
- float b1=1.0f/(m.na*m.na),b2=1.0f/(m.nb*m.nb),b3=1.0f/(m.ng*m.ng);
- float bigb=fmaf(a,b2+b3,fmaf(b,b1+b3,g*(b1+b2)));
- float bigc=fmaf(a,b2*b3,fmaf(b,b1*b3,g*b1*b2));
- float disc=sqrtf(fmaxf(fmaf(bigb,bigb,-4.0f*bigc),0.0f));
- float x=mode?0.5f*(bigb-disc):0.5f*(bigb+disc);
+ float nb2=m.nb*m.nb,b_mid=1.0f/nb2;
+ float p=(m.nb-m.na)*(m.nb+m.na)/((m.na*m.na)*nb2);
+ float q=(m.ng-m.nb)*(m.ng+m.nb)/(nb2*(m.ng*m.ng));
+ float lin=fmaf(q,a+b,-(p*(b+g)));
+ float prod=b*p*q;
+ float disc=sqrtf(fmaxf(fmaf(lin,lin,4.0f*prod),0.0f));
+ float y_lo,y_hi;
+ if(lin>=0.0f){y_lo=-0.5f*(lin+disc);y_hi=y_lo==0.0f?0.0f:-prod/y_lo;}
+ else{y_hi=0.5f*(disc-lin);y_lo=y_hi==0.0f?0.0f:-prod/y_hi;}
+ float x=b_mid+(mode?y_lo:y_hi);
  return 1.0f/sqrtf(fmaxf(x,1e-12f));
 }
 __device__ V biaxial_e(Mat m,V k,int mode){

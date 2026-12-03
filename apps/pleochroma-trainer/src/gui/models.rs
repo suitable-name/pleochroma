@@ -65,14 +65,10 @@ pub fn is_known_tier(code: &str) -> bool {
     TIERS.iter().any(|tier| tier.code_str() == code)
 }
 
-/// The split name the picker shows.
+/// The split name the picker shows; the one place the word lives is
+/// [`DesignSplit::label`].
 pub const fn split_name(split: DesignSplit) -> &'static str {
-    match split {
-        DesignSplit::Train => "Train",
-        DesignSplit::Validation => "Validation",
-        DesignSplit::Test => "Test",
-        DesignSplit::Skipped => "Skipped",
-    }
+    split.label()
 }
 
 /// Case-insensitive substring match on the title or the file name; an empty filter matches all.

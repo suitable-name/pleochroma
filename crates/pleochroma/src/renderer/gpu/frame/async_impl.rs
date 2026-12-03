@@ -55,6 +55,10 @@ impl GpuFrameRenderer {
     /// behind [`GpuContext::acquire`]. Pipeline compilation is synchronous on every target,
     /// so nothing else here needs `.await`.
     ///
+    /// The renderer starts on the default [`GpuPipelineKind`], and [`Self::accumulate_async`] always
+    /// runs the megakernel: it never reads the pipeline kind, so [`Self::set_pipeline_kind`] has
+    /// no effect on it.
+    ///
     /// # Errors
     ///
     /// Same conditions as [`Self::new`]'s -- most commonly, the browser has no WebGPU

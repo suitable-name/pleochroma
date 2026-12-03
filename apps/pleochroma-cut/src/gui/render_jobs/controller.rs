@@ -584,6 +584,24 @@ struct UiSink {
     ui: Weak<MainWindow>,
     job_id: i64,
     last_progress: Option<Instant>,
+    /// The job's stop flag, which ends the harness's hold (`harness_support::hold_render_jobs`).
+    #[cfg(feature = "ui-harness")]
+    cancel: Arc<AtomicBool>,
+}
+
+#[cfg(feature = "ui-harness")]
+impl UiSink {
+    /// After a tick that shows progress (`fraction` above 0 and below 1): waits, between two
+    /// sample batches, while the harness holds render jobs and the job is not told to stop.
+    /// Pause, Cancel and closing the app set the stop flag, so they end the wait.
+    fn hold_after(&self, fraction: f32) {
+        if fraction <= 0.0 || fraction >= 1.0 {
+            return;
+        }
+        while crate::harness_support::render_jobs_held() && !self.cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 impl JobSink for UiSink {
@@ -600,9 +618,14 @@ impl JobSink for UiSink {
         self.last_progress = Some(now);
         let job_id = self.job_id;
         let progress = progress.clone();
+        // The tick is sent before the harness's hold, so the window shows the first progress.
+        #[cfg(feature = "ui-harness")]
+        let fraction = progress.fraction;
         let _ = self.ui.upgrade_in_event_loop(move |_| {
             with_controller(|controller| controller.on_progress(job_id, progress));
         });
+        #[cfg(feature = "ui-harness")]
+        self.hold_after(fraction);
     }
 
     fn frame_finished(&mut self, frames_done: u32, _frames_total: u32) {

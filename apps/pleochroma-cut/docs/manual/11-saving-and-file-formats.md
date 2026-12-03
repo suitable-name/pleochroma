@@ -914,6 +914,23 @@ The version falls back to what the relations and tiers need as soon as the
 design has a block or cylinder again (**Apply Preform** on the Preform tab,
 Chapter 4), and an older build can open it again.
 
+### Targets in the File
+
+A tier's `target` is written as a table with a `kind`: `depth_mm`,
+`girdle_thickness_mm` and `table_width_mm` hold a number of millimeters
+(`mm`); `girdle_thickness_ratio` and `table_width_ratio` hold a share of the
+stone's width (`ratio`, where `0.02` is 2 % and `0.55` is 55 %); and
+`center_point` holds no number, for example
+`target = { kind = "girdle_thickness_ratio", ratio = 0.02 }` or
+`target = { kind = "center_point" }`.
+
+The file's `version` becomes **6** **only when at least one tier carries one
+of the last three kinds** (a share of the width, or a center point). Every
+other file keeps the version it has. An **older build cannot open a version 6
+file**: it refuses it as saved by a newer version, rather than opening it and
+dropping the target. To hand such a design to an older build, give the tiers
+another Meets choice first, or export an `.asc`, which carries plain depths.
+
 ### Picked Meet Points and the File Version
 
 A tier whose Meet Point was picked in the Solid view (Chapter 4; Chapter 13,

@@ -66,15 +66,19 @@ pub struct OpticalPixel {
     pub fire_rejected: u32,
     pub centre: RayDetail,
     pub mixed_facets: bool,
-    /// Yaw poses (of [`Self::scint_poses`]) at which the pixel's centre ray was visibly
+    /// Rock poses (of [`Self::scint_poses`]) at which the pixel's centre ray was visibly
     /// returned (one per returned eigenmode for an anisotropic stone); always zero unless the
     /// image was asked for scintillation.
     pub scint_returned: u8,
-    /// Yaw poses evaluated for the temporal term: 5 (10 for an anisotropic stone, where each
+    /// Rock poses evaluated for the temporal term: 5 (10 for an anisotropic stone, where each
     /// pose counts both eigenmodes of the centre ray and [`Self::scint_returned`] counts the
     /// modes that returned), or 0 when the term was not computed for this pixel (not
     /// requested, no hit, or the centre ray misses at the base pose).
     pub scint_poses: u8,
+    /// Rock poses at which BOTH eigenmodes of the centre ray were visibly returned; always zero
+    /// for an isotropic stone. With [`Self::scint_returned`] it gives every pose's returned
+    /// weight (0, a half or 1), which the temporal variance is taken over.
+    pub scint_both: u8,
     /// Eigenmode traces per hit camera ray: `0` (never set) for an isotropic stone, whose ray
     /// is traced once, and `2` for an anisotropic one, whose ray is traced as its ordinary
     /// and its extraordinary mode, each counting once in [`Self::classes`] and in the Fire
@@ -114,18 +118,32 @@ pub struct OpticalImage {
     pub total: OpticalPixel,
 }
 impl OpticalImage {
-    /// Bernoulli variance `p (1 - p)` of the fraction `p` of yaw poses at which pixel `i`'s
-    /// centre ray was visibly returned: 0, 0.16 or 0.24 for an isotropic stone (five poses);
-    /// 0.09, 0.16, 0.21, 0.24 or 0.25 for an anisotropic one (ten mode-poses). `None` where it
-    /// was not computed.
+    /// Variance over the rock poses of the weight pixel `i`'s centre ray returned with; `None`
+    /// where it was not computed.
+    ///
+    /// For an isotropic stone a pose weighs 0 or 1 and this is the Bernoulli variance
+    /// `p (1 - p)` of the returned fraction `p`: 0, 0.16 or 0.24 (five poses). For an
+    /// anisotropic stone each of the two eigenmodes is worth a half, so a pose weighs 0, a
+    /// half or 1, and the variance is `mean(w^2) - mean(w)^2`: 0 when the same modes return
+    /// at every pose (one mode steadily returned is not flicker), at most 0.24. This is the
+    /// grid's `cell_temporal_variance` on the image's counts.
     #[must_use]
     pub fn temporal_variance(&self, pixel: usize) -> Option<f32> {
         let p = self.pixels.get(pixel)?;
         if p.scint_poses == 0 {
             return None;
         }
-        let fraction = f32::from(p.scint_returned) / f32::from(p.scint_poses);
-        Some(fraction - fraction * fraction)
+        let poses = f32::from(p.scint_poses);
+        let mean = f32::from(p.scint_returned) / poses;
+        if p.modes < 2 {
+            return Some(mean - mean * mean);
+        }
+        // Two mode traces per pose: the squared weights sum to a quarter per pose with one
+        // mode returned and one per pose with both, `(returned + 2 both) / 4`, over
+        // `poses / 2` poses.
+        let squares = f32::from(u16::from(p.scint_returned) + 2 * u16::from(p.scint_both));
+        let mean_sq = squares / (2.0 * poses);
+        Some((mean_sq - mean * mean).max(0.0))
     }
 
     /// The map-domain scintillation of the whole image, 0 to 100: the module's own spatial
@@ -177,11 +195,11 @@ pub struct OpticalImageRequest<'a> {
     pub material: &'a GemMaterial,
     pub environment: EnvironmentSource<'a>,
     pub want_fire: bool,
-    /// Also trace the per-pixel scintillation temporal term (five yaw poses, centre ray).
+    /// Also trace the per-pixel scintillation temporal term (five rock poses, centre ray).
     pub want_scintillation: bool,
     /// The orbit pose `[yaw, pitch, distance]` [`Self::camera`] was built from, before any
-    /// roll or pan. Required when `want_scintillation` is set (the offset cameras are rebuilt
-    /// from it); otherwise unused.
+    /// roll or pan. Required (and checked) when `want_scintillation` is set, although the rock
+    /// turns [`Self::camera`] itself; otherwise unused.
     pub pose: Option<[f32; 3]>,
 }
 

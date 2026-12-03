@@ -124,6 +124,8 @@ impl Default for AppSettings {
             remote_batch_lanes_user_set: false,
             remote_preview_batch_size: DEFAULT_REMOTE_PREVIEW_BATCH_SIZE,
             plan_time_limit_secs: crate::plan_limit::DEFAULT_LIMIT_SECS,
+            color_search_budget: crate::color_search::DEFAULT_BUDGET,
+            color_search_max_elements: crate::color_search::DEFAULT_MAX_ELEMENTS,
             import_preview_choice: super::super::ImportPreviewChoice::Ask,
             payload_encoding: pleochroma_net::messages::adaptive::PayloadChoice::Auto,
             env_map_path: String::new(),

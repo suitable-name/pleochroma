@@ -3,8 +3,8 @@
 
 use crate::{debug_log, director::Film, pacing, support::app::pump, targets};
 use pleochroma_cut::{
-    EditorModel, LibraryModel, ManipulateModel, ParametersModel, SolidPreviewModel, ViewportModel,
-    harness_support,
+    EditorModel, LibraryModel, ManipulateModel, ParametersModel, PathsModel, SolidPreviewModel,
+    ViewportModel, harness_support,
 };
 use pleochroma_editor::guide::{CameraFocus, LibraryPanel, Stage, StageView};
 use slint::{
@@ -308,12 +308,22 @@ impl Film<'_> {
 
     /// Why the camera must not be dragged right now, as a note key and a sentence; `None` when
     /// the drag is free. In the Diagram view the drag pans its drawing instead of orbiting.
-    /// An active manipulation owns the gesture until it is finished.
+    /// An active manipulation owns the gesture until it is finished. While the Design Paths
+    /// gallery covers the 3D view (cover or whole-slot mode, and no lone preview), there is no
+    /// drag area to find.
     fn camera_gesture_blocked(&self) -> Option<(&'static str, &'static str)> {
         let solid = self.ui.global::<SolidPreviewModel>();
         let manipulate = self.ui.global::<ManipulateModel>();
+        let paths = self.ui.global::<PathsModel>();
+        let gallery_covers = matches!(paths.get_mode(), 1 | 2)
+            && !(paths.get_preview_alone() && paths.get_previewed() >= 0);
         if !solid.get_has_solid() {
             Some(("no-solid", "there is no solid preview"))
+        } else if gallery_covers {
+            Some((
+                "paths-gallery",
+                "the Design Paths gallery covers the 3D view",
+            ))
         } else if manipulate.get_dragging() {
             Some(("dragging", "a manipulation drag owns the camera gesture"))
         } else if manipulate.get_slice_mode() {
@@ -332,6 +342,56 @@ impl Film<'_> {
             &targets::Query::Id("SolidViewportView::drag_area"),
         )
         .ok_or_else(|| "the SolidViewport drag area is missing for camera framing".into())
+    }
+
+    /// The centre of a camera drag of (`dx`, `dy`) over `surface` whose press lands on bare
+    /// picture: a press on a facet handle, the crystal axis or a Pick ring grabs that instead of
+    /// orbiting, and a press on a toolbar control or the guide panel never reaches the picture.
+    /// The surface's centre when it is free, else the nearest free one of a few shifted centres
+    /// (both ends inside the surface), else the centre anyway (the readback then reports it).
+    fn free_drag_center(&self, surface: &targets::Spot, (dx, dy): (f32, f32)) -> (f32, f32) {
+        const MARKER_PAD: f32 = 12.0;
+        const SHIFTS: [f32; 7] = [0.0, 70.0, -70.0, 140.0, -140.0, 210.0, -210.0];
+        let view = self.view();
+        let mut blocked = targets::viewport_obstructions(&view);
+        for marker in ["HandleMarker", "AxisMarker", "PickRing"] {
+            for element in view
+                .root
+                .query_descendants()
+                .match_inherits(marker)
+                .find_all()
+            {
+                let spot = targets::Spot::of(&element);
+                blocked.push(targets::Spot {
+                    x: spot.x - MARKER_PAD,
+                    y: spot.y - MARKER_PAD,
+                    w: MARKER_PAD.mul_add(2.0, spot.w),
+                    h: MARKER_PAD.mul_add(2.0, spot.h),
+                    handle: None,
+                });
+            }
+        }
+        let inside = |(x, y): (f32, f32)| {
+            x > surface.x + 8.0
+                && x < surface.x + surface.w - 8.0
+                && y > surface.y + 8.0
+                && y < surface.y + surface.h - 8.0
+        };
+        let free = |(x, y): (f32, f32)| {
+            !blocked
+                .iter()
+                .any(|s| x >= s.x && x <= s.x + s.w && y >= s.y && y <= s.y + s.h)
+        };
+        let (cx, cy) = surface.center();
+        SHIFTS
+            .iter()
+            .flat_map(|&sx| SHIFTS.iter().map(move |&sy| (cx + sx, cy + sy)))
+            .find(|&(x, y)| {
+                let start = (x - dx / 2.0, y - dy / 2.0);
+                let end = (x + dx / 2.0, y + dy / 2.0);
+                inside(start) && inside(end) && free(start)
+            })
+            .unwrap_or((cx, cy))
     }
 
     /// Drags the viewport around `center` by (`dx`, `dy`) logical pixels in twelve moves, the
@@ -474,7 +534,8 @@ impl Film<'_> {
         let dx = -(target_pose.0 - start_yaw) / 0.008;
         let dy = (target_pose.1 - start_pitch) / 0.008;
         if dx.abs() > 0.2 || dy.abs() > 0.2 {
-            self.drag_camera(center, (dx, dy), filmed)?;
+            let drag_center = self.free_drag_center(&spot, (dx, dy));
+            self.drag_camera(drag_center, (dx, dy), filmed)?;
         }
         let (_, _, after_orbit_dist) = harness_support::camera_pose();
         let fit = harness_support::fit_distance_now() * pacing::FIT_MARGIN;

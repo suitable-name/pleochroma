@@ -1,0 +1,475 @@
+// Design Paths ("Paths", "Explore Paths"): the state of the inspector's Paths view, the gallery, the
+// detail page and the pop-out window. The Rust side is `gui::editor::explore` (the desktop glue);
+// the plain data it hands over is built by `pleochroma_editor::explore_view`, and every struct below
+// mirrors one of its view types field for field with the same names. The strings are finished
+// sentences: no Slint file builds a sentence of its own, it prints these.
+//
+// Who sets what: a property marked "in" is written by the glue only; "in-out" is also written by the
+// components (the form controls, the selection, the folds); "out" is derived here. Every callback is
+// one direct call the UI harness can make. The two windows (the main window and `PathsWindow`) each
+// have their own instance of this global, as `CompareModel` does; the glue keeps the two in step and
+// answers the callbacks of both.
+
+// One cuttability badge of a card (`BadgeView`).
+export struct PathsBadge {
+    // "Meet-point", "2 tiers without a meet point", "+12 facets".
+    text: string,
+    // 0 neutral, 1 good (earned), 2 warning (`BadgeTone::code`).
+    tone: int,
+    // The tooltip; empty when the badge has none.
+    tooltip: string,
+}
+
+// One delta chip of a card or of the "Your design now" tile (`ChipView`).
+export struct PathsChip {
+    // The figure's caption: "Center reflection", "Rated tilt, to ±30°".
+    label: string,
+    // The path's value with its unit.
+    value: string,
+    // The signed change, or "same"; empty on the "Your design now" tile.
+    change: string,
+    // The whole chip as one text: "Center reflection 6 % −21". This is what the chip prints.
+    text: string,
+    // 0 same, 1 better, 2 worse (`DeltaTone::code`).
+    tone: int,
+    // The arrow of the chip: 1 the value went up, -1 down, 0 none (also for "same"). Not a field of
+    // `ChipView`: the glue reads it off the sign of the change, because Slint cannot.
+    direction: int,
+    // The tooltip: both values, or the "about the same" sentence.
+    tooltip: string,
+}
+
+// One row of "WHAT THE APP SEES" (`WeaknessRowView`).
+export struct PathsWeaknessRow {
+    // The detector's id, "S1" to "S12".
+    code: string,
+    // The plain sentence.
+    sentence: string,
+    // The measured values, one per line; shown as the tooltip in the Advanced interface only.
+    tooltip: string,
+    // How far past its threshold, 0 to 1. The rows arrive most severe first.
+    severity: float,
+    // A reported-only row: muted dot, secondary text, no link.
+    reported_only: bool,
+    // The link's text ("Show in Live Render"); empty when the row has none.
+    link: string,
+    // The layer the link switches on: 0 none, 1 Viewer's Reflection, 2 Static When Rocked.
+    layer: int,
+}
+
+// One path card of the gallery (`CardView`). The pictures are in `PathsPictures`, same index.
+export struct PathsCard {
+    // The path's id within the result.
+    id: int,
+    // "Culet facets", or "Culet facets, then smaller table" for a path explored further.
+    title: string,
+    // "Addresses: viewer's reflection in the center".
+    addresses: string,
+    // The one sentence of the path.
+    sentence: string,
+    // The cutting status in words: "Cuts to meet points; the girdle stays level."
+    status_line: string,
+    // The badges in the order of the blueprint's 5.6; the first is the meet badge.
+    badges: [PathsBadge],
+    // The chips, four at most.
+    chips: [PathsChip],
+    // The move is a control: the card carries the tag "Angles only".
+    angles_only: bool,
+    // A badge is in the warning color.
+    has_warning: bool,
+    // The profile axis of the rocked picture, 0 to 3.
+    rocked_axis: int,
+    // The tilt of the rocked picture in degrees, -10 or 10.
+    rocked_tilt_deg: int,
+}
+
+// The "Your design now" tile (`BaseTileView`). Its pictures are `PathsModel.base_pictures`.
+export struct PathsBaseTile {
+    // "Your design now".
+    title: string,
+    // Chips with values only.
+    chips: [PathsChip],
+    // The profile axis of the rocked picture.
+    rocked_axis: int,
+    // The tilt of the rocked picture in degrees.
+    rocked_tilt_deg: int,
+}
+
+// The pictures of one card (or of the base tile). The glue sets the solid raster at once and
+// replaces it with the traced picture when that arrives; `tag` says which stage a picture is in.
+export struct PathsPictures {
+    // The face-up picture.
+    face: image,
+    // The picture tilted to the card's rocked pose.
+    rocked: image,
+    // The base design's picture at the same rocked pose, shown while the pointer is over `rocked`.
+    base_rocked: image,
+    // "Tracing…" (this computer), "Render Server", or empty once both pictures are traced.
+    tag: string,
+}
+
+// One row of the Advanced what-was-tried fold (`TriedRowView`).
+export struct PathsTriedRow {
+    // The move type's title: "Girdle facets". The row reads "family: text".
+    family: string,
+    // Whether the move type was tried.
+    tried: bool,
+    // "20 designs tried: ..." or "not tried, Keep the Outline is on".
+    text: string,
+}
+
+// One row of a figures group on the detail page (`FigureRowView`).
+export struct PathsFigureRow {
+    // The figure's caption.
+    label: string,
+    // The base design's value, with its unit.
+    base: string,
+    // The path's value.
+    path: string,
+    // The signed change, or "same".
+    change: string,
+    // 0 same, 1 better, 2 worse.
+    tone: int,
+    // The tooltip.
+    tooltip: string,
+}
+
+// One group of the Figures section (`FigureGroupView`).
+export struct PathsFigureGroup {
+    // "Table up", "Rated tilt, to ±30°", "Tilt average to ±90°".
+    title: string,
+    // The muted line under the caption; empty when there is none.
+    note: string,
+    // The values are still being traced: the group reads "Measuring…" in place of its rows.
+    measuring: bool,
+    // The rows; empty while `measuring`.
+    rows: [PathsFigureRow],
+}
+
+// The three shares of one region bar, in percent (`RegionSplit`).
+export struct PathsRegionSplit {
+    // Bright cells.
+    bright: float,
+    // The viewer's reflection.
+    reflection: float,
+    // Dark cells.
+    dark: float,
+}
+
+// One region's pair of bars (`RegionBarView`): the upper bar is the base design, the lower the path.
+export struct PathsRegionBar {
+    // "Center", "Mid" or "Rim".
+    region: string,
+    // The base design's shares.
+    base: PathsRegionSplit,
+    // The path's shares.
+    path: PathsRegionSplit,
+}
+
+// One row of "What changes on the sheet" (`SheetChangeRowView`).
+export struct PathsSheetRow {
+    // The pill: "New", "Changed" or "Removed".
+    tag: string,
+    // The tier's place in the cutting order of its own sheet, from 1.
+    order: int,
+    // The tier's code on the sheet: "P4".
+    code: string,
+    // The tier's name.
+    name: string,
+    // The tier before: "40.75° 0 16 32"; empty for a new tier.
+    from: string,
+    // The tier after; empty for a removed tier.
+    to: string,
+    // The meet text the sheet prints for the tier after; empty for a removed tier.
+    meets: string,
+}
+
+export global PathsModel {
+    // ===================================================================================
+    // The mode of the Optimize tab
+    // ===================================================================================
+    // The Paths view is the one showing (the segment "Search | Tune | Paths", or the Simple
+    // interface's "Explore Paths…" button). Set by the tab; the glue may set it to open Paths from a
+    // Check or from the Optimize offer.
+    in-out property <bool> active: false;
+    // The tab's segment or the Simple button was used: `active` is already written. The glue
+    // switches the Optimize tab's other state off.
+    callback mode_changed();
+    // "‹ Back to Optimize" (Simple interface): `active` is already false.
+    callback back_to_optimize();
+
+    // ===================================================================================
+    // The run form (two-way: the glue reads these when "Explore Paths" is pressed)
+    // ===================================================================================
+    // The size tile: 0 Quick, 1 Standard, 2 Thorough (`RunSize::index`).
+    in-out property <int> size: 1;
+    // The detail lines of the three tiles ("About 240 designs", `RunSize::detail_line`).
+    in property <[string]> size_details: ["About 50 designs", "About 240 designs", "About 480 designs"];
+    // "Rate Tilt Over": 0 ±30° (the default), 1 ±90° (all tilts) (`TiltRating`).
+    in-out property <int> tilt_rating: 0;
+    // The hint of the "Rate Tilt Over" row (`TILT_RATING_HINT`).
+    in property <string> tilt_rating_hint: "±30° rates the stone as it is worn and looked at. ±90° also counts the views from the side and from below, as Optimize does, and takes longer.";
+    // "Add Facets".
+    in-out property <bool> add_facets: true;
+    // "Remove or Merge Tiers".
+    in-out property <bool> remove_or_merge: true;
+    // "Change the Table and Crown".
+    in-out property <bool> change_table_and_crown: true;
+    // "Keep the Outline" (off allows the outline move).
+    in-out property <bool> keep_outline: true;
+    // "Keep Meet Points" (off admits paths with a floating tier, still badged).
+    in-out property <bool> keep_meet_points: true;
+    // "Only the Pavilion" / "Only the Crown": 0 whole stone, 1 pavilion only, 2 crown only.
+    in-out property <int> block: 0;
+    // The run card's "Paths to Show", 3 to 10.
+    in-out property <int> max_paths: 8;
+    // The run card's seeds per move, as typed (the glue parses it; empty reads as the size's own).
+    in-out property <string> seeds_text: "";
+    // The run card's refine evaluations, as typed.
+    in-out property <string> refine_text: "";
+    // The run card's seed, as typed.
+    in-out property <string> seed_text: "";
+    // A control the Simple interface hides is not at its default: the `AdvancedNote` shows
+    // (`RunForm::hidden_in_use`).
+    in property <bool> hidden_in_use: false;
+    // The one-line summary of "What May Change" ("all changes allowed", `changes_summary`).
+    in property <string> changes_summary: "all changes allowed";
+    // The one-line summary of the run size ("Standard", "Standard · tilt rated to ±90°",
+    // `run_summary`); shown where "How Far to Look" is folded.
+    in property <string> run_summary: "Standard";
+    // The run card's one-line summary ("8 paths · 20 seeds per move · 60 refine steps · seed 0").
+    in property <string> run_card_summary: "";
+    // The estimate line under the tiles (`estimate_text`).
+    in property <string> estimate_text: "";
+    // "What May Change" is open (Advanced). Starts folded in the narrow stack: the glue sets it.
+    in-out property <bool> changes_open: true;
+    // The folded run card is open (Advanced).
+    in-out property <bool> run_card_open: false;
+    // A control of the form was changed and its property is already written (the options, the
+    // switches, the run card's fields). The glue redoes the estimate and `hidden_in_use`.
+    callback form_edited();
+    // A size tile was picked and `size` is already written. The glue puts the run card's numbers
+    // back to the size's own (`RunForm::with_size`) and redoes the estimate.
+    callback size_picked(int);
+
+    // ===================================================================================
+    // The run's state
+    // ===================================================================================
+    // "Look at This Design" is running (the sensing alone).
+    in property <bool> looking: false;
+    // A run is active (looking, trying, refining, scoring or choosing).
+    in property <bool> running: false;
+    // Where the run is: 0 none, 1 looking at the design, 2 trying moves, 3 refining, 4 scoring,
+    // 5 choosing paths. Informational; the stage text is what is printed.
+    in property <int> stage: 0;
+    // The stage text of the blueprint's 4.6 ("Trying moves: 86 of 240").
+    in property <string> stage_text: "";
+    // The count of the stage and its total; the bar shows done / total (empty bar for total 0).
+    in property <int> done: 0;
+    in property <int> total: 0;
+    // The bar's fill, 0 to 1.
+    out property <float> progress: root.total > 0 ? Math.clamp(root.done / root.total, 0.0, 1.0) : 0.0;
+    // "Cancel" is offered (a run is active and has not been told to stop).
+    in property <bool> can_stop: false;
+    // "Cancel" was pressed and the run has not stopped yet: the button reads "Cancelling…".
+    in property <bool> cancelling: false;
+    // Whether "Explore Paths" may be pressed, and why not when it may not (the button's tooltip).
+    in property <bool> can_explore: true;
+    in property <string> explore_hint: "";
+    // The status box of the inspector (a problem, or a report): empty hides it. 0 in progress,
+    // 1 good, 2 problem.
+    in property <string> status: "";
+    in property <int> status_tone: 0;
+    // The sentence above the bar after the render server failed ("Render Server did not answer.
+    // Scored on this computer."); empty otherwise.
+    in property <string> fallback_text: "";
+    // The line the inspector shows while an inline gallery carries the run line
+    // (`INSPECTOR_RUNNING_TEXT`).
+    in property <string> inspector_running_text: "Exploring. Progress and Cancel are above the cards.";
+    // Press of "Look at This Design" (the button before the first sensing).
+    callback look_at_design();
+    // Press of "Explore Paths". Reads the form above.
+    callback explore();
+    // Press of "Cancel", in the inspector or in the gallery's run line.
+    callback stop();
+
+    // ===================================================================================
+    // The base: what the app sees
+    // ===================================================================================
+    // A sensing result exists for the current design: the weakness rows (or the no-weakness line)
+    // show; without one the view shows "Look at This Design".
+    in property <bool> has_sensing: false;
+    // The weakness rows, fired rows by severity, then the reported-only rows.
+    in property <[PathsWeaknessRow]> weaknesses: [];
+    // The line for an empty weakness list ("No weakness found. Explore anyway ...").
+    in property <string> no_weakness_text: "No weakness found. Explore anyway to see what else this design could be.";
+    // The line under "Look at This Design" (`LOOK_NOTE_TEXT`).
+    in property <string> look_note: "Takes a few seconds. Rated under the grading tray.";
+    // The "Your design now" tile and its pictures; shown when stage 1 ends.
+    in property <PathsBaseTile> base_tile;
+    in property <PathsPictures> base_pictures;
+    // The tile as a card (no sentence, badges or actions); derived for the gallery.
+    out property <PathsCard> base_card: {
+        id: -1,
+        title: root.base_tile.title,
+        addresses: "",
+        sentence: "",
+        status_line: "",
+        badges: [],
+        chips: root.base_tile.chips,
+        angles_only: false,
+        has_warning: false,
+        rocked_axis: root.base_tile.rocked_axis,
+        rocked_tilt_deg: root.base_tile.rocked_tilt_deg,
+    };
+    // The base tile exists (stage 1 ended or a result is shown).
+    in property <bool> has_base: false;
+    // "Show in Live Render" on a weakness row: the layer code of the row (1 Viewer's Reflection,
+    // 2 Static When Rocked). The glue switches the 3D tab to Live Render, Ray-Traced, turns Optical
+    // Diagnostics on and switches the layer on.
+    callback show_in_live_render(int);
+
+    // ===================================================================================
+    // The result
+    // ===================================================================================
+    // A result is held (cards may be empty for "No path found").
+    in property <bool> has_result: false;
+    // The path cards in the order shown, and their pictures (same index).
+    in property <[PathsCard]> cards: [];
+    in property <[PathsPictures]> card_pictures: [];
+    // The sentence of a short or empty result ("Two paths found ..."); empty for three or more.
+    in property <string> notice: "";
+    // The what-was-tried line, and the Advanced fold's rows.
+    in property <string> tried_line: "";
+    in property <[PathsTriedRow]> tried_rows: [];
+    // The held-back sentence and the link after it; both empty when no move type was held back.
+    in property <string> held_back: "";
+    in property <string> held_back_link: "Explore Again Without Meet Points";
+    // The run was cancelled: the summary line is marked "Stopped early".
+    in property <bool> stopped_early: false;
+    // The gallery header's summary line ("8 paths · Standard run · figures under the grading tray").
+    in property <string> summary: "";
+    // The pinned footer: its first line, "Scored on Render Server" (Advanced; empty when this
+    // computer scored) and the caption of the rated tilt ("Rated tilt, to ±30°").
+    in property <string> footer_text: "Pictures use your current light. Figures are rated under the grading tray.";
+    in property <string> scored_on: "";
+    in property <string> rated_tilt: "";
+    // The viewport's light changed since the run started: "Refresh Pictures" shows in the footer.
+    in property <bool> can_refresh_pictures: false;
+    // The label on the rocked picture while it shows the base design (`HOVER_LABEL_TEXT`).
+    in property <string> hover_label: "Your design, rocked 10°";
+    // The path cards the user dismissed: "Show dismissed (2)" after the grid when above 0.
+    in property <int> dismissed_count: 0;
+    // The breadcrumb of "Explore Further": the titles after "Start", empty for a first-level run.
+    in property <string> breadcrumb: "";
+    // The grid's scroll offset (zero or negative), so a gallery that is unmounted and mounted again
+    // (leaving the Edit view, the pop-out) returns to the place it had. Written by the gallery.
+    in-out property <length> grid_scroll: 0px;
+    // The what-was-tried fold is open (Advanced). The glue opens it for a short or an empty result.
+    in-out property <bool> tried_open: false;
+    // "Explore Again" (the run again with the same form), "Explore Again Without Meet Points" (the
+    // option off, then a new run), "Show dismissed (n)".
+    callback explore_again();
+    callback explore_again_without_meet_points();
+    callback show_dismissed();
+    // The breadcrumb's "Start": back to the first-level result.
+    callback breadcrumb_start();
+    // "Refresh Pictures": render the pictures again under the current light.
+    callback refresh_pictures();
+
+    // ===================================================================================
+    // Selection and preview
+    // ===================================================================================
+    // The one selected path, for the list and the gallery: an index into `cards`, -1 for none. The
+    // components write it (a click on a card or a row, Up and Down) and call `select`.
+    in-out property <int> selected: -1;
+    // The previewed path (shown in the viewport): an index into `cards`, -1 for none. Written by the
+    // glue after `preview`.
+    in property <int> previewed: -1;
+    // The title of the previewed path for the bar "Previewing: Culet facets" and the viewport's
+    // label ("Preview: Culet facets"); empty without a preview.
+    in property <string> previewed_title: "";
+    // A card or row was selected; `selected` is already written.
+    callback select(int);
+    // "Preview" of a card, toggled: on a previewed card it ends the preview.
+    callback preview(int);
+    // "Compare…" opens the Compare window with the base and this path.
+    callback compare(int);
+    // "Apply" of a card or of the preview bar.
+    callback apply(int);
+    // The menu of a card: "Save as Variant…", "Keep as Trial", "Explore Further", "Dismiss".
+    callback save_as_variant(int);
+    callback keep_as_trial(int);
+    callback explore_further(int);
+    callback dismiss(int);
+
+    // ===================================================================================
+    // The detail page (Advanced): the selected path
+    // ===================================================================================
+    // The page is open in the gallery.
+    in-out property <bool> detail_open: false;
+    // "2 of 8" (`counter_text`): the path's place among the shown paths.
+    in property <string> detail_counter: "";
+    // "‹" is disabled on the first path and "›" on the last.
+    in property <bool> detail_has_previous: false;
+    in property <bool> detail_has_next: false;
+    // The Figures section's groups, the By region bars, the sheet rows.
+    in property <[PathsFigureGroup]> detail_groups: [];
+    in property <[PathsRegionBar]> detail_regions: [];
+    in property <[PathsSheetRow]> detail_sheet: [];
+    // The four rock maps (`pattern_map_pair`): "Static When Rocked" and "Viewer's Reflection" of
+    // your design and of the path; an empty image shows a frame.
+    in property <image> map_base_static;
+    in property <image> map_path_static;
+    in property <image> map_base_reflection;
+    in property <image> map_path_reflection;
+    // The pair's captions ("Your design", the path's title).
+    in property <string> map_base_label: "Your design";
+    in property <string> map_path_label: "";
+    // The segment of the pair: 0 Static When Rocked, 1 Viewer's Reflection.
+    in-out property <int> map_layer: 0;
+    // The folds of the four sections.
+    in-out property <bool> detail_figures_open: true;
+    in-out property <bool> detail_regions_open: true;
+    in-out property <bool> detail_maps_open: true;
+    in-out property <bool> detail_sheet_open: true;
+    // "More" on a card (or Enter on the selection): the glue fills the detail properties for the
+    // path and starts the trace of a wider display range when it needs one (groups `measuring`).
+    callback open_detail(int);
+    // "‹ All Paths": the grid again, at its scroll position.
+    callback close_detail();
+    // "‹" and "›" on the page; the glue moves `selected` and refills the page.
+    callback previous_path();
+    callback next_path();
+
+    // ===================================================================================
+    // Where the gallery is
+    // ===================================================================================
+    // The gallery is open inline (or, with `popped_out`, in its window). "Gallery" in the Paths view
+    // opens it, "Close" closes it and ends a preview; a run start opens it in every layout.
+    in-out property <bool> gallery_open: false;
+    // The gallery lives in `PathsWindow`; the inline one shows nothing.
+    in property <bool> popped_out: false;
+    // The narrow stack: the inline gallery is in the cover mode (it covers viewport and dock).
+    in property <bool> cover_layout: false;
+    // The mode the inline gallery is in, written by the gallery from its slot: 0 not shown,
+    // 1 cover, 2 whole-slot, 3 split, 4 in the window. The glue reads it (the Live Render preview
+    // label, whether the viewport needs mounting under the gallery).
+    in-out property <int> mode: 0;
+    // The viewport is shown alone under the bar "Previewing: …" (cover and whole-slot modes).
+    // Written by "Preview" and "Back to Paths"; the glue may set it too.
+    in-out property <bool> preview_alone: false;
+    // The inline gallery is mounted in the main window: the inspector then shows no bar, no stage
+    // text and no "Cancel" while a run is active (one run line).
+    out property <bool> inline_run_line: root.gallery_open && !root.popped_out;
+    // The interface level of the window (the window's own instance has no `GuideModel`): the glue
+    // sets it on the window's instance; the main window reads `GuideModel` itself.
+    in property <bool> window_advanced: true;
+    // "Gallery" in the Paths view.
+    callback open_gallery();
+    // "Close" in the gallery header.
+    callback close_gallery();
+    // "Pop Out" and "Dock".
+    callback pop_out();
+    callback dock();
+}

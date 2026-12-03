@@ -7,7 +7,7 @@
 use super::{rebuilt::blank_equals_zero, same_index_set};
 use crate::loading::parse_index_list;
 use pleochroma::geometry::meet_solver::Block;
-use pleochroma_cut_core::ConstraintTier;
+use pleochroma_cut_core::{ConstraintTier, compute_tier_labels, is_legacy_123_abc};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What a tier is for, inferred from its block, its angle, its name and how many index
@@ -251,7 +251,16 @@ fn usable_name(name: &str) -> bool {
     !name.is_empty() && !name.contains([',', '/'])
 }
 
-/// The prefix of a name made up for an unnamed tier.
+/// Whether the lesson teaches a tier under its own name: one the tier form can take
+/// ([`usable_name`]) that is not an old-style label (`1`, `A`).
+///
+/// The editor shows a tier with an old-style label by its code wherever it lists tiers, so a
+/// learner who typed `1` would find a `P1` row.
+fn teachable_name(name: &str) -> bool {
+    usable_name(name) && !is_legacy_123_abc(name)
+}
+
+/// The prefix of a name made up for a tier whose code is already another tier's name.
 fn generated_prefix(tier: &ConstraintTier, block: Block) -> &'static str {
     if tier.is_table() {
         "T"
@@ -265,23 +274,42 @@ fn generated_prefix(tier: &ConstraintTier, block: Block) -> &'static str {
     }
 }
 
-/// A name for every tier that the tier form accepts and no other tier shares (case does not
-/// matter): the tier's own name where it is usable and the first of its kind, otherwise a
-/// made-up one such as `P3`.
+/// A name for every tier that the tier form accepts, the tier table shows as typed and no other
+/// tier shares (case does not matter).
+///
+/// A tier keeps its own name where that says something: it is usable, not an old-style label
+/// ([`teachable_name`]) and the first of its kind. Every other tier is taught under its code,
+/// the label the cutting sheet and the tier table give it anyway (`P3`, `G1`, `T`), so what
+/// the learner types is what the row reads and what a later tier's "Meets" list names. A code
+/// that another tier already has as its name gives way to a made-up name such as `P9`.
 pub(super) fn teaching_names(tiers: &[ConstraintTier], blocks: &[Block]) -> Vec<String> {
     let mut taken: BTreeSet<String> = BTreeSet::new();
     let kept: Vec<Option<String>> = tiers
         .iter()
         .map(|tier| {
             let name = tier.name.trim();
-            (usable_name(name) && taken.insert(name.to_ascii_lowercase())).then(|| name.to_owned())
+            (teachable_name(name) && taken.insert(name.to_ascii_lowercase()))
+                .then(|| name.to_owned())
+        })
+        .collect();
+    // Every free code is handed out before a name is made up, so a made-up name never takes
+    // the code of a tier further down the list.
+    let coded: Vec<Option<String>> = kept
+        .into_iter()
+        .zip(compute_tier_labels(tiers))
+        .map(|(kept, label)| {
+            kept.or_else(|| {
+                (usable_name(&label.code) && taken.insert(label.code.to_ascii_lowercase()))
+                    .then_some(label.code)
+            })
         })
         .collect();
     let mut next_number: BTreeMap<&'static str, usize> = BTreeMap::new();
-    kept.into_iter()
+    coded
+        .into_iter()
         .zip(tiers.iter().zip(blocks))
-        .map(|(kept, (tier, &block))| {
-            kept.unwrap_or_else(|| {
+        .map(|(coded, (tier, &block))| {
+            coded.unwrap_or_else(|| {
                 let prefix = generated_prefix(tier, block);
                 let counter = next_number.entry(prefix).or_insert(0);
                 loop {

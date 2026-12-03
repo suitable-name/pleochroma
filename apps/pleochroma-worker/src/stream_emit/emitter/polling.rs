@@ -152,6 +152,14 @@ pub(in crate::stream_emit) fn poll_for_client_message<S: Read + TimeoutRead>(
             );
             ClientPoll::Stale
         }
+        // PATTERN_SCORE supports no pipelining either; dropped like RI_RANGE.
+        ClientMessage::PatternScore(_) => {
+            tracing::debug!(
+                "received a PatternScore request while request_id={request_id} was streaming -- \
+                 PATTERN_SCORE is not serviced mid-stream; ignoring"
+            );
+            ClientPoll::Stale
+        }
         ClientMessage::Ping { nonce } => ClientPoll::Ping(nonce),
         // The zones of the request pipelined right behind this one. Kept for
         // it (it is read, and served, on this same connection thread).

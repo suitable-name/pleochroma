@@ -376,8 +376,12 @@ impl CrystalFrame {
     }
 }
 
-/// A stable orthonormal pair perpendicular to the unit vector `n`, the same branch-minimal
-/// construction `scattering::frosted_orthonormal_basis` uses.
+/// A stable orthonormal pair perpendicular to the unit vector `n`, by a branch-minimal
+/// construction.
+///
+/// This is the one body of it: `scattering::frosted_orthonormal_basis` and the birefringence
+/// helper `stable_orthonormal_basis` call it, and the WGSL twins repeat it operation for
+/// operation.
 pub(crate) fn perpendicular_basis(n: Vec3) -> (Vec3, Vec3) {
     let a = if n.x.abs() > 0.9 { Vec3::Y } else { Vec3::X };
     let t = (a - n * n.dot(a)).normalize_or_zero();

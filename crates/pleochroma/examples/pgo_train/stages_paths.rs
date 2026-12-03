@@ -1,8 +1,9 @@
 //! Compact stages for the app paths the other stages leave cold.
 //!
-//! Each stage runs one or two small scenes (`96x72` pixels at 8 samples at `PGO_SCALE=1`, about
-//! `55,000` samples a scene, against about `25,000,000` for the `tracer` stage), so the profile
-//! sees the path while the training time grows little. Every stage calls the entry point the
+//! Each stage runs one to three small scenes (`96x72` pixels at 8 samples at `PGO_SCALE=1`, which
+//! is `55,296` samples a scene; the `image` stage takes 4 samples a pixel), far fewer samples
+//! than the `tracer` stage traces, so the profile sees the path while the training time grows
+//! little. Every stage calls the entry point the
 //! applications call for that path:
 //!
 //! - `ray`: the Ray-Traced engine (`renderer::whitted`), polished and with a frosted girdle.

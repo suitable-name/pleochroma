@@ -14,7 +14,7 @@
 use glam::Vec3;
 
 use super::{
-    GpuFrameRenderer, GpuFrameScene, GpuPipelineKind, classify_material,
+    FLOATS_PER_TUPLE, GpuFrameRenderer, GpuFrameScene, GpuPipelineKind, classify_material,
     classify_material_with_tables, material_class,
     sorted::{
         GpuSortedParams, PREPARE_SHADER_SRC, PREPARE_SLOTS, SORTED_SHADER_SRC, TRANSPORT_SLOTS,
@@ -505,6 +505,48 @@ fn the_sorted_wavefront_is_a_twin_of_the_megakernel_on_a_biaxial_stone() {
         "the_sorted_wavefront_is_a_twin_of_the_megakernel_on_a_biaxial_stone",
         "Peridot",
     );
+}
+
+/// A sorted frame cut into many small chunks equals the same frame in one, bit for bit.
+///
+/// Every chunk gets a pool as large as itself, so in both runs every path ends in the rounds and
+/// the same kernels trace every sample. Only the tuples that share a chunk, and with them the
+/// queues, differ.
+#[test]
+fn a_sorted_frame_in_many_chunks_equals_the_frame_in_one() {
+    let name = "a_sorted_frame_in_many_chunks_equals_the_frame_in_one";
+    let Some(mut renderer) = renderer_or_skip(name) else {
+        return;
+    };
+    let material = GemMaterial::by_name("Zircon").expect("a built-in material");
+    let class = classify_material(&material);
+    let on = SortedSwitch::On(checked());
+    let before_whole = renderer.chunks_dispatched();
+    let whole = frame(&mut renderer, &material, class, daylight(), on);
+    if device_declines_sorted(&renderer, name) {
+        return;
+    }
+    let whole_chunks = renderer.chunks_dispatched() - before_whole;
+    // 500 tuples a chunk is 166 pixels at 3 spp: seven chunks, the last one short, with the
+    // boundaries inside rows.
+    renderer.set_chunk_budget_bytes(500 * FLOATS_PER_TUPLE * size_of::<f32>());
+    let before_pieces = renderer.chunks_dispatched();
+    let pieces = frame(&mut renderer, &material, class, daylight(), on);
+    let piece_chunks = renderer.chunks_dispatched() - before_pieces;
+    assert!(
+        piece_chunks > whole_chunks,
+        "{name}: the small budget made {piece_chunks} chunks, the default {whole_chunks}"
+    );
+    let counters = renderer.sorted_counters().expect("a sorted chunk ran");
+    assert_eq!(
+        counters[C_DRAIN_TOTAL], 0,
+        "{name}: paths left for the drain in the last chunk"
+    );
+    assert!(
+        whole.iter().any(|pixel| pixel.y > 0.0),
+        "{name}: a black sorted frame"
+    );
+    assert_bitwise(name, &whole, &pieces);
 }
 
 /// A pool of 256 slots for 3072 tuples, refilled about a dozen times. With enough rounds for any

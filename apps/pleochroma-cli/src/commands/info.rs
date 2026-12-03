@@ -14,7 +14,7 @@ use crate::{
 };
 use pleochroma::geometry::meet_solver::{Block, MeetConstraint, classify_blocks};
 use pleochroma_cut_core::{
-    ConstraintTier, Design, PreformShape, TierLabelInfo, compute_tier_labels,
+    ConstraintTier, Design, PreformShape, TierLabelInfo, TierTarget, compute_tier_labels,
 };
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -81,16 +81,45 @@ fn constraint_text(constraint: &MeetConstraint) -> String {
     }
 }
 
-/// What a tier meets or follows: the meet the file stated when it stated one (and the mast the
-/// import pinned it at), else its constraint; a tier whose angle follows a relation says so.
+/// A share of the width as a percentage without needless zeros: `0.55` is `55`.
+fn percent_text(ratio: f64) -> String {
+    let text = format!("{:.4}", ratio * 100.0);
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// A tier target in a cutter's words: `depth 2.20 mm`, `table 52 % of width`.
+fn target_text(target: &TierTarget) -> String {
+    match *target {
+        TierTarget::DepthMm(mm) => format!("depth {mm:.2} mm"),
+        TierTarget::GirdleThicknessMm(mm) => format!("girdle {mm:.2} mm thick"),
+        TierTarget::TableWidthMm(mm) => format!("table {mm:.2} mm wide"),
+        TierTarget::GirdleThicknessRatio(ratio) => {
+            format!("girdle {} % of width thick", percent_text(ratio))
+        }
+        TierTarget::TableWidthRatio(ratio) => {
+            format!("table {} % of width", percent_text(ratio))
+        }
+        TierTarget::CenterPoint => "facets meet in one point on the axis".to_string(),
+    }
+}
+
+/// What a tier meets or follows: its target when it has one, else the meet the file stated when
+/// it stated one (and the mast the import pinned it at), else its constraint; a tier whose angle
+/// follows a relation says so.
 fn meet_text(design: &Design, index: usize, tier: &ConstraintTier) -> String {
+    let target = design.tier_target(index);
     let base = design.relation_text(index).map_or_else(
-        || match (&tier.imported_meet, &tier.constraint) {
-            (Some(stated), MeetConstraint::ScaleReference(mast)) => {
-                format!("{} (pinned, mast {mast:.4})", constraint_text(stated))
+        || {
+            if let Some(target) = &target {
+                return target_text(target);
             }
-            (Some(stated), _) => constraint_text(stated),
-            (None, constraint) => constraint_text(constraint),
+            match (&tier.imported_meet, &tier.constraint) {
+                (Some(stated), MeetConstraint::ScaleReference(mast)) => {
+                    format!("{} (pinned, mast {mast:.4})", constraint_text(stated))
+                }
+                (Some(stated), _) => constraint_text(stated),
+                (None, constraint) => constraint_text(constraint),
+            }
         },
         |relation| format!("follows {relation}"),
     );
@@ -324,8 +353,9 @@ fn json_report(loaded: &Loaded, catalogue: &Catalogue) -> String {
         .iter()
         .enumerate()
         .map(|(index, tier)| {
+            let target = design.tier_target(index);
             let mast = match &tier.constraint {
-                MeetConstraint::ScaleReference(mast) => json_number(*mast, 6),
+                MeetConstraint::ScaleReference(mast) if target.is_none() => json_number(*mast, 6),
                 _ => Value::Null,
             };
             json!({
@@ -337,6 +367,7 @@ fn json_report(loaded: &Loaded, catalogue: &Catalogue) -> String {
                 "indices": tier.indices.iter().map(|p| json_number(*p, 4)).collect::<Vec<_>>(),
                 "constraint": constraint_kind(&tier.constraint),
                 "mast": mast,
+                "target": target.as_ref().map(target_text),
                 "meets": meet_text(design, index, tier),
                 "follows": design.relation_text(index),
             })
@@ -412,6 +443,28 @@ mod tests {
             constraint_text(&MeetConstraint::ScaleReference(0.5)),
             "mast 0.5000"
         );
+    }
+
+    #[test]
+    fn a_tier_with_a_target_shows_the_target_not_the_placeholder_mast() {
+        let mut loaded = template_loaded();
+        let design = &mut loaded.design;
+        design.ensure_tier_ids();
+        design.tiers[0].constraint = MeetConstraint::ScaleReference(0.0);
+        let id = design.tier_ids[0];
+        design.tier_targets.insert(id, TierTarget::DepthMm(2.2));
+
+        let tier = design.tiers[0].clone();
+        let text = meet_text(design, 0, &tier);
+        assert_eq!(text, "depth 2.20 mm");
+        assert!(!text.contains("mast"), "{text}");
+
+        let report: Value = serde_json::from_str(&json_report(&loaded, &Catalogue::default()))
+            .expect("the report is JSON");
+        let row = &report["tiers"][0];
+        assert_eq!(row["mast"], Value::Null);
+        assert_eq!(row["target"], "depth 2.20 mm");
+        assert_eq!(report["tiers"][1]["target"], Value::Null);
     }
 
     #[test]

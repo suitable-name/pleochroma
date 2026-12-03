@@ -23,9 +23,13 @@ export struct TierRowData {
     name: string,
     indices: string,
     indices-full: string,
-    // 0 meet existing, 1 meet named, 2 scale reference, 3/4/5 depth / girdle / table target.
+    // 0 meet existing, 1 meet named, 2 scale reference, 3/4/5 depth / girdle / table target,
+    // 6 center point.
     constraint-kind: int,
+    // For a share the number without its percent sign (Rust strips it).
     constraint-text: string,
+    // True when `constraint-text` is a share of the stone's width, not millimeters.
+    constraint-share: bool,
     mast: string,
     mast-mm: string,
     mast-full: string,

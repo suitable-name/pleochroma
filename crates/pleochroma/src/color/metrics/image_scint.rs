@@ -1,9 +1,9 @@
 //! Scintillation in the image domain: a per-pixel temporal term (the pixel's centre ray
-//! under five small yaw offsets) and a per-pixel spatial term (contrast of the brilliance
-//! fraction over a 5x5 window of map pixels), combined with the metrics module's own
-//! functions and weights.
+//! under the five rock samples of the grid figure) and a per-pixel spatial term (contrast of
+//! the brilliance fraction over a 5x5 window of map pixels), combined with the metrics
+//! module's own functions and weights.
 //!
-//! The tracer only ever fills `OpticalPixel::scint_returned` and `scint_poses`
+//! The tracer only ever fills `OpticalPixel::scint_returned`, `scint_both` and `scint_poses`
 //! ([`TemporalSampler`]); the spatial term is a pure post-pass over the finished map
 //! ([`scintillation_spatial`]). Neither touches a base class count or a Fire sum.
 use super::{
@@ -12,14 +12,14 @@ use super::{
     image_types::{OpticalImage, OpticalImageError, OpticalImageRequest, OpticalPixel},
     prepared::PreparedEval,
     scintillation::{
-        SCINT_TEMPORAL_YAW_OFFSETS_DEG, combine_scintillation_pct, spatial_scintillation_pct,
-        temporal_scintillation_pct,
+        RockAxis, SCINT_ROCK_SAMPLES, combine_scintillation_pct, rotated_about,
+        spatial_scintillation_pct, temporal_scintillation_pct,
     },
 };
-use crate::optics::raytracer::{Camera, DEFAULT_FOV_DEG};
+use crate::optics::raytracer::Camera;
 use glam::Vec3;
 
-/// Number of yaw poses of the temporal term (the grid's own offsets).
+/// Number of poses of the temporal term (the grid's own rock samples).
 const POSES: u8 = 5;
 /// The pose whose offset is 0 degrees: the base camera of the map.
 const BASE_POSE: usize = 2;
@@ -27,53 +27,49 @@ const BASE_POSE: usize = 2;
 /// picture into tiles traces this many extra rows on each side of a tile.
 pub const SCINTILLATION_WINDOW_RADIUS: usize = 2;
 
-/// The five offset cameras of the temporal term for the request `camera`, whose orbit pose
-/// is `[yaw, pitch, distance]`.
+/// The five rock cameras of the temporal term for the request `camera`: the camera itself
+/// (index [`BASE_POSE`]) and the camera turned about its own right axis and about its own up
+/// axis by the grid's rock samples ([`SCINT_ROCK_SAMPLES`]).
 ///
-/// A camera that is exactly the pose's orbit camera gets `Camera::new(yaw + offset, pitch,
-/// distance, ..)`, the very yaw expression the grid's `TemporalPoseContext` uses, so pose `i`
-/// of the image domain is pose `i` of the grid. A rolled or panned camera is turned about the
-/// vertical axis instead ([`turned_about_vertical`]), so every offset pose keeps the map's
-/// roll and framing. Either way the field of view is the request camera's own, and the base
-/// pose reproduces the map's rays exactly.
-pub(super) fn temporal_cameras(pose: [f32; 3], camera: &Camera) -> [Camera; 5] {
-    let orbit = Camera::new(pose[0], pose[1], pose[2], DEFAULT_FOV_DEG);
-    let plain =
-        camera.origin == orbit.origin && camera.right == orbit.right && camera.up == orbit.up;
-    SCINT_TEMPORAL_YAW_OFFSETS_DEG.map(|offset_deg| {
-        let mut offset = if plain {
-            Camera::new(
-                pose[0] + offset_deg.to_radians(),
-                pose[1],
-                pose[2],
-                DEFAULT_FOV_DEG,
-            )
-        } else {
-            turned_about_vertical(camera, offset_deg.to_radians())
-        };
-        offset.fov_tan = camera.fov_tan;
-        offset
-    })
+/// Eye and basis turn together about the orbit centre, as the grid turns its view frame, so a
+/// rolled or panned camera keeps its roll and framing. The field of view is the request
+/// camera's own, and the base pose reproduces the map's rays exactly.
+pub(super) fn temporal_cameras(camera: &Camera) -> [Camera; 5] {
+    SCINT_ROCK_SAMPLES.map(|sample| rocked(camera, sample))
 }
 
-/// `camera` turned by `angle` radians about the vertical axis through the orbit centre, as a
-/// yaw step turns an orbit camera: eye and basis together, so its roll and pan come along. A
-/// zero angle returns the camera unchanged.
-fn turned_about_vertical(camera: &Camera, angle: f32) -> Camera {
-    let (sin, cos) = angle.sin_cos();
+/// `camera` turned by `deg` degrees about its right or its up axis through the orbit centre.
+///
+/// The axis vector itself stays as it is; the other three vectors follow. A zero turn returns
+/// the camera unchanged.
+fn rocked(camera: &Camera, (axis, deg): (RockAxis, f32)) -> Camera {
+    let angle = deg.to_radians();
+    let about = match axis {
+        RockAxis::Right => camera.right,
+        RockAxis::Up => camera.up,
+    };
     let turn = |v: Vec3| {
-        if angle == 0.0 {
+        if deg == 0.0 {
             v
         } else {
-            Vec3::new(v.x * cos + v.z * sin, v.y, v.z * cos - v.x * sin)
+            rotated_about(v, about, angle)
         }
     };
-    Camera {
-        origin: turn(camera.origin),
-        forward: turn(camera.forward),
-        right: turn(camera.right),
-        up: turn(camera.up),
-        fov_tan: camera.fov_tan,
+    match axis {
+        RockAxis::Right => Camera {
+            origin: turn(camera.origin),
+            forward: turn(camera.forward),
+            right: camera.right,
+            up: turn(camera.up),
+            fov_tan: camera.fov_tan,
+        },
+        RockAxis::Up => Camera {
+            origin: turn(camera.origin),
+            forward: turn(camera.forward),
+            right: turn(camera.right),
+            up: camera.up,
+            fov_tan: camera.fov_tan,
+        },
     }
 }
 
@@ -89,12 +85,15 @@ pub(super) struct TemporalSampler<'a> {
 }
 
 impl<'a> TemporalSampler<'a> {
-    /// A sampler for `request` (whose `pose` the caller has already validated) against the
-    /// prepared stone; `projection`, `origin` and `scale` are the image sampler's own.
+    /// A sampler for `request` against the prepared stone; `projection`, `origin` and `scale`
+    /// are the image sampler's own.
+    ///
+    /// The caller has already validated the orbit pose; the rock turns the request camera
+    /// itself, so the pose is not read.
     pub(super) fn new(
         request: &OpticalImageRequest<'_>,
         prepared: &'a PreparedEval<'a>,
-        pose: [f32; 3],
+        _pose: [f32; 3],
         projection: [u32; 2],
         origin: [u32; 2],
         scale: [f32; 2],
@@ -113,7 +112,7 @@ impl<'a> TemporalSampler<'a> {
                 lighting: &prepared.lighting,
                 want_fire: false,
             },
-            cameras: temporal_cameras(pose, c),
+            cameras: temporal_cameras(c),
             projection,
             origin,
             scale,
@@ -144,13 +143,15 @@ impl<'a> TemporalSampler<'a> {
         classify_ray(&self.ctx, ray, -ray.dir, None).map(|class| u8::from(is_returned(&class)))
     }
 
-    /// Fills `pixel.scint_returned` and `pixel.scint_poses` for pixel `(x, y)`.
+    /// Fills `pixel.scint_returned`, `pixel.scint_both` and `pixel.scint_poses` for pixel
+    /// `(x, y)`.
     ///
     /// A pixel whose centre ray misses the stone at the base pose stays at zero poses (not
     /// computed). A miss at another pose is a pose at which no light returns. Cancellation
     /// is checked before every offset. An anisotropic stone counts each pose once per
-    /// eigenmode, so `scint_poses` is ten and `scint_returned` counts the modes that returned
-    /// (the same flicker the grid measures on its mode weights).
+    /// eigenmode, so `scint_poses` is ten, `scint_returned` counts the modes that returned and
+    /// `scint_both` the poses at which both did (the same flicker the grid measures on its
+    /// mode weights).
     pub(super) fn apply(
         &self,
         x: u32,
@@ -165,13 +166,17 @@ impl<'a> TemporalSampler<'a> {
             return Ok(());
         };
         let mut returned = base;
+        let mut both = u8::from(base == 2);
         for index in (0..self.cameras.len()).filter(|i| *i != BASE_POSE) {
             if cancelled() {
                 return Err(OpticalImageError::Cancelled);
             }
-            returned += self.returned_at(index, x, y).unwrap_or(0);
+            let count = self.returned_at(index, x, y).unwrap_or(0);
+            returned += count;
+            both += u8::from(count == 2);
         }
         pixel.scint_returned = returned;
+        pixel.scint_both = both;
         pixel.scint_poses = if self.ctx.stone.modes.is_some() {
             POSES * 2
         } else {

@@ -20,7 +20,7 @@ fn check(name: &str, ok: bool, detail: &str) -> bool {
     ok
 }
 
-#[allow(
+#[expect(
     clippy::too_many_lines,
     reason = "straight-line self-test sequence; splitting it would hide the order of checks"
 )]
@@ -143,18 +143,9 @@ fn main() {
 
     // 3. Determinism on a real design (Round Trichecker-12).
     {
-        let schedule = pleochroma_formats::asc::parse_asc(
-            "GemCad 5.0\n\
-             g 96 0.0\n\
-             y 6 y\n\
-             I 1.72\n\
-             H PC 45.149  Round Trichecker-12\n\
-             a -41.000000 0.64991234 92 n 1 84 76 68 60 52 44 36 28 20 12 4\n\
-             a -90.000000 1.07325092 92 n 2 84 76 68 60 52 44 36 28 20 12 4\n\
-             a 29.730000 0.65249790 4 n A 12 20 28 36 44 52 60 68 76 84 92\n\
-             a 25.000000 0.59508784 96 n B 16 32 48 64 80\n\
-             a 10.000000 0.48799664 96 n C 16 32 48 64 80\n",
-        )
+        let schedule = pleochroma_formats::asc::parse_asc(include_str!(
+            "../tests/fixtures/asc/trichecker12.asc"
+        ))
         .expect("must parse");
         let mut tiers = meet_tier_inputs_from_asc(&schedule);
         tiers[0].constraint = MeetConstraint::ScaleReference(schedule.tiers[0].mast);

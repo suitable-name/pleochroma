@@ -107,7 +107,8 @@ impl LedKind {
     }
 
     /// The illuminant whose published CCT is closest to `cct_k` (the first in
-    /// [`Self::ALL`] order on an exact tie).
+    /// [`Self::ALL`] order on an exact tie). A non-finite `cct_k` gives the first illuminant,
+    /// [`Self::B1`].
     #[must_use]
     pub fn closest_to_cct(cct_k: f64) -> Self {
         let mut best = Self::B1;

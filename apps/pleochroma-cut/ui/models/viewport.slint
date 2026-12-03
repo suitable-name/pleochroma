@@ -44,6 +44,23 @@ export global ViewportModel {
     // The name of a Load Preset Template the Material Editor selects and loads when it opens
     // (set before `material_editor_open`, cleared by the dialog); "" opens it as usual.
     in-out property <string> material_editor_template: "";
+    // The saved custom material the Material Editor opens on instead of the design's own (the
+    // Material Reference's "Edit Material..." and "Duplicate as Custom..."). Set before
+    // `material_editor_open`, after `material_editor_prefill_for` pushed its values; the dialog
+    // reads it once when it opens and clears it. "" opens the editor on the design's material.
+    in-out property <string> material_editor_edit_name: "";
+    // With `material_editor_edit_name`: open on that material's values under the name
+    // "<Name> Copy", so that Save makes a new material. Cleared by the dialog.
+    in-out property <bool> material_editor_as_copy: false;
+    // With `material_editor_edit_name`: the name of a new material that starts from a built-in
+    // material's values ("Custom <Name>"). "" for none. Cleared by the dialog.
+    in-out property <string> material_editor_new_name: "";
+    // Pushes the editor's fields (`selected_custom_material_*`, the Gem Data, per-axis curves,
+    // Crystal Axis and Dispersion sections) for the named material: its saved row, or a blank
+    // state for a name that is not stored. Rust calls it before it opens the editor on a material
+    // other than the design's, because the dialog's sections read their state as they are built
+    // (`gui::optics::custom_materials`).
+    callback material_editor_prefill_for(string);
 
     in property <[string]> material_options: ["Diamond", "Emerald", "Moissanite", "Quartz", "Ruby", "Sapphire", "Spinel", "Tanzanite", "Topaz", "Zircon"];
     in-out property <int> selected_material_index: 0;
@@ -212,6 +229,13 @@ export global ViewportModel {
     // The view reads it and asks for a change through `figures_folded_set`.
     in property <bool> figures_folded: false;
     callback figures_folded_set(bool);
+    // The center's pattern figures of the live figures' "Center" card, in percent (Light mix:
+    // zone evenness x 100). Rust sets them when a rock stack of the design has been traced
+    // (`gui::editor::center_figures::show`); `center_reflection_pct` is -1 until then, and
+    // the card stays hidden.
+    in property <float> center_reflection_pct: -1;
+    in property <float> center_static_pct: 0;
+    in property <float> center_light_mix: 0;
     callback reset_camera();
     // Poses for the shared orbit camera: 0 = Front, 1 = Top, 2 = Bottom, 3 = Left,
     // 4 = Right (yaw resets to index 0), 5 = Fit (distance only), 6 = Turn 90° (a quarter

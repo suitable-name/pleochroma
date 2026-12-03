@@ -56,9 +56,13 @@
 //! triangulation of coplanar faces vary between runs, so vertex order and the positions of
 //! near-coincident vertices are not reproducible, and its absolute degeneracy thresholds
 //! reject valid solids whose origin sits close to a facet. The primal enumeration here has
-//! neither problem. Its worst case is `O(P^3)` in the plane count, cut down by a conservative
-//! pair prune; nothing calls `from_planes` on a hot path (the tracer intersects raw planes and
-//! the CAD preview uses `stone_metrics::build_solid_mesh`).
+//! neither problem. It visits every plane triple (`O(P^3)` of them) and tests each
+//! well-conditioned one against all `P` planes, so the worst case is `O(P^4)` in the plane
+//! count. A conservative pair prune skips every pair whose intersection line misses the solid,
+//! which removes the whole inner loop of a skipped pair; it bounds nothing in the worst case,
+//! since a design whose pairs all pass still pays the full cost. Nothing calls `from_planes` on
+//! a hot path (the tracer intersects raw planes and the CAD preview uses
+//! `stone_metrics::build_solid_mesh`).
 
 mod helpers;
 
@@ -276,9 +280,10 @@ impl std::error::Error for BrepError {}
 /// normalised at all.
 const UNIT_NORMAL_TOLERANCE: f64 = 1e-4;
 
-/// The largest plane count [`GemPolyhedron::from_planes`] accepts. The corpus
-/// maximum is 105 tier rows per design; the coincidence test is quadratic and the
-/// triple walk cubic in the plane count.
+/// The largest plane count [`GemPolyhedron::from_planes`] accepts.
+///
+/// The corpus maximum is 105 tier rows per design; the coincidence test is quadratic and the
+/// triple walk, with its per-triple feasibility test, quartic in the plane count.
 pub const MAX_PLANES: usize = 1024;
 
 /// Relative distance below which two planes' polar dual points `q = n / m` count as

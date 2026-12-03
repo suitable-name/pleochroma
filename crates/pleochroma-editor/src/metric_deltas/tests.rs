@@ -807,3 +807,64 @@ fn a_traced_stone_carries_zone_figures_and_a_contrast_in_range() {
     assert_eq!(rows.len(), 6);
     assert_eq!(rows[5].tone, Tone::Same);
 }
+
+fn pattern_with(observer: f32, static_pct: f32, evenness: f32) -> PatternFigures {
+    let mut figures = PatternFigures::default();
+    figures.center.observer_pct = observer;
+    figures.center.static_pct = static_pct;
+    figures.center.zone_evenness = evenness;
+    figures
+}
+
+#[test]
+fn the_pattern_rows_follow_contrast_and_come_before_the_tilt_rows() {
+    let (was, now) = (
+        pattern_with(27.0, 11.0, 0.42),
+        pattern_with(6.0, 41.0, 0.55),
+    );
+    let (tilt_was, tilt_now) = (tilt(70.0, 10.0, 10.0), tilt(71.0, 9.0, 9.0));
+    let rows = metric_rows_with_pattern(
+        &base(),
+        &base(),
+        Some((&was, &now)),
+        Some((&tilt_was, &tilt_now)),
+    );
+    assert_eq!(rows.len(), 5 + PATTERN_ROW_COUNT + 3);
+    assert_eq!(rows[5].label, PATTERN_REFLECTION_LABEL);
+    assert_eq!(rows[7].label, PATTERN_LIGHT_MIX_LABEL);
+    assert_eq!(rows[8].label, "Tilt Brilliance");
+    assert_eq!(rows[5].before, "27 %");
+    assert_eq!(rows[5].after, "6 %");
+    assert_eq!(rows[5].tone, Tone::Better);
+    assert_eq!(rows[6].tone, Tone::Worse);
+    assert_eq!(rows[7].after, "55");
+    assert_eq!(rows[7].tone, Tone::Better);
+}
+
+#[test]
+fn a_pattern_change_inside_the_band_is_the_same() {
+    let rows = pattern_rows(
+        &pattern_with(20.0, 30.0, 0.5),
+        &pattern_with(20.5, 29.0, 0.5),
+    );
+    assert!(rows.iter().all(|row| row.tone == Tone::Same));
+}
+
+#[test]
+fn metric_rows_has_no_pattern_rows() {
+    assert_eq!(metric_rows(&base(), &base(), None).len(), 5);
+}
+
+#[test]
+fn the_pattern_sentence_names_what_moved() {
+    let was = pattern_with(27.0, 11.0, 0.42);
+    let now = pattern_with(3.0, 41.0, 0.42);
+    assert_eq!(
+        pattern_sentence(&was, &now),
+        "The viewer's reflection leaves the center; the center turns calmer when rocked."
+    );
+    assert_eq!(
+        pattern_sentence(&was, &was),
+        "The pattern of the center is about the same."
+    );
+}

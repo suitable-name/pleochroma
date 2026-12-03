@@ -101,10 +101,10 @@ jobs:
       PRODUCT: ${{ matrix.product }}
       RUST_TARGET: ${{ matrix.target }}
       RUSTUP_TOOLCHAIN: stable
-      CARGO_BUILD_JOBS: '2'
+      CARGO_BUILD_JOBS: '1'
       CARGO_TARGET_DIR: target
       CARGO_INCREMENTAL: '0'
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '2'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
       CARGO_PROFILE_RELEASE_LTO: 'off'
       CARGO_PROFILE_RELEASE_DEBUG: '0'
       RUSTC_WRAPPER: ''

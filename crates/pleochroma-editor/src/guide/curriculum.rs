@@ -87,6 +87,7 @@ pub const CURRICULUM: &[(GuideCategory, &[&str])] = &[
             "optimizing-sweep-two-tiers",
             "solving-trials",
             "optimizing-tune-by-hand",
+            "optimizing-explore-paths",
         ],
     ),
     (

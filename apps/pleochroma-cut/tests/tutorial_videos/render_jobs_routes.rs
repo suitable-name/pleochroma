@@ -12,6 +12,12 @@
 //! ([`pacing::wait_lapse`], cut once the video budget is used), and Pause Queue stops it at the
 //! next sample batch, so nothing renders to the end. The job is left queued, never run to
 //! completion, and the profile is thrown away with the scenario.
+//!
+//! Between Start Queue and Pause Queue the app holds the job after its first progress
+//! (`harness_support::hold_render_jobs`). A recorded hold takes far longer than its video time,
+//! because every frame is captured, so a fast computer can finish the picture before the cursor
+//! reaches Pause Queue, and the button turns back into Start Queue. A debug run, whose reading
+//! holds are short, does not show it.
 
 use crate::{director::Film, pacing, scripts::pure_tables::output_path, targets};
 use pleochroma_cut::{ExportModel, RenderJobsModel, harness_support};
@@ -174,10 +180,12 @@ impl Film<'_> {
         self.hold(pacing::RESULT_HOLD)
     }
 
-    /// Step "Start the queue": Start Queue, then a time-lapse of the job's first progress.
+    /// Step "Start the queue": Start Queue, then a time-lapse of the job's first progress. The
+    /// job then waits, still running, until the next step pauses it (see the module notes).
     pub(super) fn film_render_queue_start(&mut self) -> Result<(), String> {
         let jobs = self.ui.global::<RenderJobsModel>();
         let start = self.jobs_button("Start Queue", None)?;
+        harness_support::hold_render_jobs(true);
         self.click_and_invoke(&start)?;
         if !pacing::wait_real(pacing::STEP_TIMEOUT, || {
             jobs.get_queue_running() && self.first_job_state().as_deref() == Some("running")
@@ -207,10 +215,13 @@ impl Film<'_> {
         Ok(())
     }
 
-    /// Step "Pause the queue": Pause Queue, and a wait until the job reads Paused.
+    /// Step "Pause the queue": Pause Queue, and a wait until the job reads Paused. The pause ends
+    /// the app's hold on the job; the hold is lifted for the rest of the lesson too.
     pub(super) fn film_render_queue_pause(&mut self) -> Result<(), String> {
         let pause = self.jobs_button("Pause Queue", None)?;
-        self.click_and_invoke(&pause)?;
+        let clicked = self.click_and_invoke(&pause);
+        harness_support::hold_render_jobs(false);
+        clicked?;
         let model = self.ui.global::<RenderJobsModel>();
         let paused = pacing::wait_lapse(&mut self.rec, PAUSE_SETTLE, || {
             !model.get_queue_running()

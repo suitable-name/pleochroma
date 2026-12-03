@@ -19,8 +19,8 @@ mod tests;
 pub use rows::{BestMarks, TrialCell, TrialRowView, best_marks, trial_rows, trial_rows_sorted};
 
 use crate::{live_deltas::DeltaFigure, retarget::plan::tier_display_name, sweep::RowMetrics};
-use pleochroma::geometry::meet_solver::SolvedTier;
-use pleochroma_cut_core::{Design, Edit, diff_concave_tiers, diff_tiers};
+use pleochroma::{color::metrics::PatternFigures, geometry::meet_solver::SolvedTier};
+use pleochroma_cut_core::{Design, Edit, diff_concave_tiers, diff_tiers, explore::PathFigures};
 
 /// The most trials a list holds.
 pub const MAX_TRIALS: usize = 50;
@@ -48,6 +48,10 @@ pub enum TrialOrigin {
     BeforeRetarget,
     /// A tier accepted in Tune.
     Tune,
+    /// The design as it was just before a Design Paths apply.
+    BeforePaths,
+    /// A path applied from Design Paths.
+    PathCandidate,
 }
 
 impl TrialOrigin {
@@ -62,13 +66,49 @@ impl TrialOrigin {
             Self::BeforeOptimize => "Before Optimize",
             Self::BeforeRetarget => "Before Retarget",
             Self::Tune => "Tune",
+            Self::BeforePaths => "Before Design Paths",
+            Self::PathCandidate => "Design Path",
         }
     }
+}
+
+/// The figures of a trial that comes from a Paths run, and those of the run's base design.
+///
+/// The Paths lane sets them when it records a trial of origin [`TrialOrigin::PathCandidate`] or
+/// [`TrialOrigin::BeforePaths`] ([`TrialList::set_pattern`]): the figures of the path (or of the
+/// base, for the design before the apply) and of the run's base design, rated over the same range.
+#[derive(Debug, Clone)]
+pub struct RunFigures {
+    /// The figures of the trial's design, as the run measured them.
+    pub path: PathFigures,
+    /// The figures of the run's base design: the trial's changes are read against these.
+    pub base: PathFigures,
+}
+
+/// The pattern figures of a trial measured on demand ("Measure the Pattern").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeasuredPattern {
+    /// The rock stack's figures of the trial's design.
+    pub trial: PatternFigures,
+    /// The Baseline's, when it has a design: the changes are read against these.
+    pub baseline: Option<PatternFigures>,
+}
+
+/// Where a trial's pattern figures came from.
+#[derive(Debug, Clone)]
+pub enum TrialPattern {
+    /// From a Paths run.
+    Run(Box<RunFigures>),
+    /// Measured on demand.
+    Measured(Box<MeasuredPattern>),
 }
 
 /// One state the cutter tried.
 #[derive(Debug, Clone)]
 pub struct Trial {
+    /// Its pattern figures; `None` until a Paths run hands them in or "Measure the Pattern" makes
+    /// them. Session only, like the trial.
+    pub pattern: Option<TrialPattern>,
     /// The trial's number: starts at 1, goes up, never reused while the list lives.
     pub number: u32,
     /// The design, as it was.
@@ -160,6 +200,7 @@ impl TrialList {
             design_epoch: draft.design_epoch,
             label: draft.label,
             note: String::new(),
+            pattern: None,
             origin: draft.origin,
             starred: false,
         });
@@ -207,6 +248,14 @@ impl TrialList {
         self.get_mut(number).is_some_and(|trial| {
             trial.metrics = metrics;
             material_key.clone_into(&mut trial.material_key);
+            true
+        })
+    }
+
+    /// Stores the pattern figures of a trial; whether there was such a trial.
+    pub fn set_pattern(&mut self, number: u32, pattern: TrialPattern) -> bool {
+        self.get_mut(number).is_some_and(|trial| {
+            trial.pattern = Some(pattern);
             true
         })
     }

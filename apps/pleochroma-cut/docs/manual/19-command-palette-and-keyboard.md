@@ -190,9 +190,11 @@ of the row.
   Toggle Slice Mode, Pick Meet Point, Toggle Snap to Gear Steps.
 - **Tiers:** Add Tier, Add Concave Tier, Duplicate Selected Tier, Delete Selected Tier,
   Move Selected Tier Earlier / Later, Adopt All Imported Meets, Adopt Imported Meets of
-  Selected Tiers, Filter Tiers, Clear Tier Selection.
+  Selected Tiers, Filter Tiers, Clear Tier Selection, and the four commands cut to a meet
+  point (Chapter 4): Add Culet Facets, Add Break Facets, Split Selected Tier and Merge
+  Selected Tier With Another.
 - **Solve:** Solve, Abandon Solve, Deep Solve, Cancel Deep Solve, Optimize, Cancel
-  Optimize, Retarget..., Set Baseline, Compare to Baseline, Compute Tilt Curves, and
+  Optimize, Explore Paths (Chapter 31), Retarget..., Set Baseline, Compare to Baseline, Compute Tilt Curves, and
   the five Auto-solve settings (Off, 150 ms, 300 ms, 1 s, 3 s).
 - **Tools:** Plan Rough..., Angle Sweep... (Chapter 21), Cutting Mode... (Chapter 20), the
   three Regenerate commands for the catalog's preview images and tilt curves, Show Tilt

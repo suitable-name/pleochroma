@@ -90,7 +90,7 @@ pub fn enumerate_candidates(planes: &[Plane], n_real_start: usize) -> Vec<Cand> 
 /// Groups a descending-sorted value list into levels (values within LEVEL_TOL of the
 /// level head belong to it). Returns the level head values, descending.
 pub fn group_levels(mut vals: Vec<f64>) -> Vec<f64> {
-    vals.sort_by(|x, y| y.partial_cmp(x).unwrap());
+    vals.sort_by(|x, y| y.total_cmp(x));
     let mut levels: Vec<f64> = Vec::new();
     for v in vals {
         match levels.last() {

@@ -102,12 +102,18 @@ fn describe_labels(config: &RunConfig, step_limit_deg: f64) -> String {
     }
 }
 
-/// The learning-rate schedule as one banner phrase.
-fn describe_schedule(schedule: LrSchedule) -> String {
+/// The learning-rate schedule as one banner phrase, honouring the decay floor.
+fn describe_schedule(schedule: LrSchedule, floor: f32) -> String {
     match schedule {
         LrSchedule::Constant => "constant".to_owned(),
         LrSchedule::Linear { total_updates } => {
-            format!("linear decay to 0 over {total_updates} updates")
+            if floor > 0.0 {
+                format!(
+                    "linear decay to {floor:.3} x peak over {total_updates} updates"
+                )
+            } else {
+                format!("linear decay to 0 over {total_updates} updates")
+            }
         }
     }
 }
@@ -248,7 +254,7 @@ fn print_learning(config: &RunConfig) {
         Algorithm::Imitation => println!(
             "  learning     rate {:e}, {}; gradient-norm clip {}; cosine coeff {}, action coeff {}, gain coeff {}",
             config.imitation.learning_rate,
-            describe_schedule(config.imitation.lr_schedule),
+            describe_schedule(config.imitation.lr_schedule, config.imitation.lr_floor),
             config.imitation.max_grad_norm,
             config.imitation.cosine_coeff,
             config.imitation.action_coeff,
@@ -257,7 +263,7 @@ fn print_learning(config: &RunConfig) {
         Algorithm::Ppo => println!(
             "  learning     rate {:e}, {}; entropy bonus {}",
             config.ppo.learning_rate,
-            describe_schedule(config.ppo.lr_schedule),
+            describe_schedule(config.ppo.lr_schedule, config.ppo.lr_floor),
             config.ppo.entropy_coeff
         ),
     }
@@ -278,8 +284,13 @@ fn learning_figures(point: &IterationMetricPoint, imitation: bool) -> String {
         } else {
             "-".to_owned()
         };
+        let zero = if point.has_update() {
+            format!("{:.3}", point.zero_loss)
+        } else {
+            "-".to_owned()
+        };
         format!(
-            "loss {loss} | cos {} | action {action} / {} labels | labels {} | support {} | host ms pack/update/export/fwd {:.0}/{:.0}/{:.0}/{:.0}",
+            "loss {loss} (zero {zero}) | cos {} | action {action} / {} labels | labels {} | support {} | host ms pack/update/export/fwd {:.0}/{:.0}/{:.0}/{:.0}",
             point
                 .train_cosine
                 .map_or_else(|| "-".to_owned(), |c| format!("{c:+.2}")),

@@ -1,5 +1,18 @@
-//! The pose pills' "Fit" (`ViewportModel.set_view(5)`): the orbit distance that shows the
-//! whole stone in the picture on screen. It takes two inputs:
+//! The app's own framing of the stone: the pose pills' "Fit" (`ViewportModel.set_view(5)`), the
+//! framing of a newly loaded design ([`auto_frame_distance`]) and the startup framing of the
+//! stand-in stone ([`frame_stand_in_stone`]). Each yields a [`Framing`]: the orbit distance that
+//! shows the whole stone in the picture on screen, and the vertical shift that moves the stone
+//! into the part of the picture the overlays leave free.
+//!
+//! The toolbar rows, the banners, the hint line and the figures card lie over the top of the
+//! design picture, the Cut To scrubber and the caption over its bottom. The viewport publishes
+//! their extents (`SolidPreviewModel.frame-top-cover` and `frame-bottom-cover`), and
+//! [`framed_view`] fits the stone into the free band between them and centres it there. The shift
+//! is the app's, not the cutter's pan: it rides in `RenderContext::frame_shift` and is added only
+//! when the picture is drawn (`RenderContext::view_pan`), never to an export, a render job or a
+//! saved setting. Reset Camera and the named views leave it as it is.
+//!
+//! The distance takes two inputs:
 //!
 //! - The radius. The path-traced image draws `RenderContext::active_planes`
 //!   directly, and no solid frame is redrawn for it, so the solid worker's last frame radius
@@ -68,7 +81,111 @@ thread_local! {
         const { RefCell::new(PlanarRadiusCache::new()) };
 }
 
-/// The Fit distance for the picture on screen now.
+/// A band narrower than this share of the picture's height is not worth framing into: the stone
+/// would shrink to a dot, so [`framed_view`] frames the whole picture instead.
+const MIN_BAND_FRACTION: f32 = 0.4;
+
+/// How the app frames a stone: the orbit distance and the vertical shift that centres it in the
+/// part of the picture the overlays leave free.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Framing {
+    /// The orbit distance (`RenderContext::distance`).
+    pub distance: f32,
+    /// How far the stone sits below the picture's centre, in image half-heights
+    /// (`RenderContext::frame_shift`); `0.0` for a stone centred in the whole picture.
+    pub shift: f32,
+}
+
+impl Framing {
+    /// The framing of a stone of `radius` in the picture `[width, height, top, bottom]`
+    /// ([`framed_view`]).
+    fn of(radius: f64, picture: [f32; 4]) -> Self {
+        let [width, height, top, bottom] = picture;
+        let (distance, shift) = framed_view(radius, width, height, top, bottom);
+        Self { distance, shift }
+    }
+}
+
+/// The distance and the shift that fit a stone of `radius` into a `width x height` picture whose
+/// top `top` and bottom `bottom` (the same unit) are covered by overlays.
+///
+/// The stone is fitted into the free band `width x (height - top - bottom)` and centred in it.
+/// The camera's field of view spans the whole picture height, so a band of `b` pixels sees
+/// `b / height` of it: [`fit_distance_for_view`] gets the aspect `min(width, b) / height`, which
+/// is the picture's own `min(aspect, 1)` when nothing is covered. The shift, in image
+/// half-heights, is how far the band's centre lies below the picture's: `(top - bottom) /
+/// height`.
+///
+/// A band under [`MIN_BAND_FRACTION`] of the height (a tiny window), a size that is not positive
+/// and inputs that are not finite fall back to the whole picture with no shift.
+fn framed_view(radius: f64, width: f32, height: f32, top: f32, bottom: f32) -> (f32, f32) {
+    let (min, _) = orbit_distance_bounds(radius);
+    let whole = || {
+        (
+            fit_distance_for_view(radius, ratio(width, height)).max(min),
+            0.0,
+        )
+    };
+    let finite = [width, height, top, bottom].iter().all(|v| v.is_finite());
+    if !finite || width <= 0.0 || height <= 0.0 {
+        return whole();
+    }
+    let (top, bottom) = (top.max(0.0), bottom.max(0.0));
+    let band = height - top - bottom;
+    if band < MIN_BAND_FRACTION * height {
+        return whole();
+    }
+    // Not clamped to the far end: a very tall band needs the stone further out than the zoom
+    // range allows, and clamping would crop it again.
+    let distance = fit_distance_for_view(radius, width.min(band) / height).max(min);
+    (distance, (top - bottom) / height)
+}
+
+/// The picture the stone is framed in: `[width, height, top cover, bottom cover]`, from the
+/// viewport's size and the overlay covers (both over the viewport).
+///
+/// `image_aspect` is the traced image's own aspect, which is letterboxed into the viewport
+/// (`image-fit: contain`); the covers only count where they reach into the image. `None` is the
+/// solid raster, which fills the viewport.
+fn shown_picture(view: (f32, f32), covers: (f32, f32), image_aspect: Option<f32>) -> [f32; 4] {
+    let (view_width, view_height) = view;
+    let (top, bottom) = covers;
+    let Some(aspect) = image_aspect else {
+        return [view_width, view_height, top, bottom];
+    };
+    if view_width.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+        || view_height.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+    {
+        return [aspect, 1.0, 0.0, 0.0];
+    }
+    let height = view_height.min(view_width / aspect);
+    let pad = (view_height - height) * 0.5;
+    [
+        height * aspect,
+        height,
+        (top - pad).max(0.0),
+        (bottom - pad).max(0.0),
+    ]
+}
+
+/// The viewport's size and overlay covers as the solid picture shows them.
+///
+/// Cutting mode ([`RADIUS_FLOOR`] set) draws its own picture in the viewport's place, with none
+/// of the design viewport's overlays over it: the covers do not count there.
+fn viewport_picture(solid: &SolidPreviewModel, image_aspect: Option<f32>) -> [f32; 4] {
+    let covers = if RADIUS_FLOOR.get() > 0.0 {
+        (0.0, 0.0)
+    } else {
+        (solid.get_frame_top_cover(), solid.get_frame_bottom_cover())
+    };
+    shown_picture(
+        (solid.get_viewport_width(), solid.get_viewport_height()),
+        covers,
+        image_aspect,
+    )
+}
+
+/// The Fit framing for the picture on screen now.
 ///
 /// In a traced-only mode (Path-Traced, Ray-Traced) the measured radius is also stored as the
 /// frame radius, so the zoom clamp that reads it afterwards does not pull the fitted
@@ -80,7 +197,7 @@ pub fn fit_distance(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
     frame_radius: &Mutex<f64>,
-) -> f32 {
+) -> Framing {
     let (planes, render_size) = {
         let ctx = RenderContext::lock(render_ctx);
         (Arc::clone(&ctx.active_planes), (ctx.width, ctx.height))
@@ -93,13 +210,7 @@ pub fn fit_distance(
         crate::gui::view_modes::EditViewMode::PathTraced
             | crate::gui::view_modes::EditViewMode::RayTraced
     );
-    // The path-traced image is letterboxed to the render resolution (`image-fit:
-    // contain`), so its own aspect is what has to hold the stone.
-    let aspect = if mode.is_traced() {
-        ratio(render_size.0 as f32, render_size.1 as f32)
-    } else {
-        ratio(solid.get_viewport_width(), solid.get_viewport_height())
-    };
+    let picture = viewport_picture(&solid, traced_aspect(mode, render_size));
     // Concave tools only remove material, so the planes alone bound the stone.
     let current = PLANAR_RADIUS.with_borrow_mut(|cache| {
         cache.get_or_measure(&planes, || {
@@ -117,13 +228,55 @@ pub fn fit_distance(
     drop(stored);
     // Cutting mode draws a different, bigger stone at every step: it fits the rough.
     let radius = radius.max(RADIUS_FLOOR.get());
-    let (min, _) = orbit_distance_bounds(radius);
-    // Not clamped to the far end: a very tall picture needs the stone further out than
-    // the zoom range allows, and clamping would crop it again.
-    fit_distance_for_view(radius, aspect).max(min)
+    Framing::of(radius, picture)
 }
 
-/// Frames the built-in stand-in stone like Fit does, once at startup.
+/// The traced image's own aspect in a traced mode: the path-traced image is letterboxed to the
+/// render resolution (`image-fit: contain`), so its aspect is what has to hold the stone. `None`
+/// where the solid raster fills the viewport.
+fn traced_aspect(
+    mode: crate::gui::view_modes::EditViewMode,
+    render_size: (u32, u32),
+) -> Option<f32> {
+    mode.is_traced()
+        .then(|| ratio(render_size.0 as f32, render_size.1 as f32))
+}
+
+/// The live viewport's zoom range for a stone of `radius` (the wheel's clamp).
+///
+/// [`orbit_distance_bounds`], with the far end moved out where the Fit framing of the picture on
+/// screen needs it. Overlays that leave a small band put Fit further out than the plain range
+/// allows ([`framed_view`] does not clamp it), and a wheel clamped to the plain range would snap
+/// the fitted stone closer on its first tick and could never zoom back out to Fit.
+pub fn live_zoom_bounds(
+    ui: &MainWindow,
+    render_ctx: &Arc<Mutex<RenderContext>>,
+    radius: f64,
+) -> (f32, f32) {
+    let render_size = {
+        let ctx = RenderContext::lock(render_ctx);
+        (ctx.width, ctx.height)
+    };
+    let solid = ui.global::<SolidPreviewModel>();
+    let mode = crate::gui::view_modes::EditViewMode::from_raw(solid.get_view_mode());
+    zoom_bounds(
+        radius,
+        viewport_picture(&solid, traced_aspect(mode, render_size)),
+    )
+}
+
+/// [`live_zoom_bounds`] for a stone of `radius` in `picture` (`[width, height, top, bottom]`):
+/// the far end keeps the plain range's headroom past the whole-picture fit, past the band's fit.
+fn zoom_bounds(radius: f64, picture: [f32; 4]) -> (f32, f32) {
+    let (min, max) = orbit_distance_bounds(radius);
+    let headroom = max / fit_distance_for_view(radius, 1.0);
+    (
+        min,
+        max.max(Framing::of(radius, picture).distance * headroom),
+    )
+}
+
+/// Frames the built-in stand-in stone like Fit does (distance and shift), once at startup.
 ///
 /// Before any design is opened the viewport shows the built-in round brilliant from the
 /// default pose distance (`DEFAULT_POSE.distance`), which is closer than the stone's Fit
@@ -138,7 +291,9 @@ pub fn fit_distance(
 /// The value is not written back to the settings file: the persisted zoom stays the
 /// default, so every start frames the stand-in again until the cutter zooms. The stone is
 /// measured from its planes ([`planar_bounding_radius`]), not from the solid worker's frame
-/// radius, which is still the `DEFAULT_MESH_BOUNDING_RADIUS` placeholder at startup.
+/// radius, which is still the `DEFAULT_MESH_BOUNDING_RADIUS` placeholder at startup. The
+/// distance is recorded with [`note_auto_framed`], so the first loaded design still counts as
+/// unzoomed and is framed.
 pub fn frame_stand_in_stone(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContext>>) {
     let planes = {
         let ctx = RenderContext::lock(render_ctx);
@@ -147,8 +302,6 @@ pub fn frame_stand_in_stone(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContex
         }
         Arc::clone(&ctx.active_planes)
     };
-    let solid = ui.global::<SolidPreviewModel>();
-    let aspect = ratio(solid.get_viewport_width(), solid.get_viewport_height());
     // Measured outside the `RenderContext` lock, which the render thread shares.
     let radius = PLANAR_RADIUS.with_borrow_mut(|cache| {
         cache.get_or_measure(&planes, || {
@@ -161,13 +314,17 @@ pub fn frame_stand_in_stone(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContex
     let Some(radius) = radius else {
         return;
     };
-    let (min, _) = orbit_distance_bounds(radius);
-    let distance = fit_distance_for_view(radius, aspect).max(min);
+    let framing = shown_framing(ui, radius);
     let mut ctx = RenderContext::lock(render_ctx);
     // The lock was released while measuring: only a context nobody touched meanwhile.
     if is_unframed_stand_in(ctx.planes_owner, ctx.distance) {
-        ctx.distance = distance;
+        ctx.distance = framing.distance;
+        ctx.frame_shift = framing.shift;
         ctx.dirty = true;
+        drop(ctx);
+        // The app placed this camera, not the cutter: the first design opened or created frames
+        // itself ([`is_unzoomed`]) instead of inheriting the stand-in's distance.
+        note_auto_framed(framing.distance);
     }
 }
 
@@ -206,13 +363,13 @@ pub fn is_unzoomed(distance: f32) -> bool {
             .is_some_and(|framed| (distance - framed).abs() < 1e-4)
 }
 
-/// The distance that frames a newly loaded stone in the picture on screen.
+/// The framing of a newly loaded stone in the picture on screen.
 ///
 /// `planes` is the plane set about to be claimed for the render context. Returns `None` when
 /// the cutter's own zoom is to be kept ([`is_unzoomed`]) or the planes close no solid. Without
 /// framing, a larger stone would be cut by the frame on every side. The caller sets the
-/// returned distance on the render context in the same lock that installs the planes, and
-/// passes it to [`note_auto_framed`].
+/// returned distance and shift on the render context in the same lock that installs the planes,
+/// and passes the distance to [`note_auto_framed`].
 ///
 /// Measures the stone, which builds its solid: call it outside the `RenderContext` lock, once
 /// per load, not per edit.
@@ -220,7 +377,7 @@ pub fn auto_frame_distance(
     ui: &MainWindow,
     render_ctx: &Arc<Mutex<RenderContext>>,
     planes: &[GpuFacetPlane],
-) -> Option<f32> {
+) -> Option<Framing> {
     let current = RenderContext::lock(render_ctx).distance;
     if !is_unzoomed(current) {
         return None;
@@ -229,14 +386,16 @@ pub fn auto_frame_distance(
         planes: planes.to_vec(),
         ..StoneGeometryBuf::default()
     })?;
-    let (min, _) = orbit_distance_bounds(radius);
-    Some(fit_distance_for_view(radius, shown_viewport_aspect(ui)).max(min))
+    Some(shown_framing(ui, radius))
 }
 
-/// `width / height` of the viewport picture the cutter is looking at.
-fn shown_viewport_aspect(ui: &MainWindow) -> f32 {
-    let solid = ui.global::<SolidPreviewModel>();
-    ratio(solid.get_viewport_width(), solid.get_viewport_height())
+/// The framing of a stone of `radius` in the viewport picture the cutter is looking at, free
+/// band between the overlays included.
+fn shown_framing(ui: &MainWindow, radius: f64) -> Framing {
+    Framing::of(
+        radius,
+        viewport_picture(&ui.global::<SolidPreviewModel>(), None),
+    )
 }
 
 /// Records `distance` (what [`auto_frame_distance`] returned and the caller installed) as the
@@ -248,19 +407,25 @@ pub fn note_auto_framed(distance: f32) {
 /// Frames the stone again for the viewport's current size, when the app placed the camera
 /// itself ([`note_auto_framed`]) and the cutter has not zoomed since.
 ///
-/// A load frames for the viewport size at that instant, but a side list (the Catalog) can
-/// still change the layout afterwards. The viewport's resize signal calls this once the new
-/// size is known. A camera the cutter moved (wheel, Fit, Reset Camera) is left alone, and so
-/// is one where the size change does not change the fit.
+/// A load frames for the viewport size and the overlays at that instant, but a side list (the
+/// Catalog) can still change the layout afterwards, and a banner or the figures card can come
+/// or go. The viewport's resize signal, which the overlays' covers also raise, calls this once
+/// the new layout is known. A camera the cutter zoomed (wheel, Fit, Reset Camera) keeps its
+/// distance; only the app's own shift follows the free band ([`follow_band`]).
 pub fn reframe_for_viewport(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContext>>) {
-    let Some(framed) = AUTO_FRAMED.get() else {
-        return;
-    };
-    let (current, planes) = {
+    let (current, current_shift, planes) = {
         let ctx = RenderContext::lock(render_ctx);
-        (ctx.distance, Arc::clone(&ctx.active_planes))
+        (
+            ctx.distance,
+            ctx.frame_shift,
+            Arc::clone(&ctx.active_planes),
+        )
     };
-    if (current - framed).abs() >= 1e-4 {
+    let auto_framed = AUTO_FRAMED
+        .get()
+        .is_some_and(|framed| (current - framed).abs() < 1e-4);
+    if !auto_framed {
+        follow_band(ui, render_ctx, current_shift);
         return;
     }
     // Measured outside the `RenderContext` lock, which the render thread shares.
@@ -275,18 +440,40 @@ pub fn reframe_for_viewport(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContex
     let Some(radius) = radius else {
         return;
     };
-    let (min, _) = orbit_distance_bounds(radius);
-    let distance = fit_distance_for_view(radius, shown_viewport_aspect(ui)).max(min);
-    if (distance - current).abs() < 1e-3 {
+    let framing = shown_framing(ui, radius);
+    if (framing.distance - current).abs() < 1e-3 && (framing.shift - current_shift).abs() < 1e-4 {
         return;
     }
     let mut ctx = RenderContext::lock(render_ctx);
     // The lock was released while measuring: only a camera nobody moved meanwhile.
     if (ctx.distance - current).abs() < 1e-4 {
-        ctx.distance = distance;
+        ctx.distance = framing.distance;
+        ctx.frame_shift = framing.shift;
         ctx.dirty = true;
         drop(ctx);
-        note_auto_framed(distance);
+        note_auto_framed(framing.distance);
+    }
+}
+
+/// Moves the app's shift to the centre of the band the overlays leave free now, keeping the
+/// cutter's zoom.
+///
+/// A shift of `0.0` (`current`) is a framing that wants the stone centred (a render job's view,
+/// Product Shot) and is left alone; so is a band too small to frame into ([`framed_view`]).
+fn follow_band(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContext>>, current: f32) {
+    if current.abs() < 1e-6 {
+        return;
+    }
+    // The shift does not depend on the radius: any radius gives the band's.
+    let shift = shown_framing(ui, 1.0).shift;
+    if shift.abs() < 1e-6 || (shift - current).abs() < 1e-4 {
+        return;
+    }
+    let mut ctx = RenderContext::lock(render_ctx);
+    // The lock was released meanwhile: only a shift nobody changed.
+    if (ctx.frame_shift - current).abs() < 1e-6 {
+        ctx.frame_shift = shift;
+        ctx.dirty = true;
     }
 }
 
@@ -314,7 +501,8 @@ fn ratio(width: f32, height: f32) -> f32 {
 mod tests {
     use super::{
         DEFAULT_POSE, PlanarRadiusCache, PlanesOwner, StoneGeometryBuf, fit_distance_for_view,
-        fit_radius, is_unframed_stand_in, planar_bounding_radius, ratio,
+        fit_radius, framed_view, is_unframed_stand_in, orbit_distance_bounds,
+        planar_bounding_radius, ratio, shown_picture, zoom_bounds,
     };
     use std::{cell::Cell, sync::Arc};
 
@@ -412,6 +600,115 @@ mod tests {
         assert!(is_unzoomed(3.9), "where the last load framed the stone");
         assert!(!is_unzoomed(3.2));
         assert!(is_unzoomed(DEFAULT_POSE.distance));
+    }
+
+    /// The stone's outline as `(top, bottom)` pixels from the picture's top, for the camera at
+    /// `distance` with the stone `shift` half-heights below the centre.
+    fn outline_rows(radius: f32, distance: f32, shift: f32, height: f32) -> (f32, f32) {
+        let tan_half = (pleochroma::optics::raytracer::DEFAULT_FOV_DEG.to_radians() * 0.5).tan();
+        // A sphere at `distance` spans `r / sqrt(d^2 - r^2)` of the view's tangent.
+        let outline = radius / distance.mul_add(distance, -radius * radius).sqrt();
+        let half = outline / tan_half * height * 0.5;
+        let centre = (height * 0.5) * (1.0 + shift);
+        (centre - half, centre + half)
+    }
+
+    #[test]
+    fn the_wheel_reaches_the_banded_fit_and_zooms_past_it() {
+        let radius = 1.5;
+        let (min, max) = orbit_distance_bounds(radius);
+        // Nothing over a wide picture: the plain range.
+        let (plain_min, plain_max) = zoom_bounds(radius, [1000.0, 650.0, 0.0, 0.0]);
+        assert!((plain_min - min).abs() < 1e-6 && (plain_max - max).abs() < 1e-4);
+        // A banner, the figures card and the scrubber leave a band of 0.45: Fit lies past the
+        // plain far end, and the wheel's far end lies past Fit by the plain range's headroom.
+        let picture = [1000.0, 650.0, 300.0, 57.0];
+        let (fit, _) = framed_view(radius, picture[0], picture[1], picture[2], picture[3]);
+        assert!(
+            fit > max,
+            "the band's fit is past the plain range: {fit} vs {max}"
+        );
+        let (banded_min, far) = zoom_bounds(radius, picture);
+        assert!((banded_min - min).abs() < 1e-6);
+        let headroom = max / fit_distance_for_view(radius, 1.0);
+        assert!(
+            (far - fit * headroom).abs() < 1e-4,
+            "{far} vs {fit} * {headroom}"
+        );
+    }
+
+    #[test]
+    fn the_stone_is_framed_in_the_band_the_overlays_leave_free() {
+        let (width, height) = (1000.0, 650.0);
+        let radius = 1.5_f32;
+        let wide = f64::from(radius);
+        let (min, _) = orbit_distance_bounds(wide);
+        // Nothing over the picture: the whole-picture distance, centred.
+        let (whole, centred) = framed_view(wide, width, height, 0.0, 0.0);
+        assert!(
+            (whole - fit_distance_for_view(wide, width / height).max(min)).abs() < 1e-6,
+            "no covers keep the old distance"
+        );
+        assert!(centred.abs() < 1e-9);
+        // A banner and a figures bar over the top, the scrubber under: the stone moves back and
+        // down, and its whole outline lies in the free band.
+        let (top, bottom) = (262.0, 54.0);
+        let (distance, shift) = framed_view(wide, width, height, top, bottom);
+        assert!(distance > whole, "the band is smaller than the picture");
+        assert!((shift - (top - bottom) / height).abs() < 1e-6);
+        assert!(shift > 0.0, "the stone moves down");
+        let (first, last) = outline_rows(radius, distance, shift, height);
+        assert!(
+            first >= top - 0.5,
+            "the stone's top clears the covers: {first}"
+        );
+        assert!(
+            last <= height - bottom + 0.5,
+            "the stone's bottom clears the scrubber: {last}"
+        );
+        // A top cover alone moves the stone down and back by its own share.
+        let (top_only, top_shift) = framed_view(wide, width, height, top, 0.0);
+        assert!(top_only > whole);
+        assert!((top_shift - top / height).abs() < 1e-6);
+        let (first, last) = outline_rows(radius, top_only, top_shift, height);
+        assert!(first >= top - 0.5 && last <= height + 0.5);
+    }
+
+    #[test]
+    fn a_tiny_band_frames_the_whole_picture() {
+        let (radius, width, height) = (1.5, 800.0, 600.0);
+        let whole = framed_view(radius, width, height, 0.0, 0.0);
+        // Covers that leave under 40 % of the height free.
+        assert_eq!(framed_view(radius, width, height, 300.0, 100.0), whole);
+        // Covers that exceed the picture, and inputs that are not numbers.
+        assert_eq!(framed_view(radius, width, height, 900.0, 900.0), whole);
+        assert_eq!(framed_view(radius, width, height, f32::NAN, 0.0), whole);
+        assert_eq!(
+            framed_view(radius, width, height, 0.0, f32::INFINITY),
+            whole
+        );
+        // An unsized picture counts as square, centred.
+        let (distance, shift) = framed_view(radius, 0.0, 0.0, 10.0, 10.0);
+        assert!((distance - fit_distance_for_view(radius, 1.0)).abs() < 1e-6);
+        assert!(shift.abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_letterboxed_image_counts_the_covers_that_reach_into_it() {
+        // The solid raster fills the viewport.
+        assert_eq!(
+            shown_picture((1000.0, 600.0), (120.0, 30.0), None),
+            [1000.0, 600.0, 120.0, 30.0]
+        );
+        // A 2:1 image in a 1000 x 600 viewport is 1000 x 500 with 50 px bars above and below.
+        let [width, height, top, bottom] = shown_picture((1000.0, 600.0), (120.0, 30.0), Some(2.0));
+        assert!((width - 1000.0).abs() < 1e-3 && (height - 500.0).abs() < 1e-3);
+        assert!((top - 70.0).abs() < 1e-3 && bottom.abs() < 1e-3);
+        // A viewport not laid out yet leaves the image's own aspect.
+        assert_eq!(
+            shown_picture((0.0, 0.0), (120.0, 30.0), Some(1.5)),
+            [1.5, 1.0, 0.0, 0.0]
+        );
     }
 
     #[test]

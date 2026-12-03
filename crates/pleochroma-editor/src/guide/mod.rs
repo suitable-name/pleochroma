@@ -73,6 +73,9 @@ pub use build_this_design::{
     SOLVE_STEP_TITLE, START_STEP_TITLE, TierRecipe, build_guide_id, build_this_design_guide,
     build_this_design_plan, is_build_guide_id, is_compare_step, original_label, reference_design,
 };
+// The tests follow a lesson on the preform its start step asks for.
+#[cfg(test)]
+use build_this_design::lesson_preform;
 pub use catalog::{
     EVENTS, GuideCatalog, HIGHLIGHT_TARGETS, WORKED_EXAMPLE_ID, goal_from_completion,
     static_guides, worked_example_guide,

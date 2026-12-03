@@ -4,10 +4,13 @@
 
 use std::collections::BTreeMap;
 
-use super::{Atmosphere, FermiInput, FermiMode, FermiState, Growth, Verdict, shares_at, solve};
+use super::{
+    Atmosphere, CoDopantMove, FermiData, FermiInput, FermiMode, FermiState, Growth, Verdict,
+    co_dopant_towards, natural_ef, shares_at, solve,
+};
 use crate::{
-    color::body_color::{Illuminant, body_colors},
-    optics::chromophore::{ChromophoreCatalogue, ColorRecipe, HostData, resolve},
+    color::body_color::{Illuminant, body_colors, delta_e_2000},
+    optics::chromophore::{ChromophoreCatalogue, ColorRecipe, HostData, ResolveWarning, resolve},
 };
 
 fn corundum() -> &'static HostData {
@@ -188,20 +191,25 @@ fn the_crystal_check_names_its_reasons() {
 
 #[test]
 fn a_fixed_fermi_level_reports_the_co_dopant_that_reaches_it() {
+    // Nickel grown in air sits at 3.40 eV by itself; the twin reaches 3.3 eV with 19 ppm Mg of
+    // the Al sites (7.7 ppma).
     let fixed = FermiInput {
         mode: FermiMode::Fixed { ef_ev: 3.3 },
-        ..input(Atmosphere::Neutral)
+        ..input(Atmosphere::Oxidizing)
     };
     let st = state(&[("Ni", 5.0)], fixed, &[]);
     assert!((st.ef_ev - 3.3).abs() < 1e-12);
-    let reach = st.reach.as_ref().expect("an acceptor reaches 3.3 eV");
+    let reach = st
+        .reach
+        .as_ref()
+        .expect("an acceptor reaches 3.3 eV in air");
     assert!(matches!(reach.element.as_str(), "Mg" | "Be"), "{reach:?}");
     // Adding that amount brings the dopants' own level there.
     let amount = reach.amount;
     let el = reach.element.clone();
     let back = state(
         &[("Ni", 5.0), (el.as_str(), amount)],
-        input(Atmosphere::Neutral),
+        input(Atmosphere::Oxidizing),
         &[],
     );
     assert!(
@@ -214,7 +222,7 @@ fn a_fixed_fermi_level_reports_the_co_dopant_that_reaches_it() {
     // A level no co-dopant reaches fails the check (C3).
     let far = FermiInput {
         mode: FermiMode::Fixed { ef_ev: 0.2 },
-        ..input(Atmosphere::Neutral)
+        ..input(Atmosphere::Oxidizing)
     };
     let st = state(&[("Ni", 5.0)], far, &[]);
     assert!(st.reach.is_none());
@@ -224,6 +232,121 @@ fn a_fixed_fermi_level_reports_the_co_dopant_that_reaches_it() {
         st.check
     );
     assert_eq!(st.check.verdict, Verdict::Fails);
+
+    // The atmosphere decides what can be reached. In argon the oxygen vacancies take up the
+    // acceptors: the twin stops at 3.39 eV with the largest Mg amount and at 3.46 eV with the
+    // largest Be amount, so 3.3 eV stays out of reach there.
+    let argon = FermiInput {
+        mode: FermiMode::Fixed { ef_ev: 3.3 },
+        ..input(Atmosphere::Neutral)
+    };
+    let st = state(&[("Ni", 5.0)], argon, &[]);
+    assert!(st.reach.is_none(), "{:?}", st.reach);
+    assert!(
+        st.check.reasons.iter().any(|r| r.rule == "C3"),
+        "{:?}",
+        st.check
+    );
+}
+
+/// [`co_dopant_towards`] for nickel at 5 ppma from the melt in `atmosphere`.
+fn nickel_towards(
+    atmosphere: Atmosphere,
+    target_ef_ev: f64,
+    addable: &dyn Fn(&str) -> bool,
+) -> CoDopantMove {
+    let amounts: BTreeMap<String, f64> = std::iter::once(("Ni".to_string(), 5.0)).collect();
+    co_dopant_towards(
+        corundum(),
+        &amounts,
+        &input(atmosphere),
+        &[],
+        target_ef_ev,
+        addable,
+    )
+    .expect("corundum has a Fermi model")
+}
+
+#[test]
+fn a_co_dopant_moves_the_fermi_level_towards_a_wanted_one() {
+    // The same reach as a fixed Fermi level reports: 3.3 eV for nickel grown in air.
+    let fixed = FermiInput {
+        mode: FermiMode::Fixed { ef_ev: 3.3 },
+        ..input(Atmosphere::Oxidizing)
+    };
+    let st = state(&[("Ni", 5.0)], fixed, &[]);
+    let reach = st
+        .reach
+        .as_ref()
+        .expect("an acceptor reaches 3.3 eV in air");
+    let moved = nickel_towards(Atmosphere::Oxidizing, 3.3, &|_| true);
+    assert!((moved.natural_ef_ev - st.natural_ef_ev).abs() < 1e-12);
+    assert_eq!(moved.co_dopant.as_ref(), Some(reach));
+    assert!((moved.ef_ev - 3.3).abs() < 1e-12);
+    let amounts: BTreeMap<String, f64> = std::iter::once(("Ni".to_string(), 5.0)).collect();
+    let own = natural_ef(corundum(), &amounts, &input(Atmosphere::Oxidizing), &[]);
+    assert_eq!(own, Some(st.natural_ef_ev));
+
+    // An acceptor that may not be added leaves the other one.
+    let taken = reach.element.clone();
+    let other = nickel_towards(Atmosphere::Oxidizing, 3.3, &|id| id != taken);
+    let second = other.co_dopant.expect("the other acceptor reaches it too");
+    assert!(matches!(second.element.as_str(), "Mg" | "Be"), "{second:?}");
+    assert_ne!(second.element, taken);
+    assert!(second.ppma >= reach.ppma, "{second:?} against {reach:?}");
+
+    // A level the amounts have by themselves needs no co-dopant.
+    let stay = nickel_towards(Atmosphere::Oxidizing, st.natural_ef_ev + 0.01, &|_| true);
+    assert_eq!(stay.co_dopant, None);
+    assert!((stay.ef_ev - stay.natural_ef_ev).abs() < 1e-12);
+
+    // A higher level takes a donor.
+    let up = nickel_towards(Atmosphere::Oxidizing, st.natural_ef_ev + 0.5, &|_| true);
+    let donor = up.co_dopant.as_ref().expect("a donor raises the level");
+    assert!(matches!(donor.element.as_str(), "Si" | "Ge"), "{donor:?}");
+    assert!(up.ef_ev > up.natural_ef_ev, "{up:?}");
+
+    // With nothing to add the level stays where it is.
+    let none = nickel_towards(Atmosphere::Oxidizing, 3.3, &|_| false);
+    assert_eq!(none.co_dopant, None);
+    assert!((none.ef_ev - none.natural_ef_ev).abs() < 1e-12);
+}
+
+#[test]
+fn a_co_dopant_at_its_bound_comes_as_near_as_it_can() {
+    // In argon the oxygen vacancies take up the acceptors: the twin stops at 3.39 eV with the
+    // largest Mg amount and at 3.46 eV with the largest Be amount, so 3.3 eV stays out of reach
+    // and magnesium at its bound is the nearest.
+    let moved = nickel_towards(Atmosphere::Neutral, 3.3, &|_| true);
+    let co = moved
+        .co_dopant
+        .as_ref()
+        .expect("an acceptor moves the level");
+    assert_eq!(co.element, "Mg");
+    let bound = corundum()
+        .fermi
+        .as_ref()
+        .and_then(|f| f.element("Mg"))
+        .map(|e| e.max_ppma)
+        .expect("Mg is in the model");
+    assert!((co.ppma - bound).abs() < 1e-9, "{co:?}");
+    assert!((moved.ef_ev - 3.39).abs() < 0.03, "{}", moved.ef_ev);
+    assert!(
+        3.3 < moved.ef_ev && moved.ef_ev < moved.natural_ef_ev,
+        "{moved:?}"
+    );
+    // The recipe with that amount has that level.
+    let back = state(
+        &[("Ni", 5.0), ("Mg", co.amount)],
+        input(Atmosphere::Neutral),
+        &[],
+    );
+    assert!(
+        (back.natural_ef_ev - moved.ef_ev).abs() < 1e-9,
+        "{} against {}",
+        back.natural_ef_ev,
+        moved.ef_ev
+    );
 }
 
 fn lab_of(recipe: &ColorRecipe) -> [f64; 3] {
@@ -250,6 +373,16 @@ fn growth_chemistry_colors_the_stone_through_the_resolver() {
         &[],
     ));
     assert!(blue[2] < -5.0, "{blue:?}");
+    // It is the blue of the same recipe without growth chemistry. The Fe3+ bands were fitted for
+    // 0.15 of the iron, and `growth_chemistry_scale` keeps them at that strength now that nearly
+    // all of the iron is Fe3+. The twin: dE00 2.0 between the two colors, and 36 without the
+    // factor (a dark green stone, b* +23).
+    let fixed_split_blue = lab_of(&recipe(&[("Fe", 1000.0), ("Ti", 100.0)], None, &[]));
+    let apart = delta_e_2000(blue, fixed_split_blue);
+    assert!(
+        apart < 5.0,
+        "{blue:?} against {fixed_split_blue:?}: dE00 {apart}"
+    );
     // Nickel after the oxygen anneal: strong yellow.
     let yellow = lab_of(&recipe(
         &[("Ni", 5.0)],
@@ -286,4 +419,98 @@ fn the_growth_chemistry_field_is_optional_in_saved_recipes() {
     let text = toml::to_string(&with).expect("serializes");
     let back: ColorRecipe = toml::from_str(&text).expect("parses");
     assert_eq!(back.fermi, with.fermi);
+}
+
+/// One way to break a growth chemistry block: what is wrong, and the change that makes it so.
+type Breakage = (&'static str, fn(&mut FermiData));
+
+#[test]
+fn the_load_check_rejects_numbers_the_model_cannot_use() {
+    let good = corundum().fermi.clone().expect("fermi block");
+    assert!(good.validate("corundum").is_ok());
+    let broken: [Breakage; 8] = [
+        ("an oxygen floor above the reference", |f| {
+            f.oxygen.min_ev = 1.0;
+        }),
+        ("a NaN oxygen slope", |f| {
+            f.oxygen.slope_ev_per_k = f64::NAN;
+        }),
+        ("a reference pressure of zero", |f| {
+            f.oxygen.ref_po2_atm = 0.0;
+        }),
+        ("no conduction-band states", |f| {
+            f.carriers.nc_300k_cm3 = 0.0;
+        }),
+        ("a reference level outside the gap", |f| {
+            f.reference_ef_ev = -1.0;
+        }),
+        ("two solubility points at one temperature", |f| {
+            f.elements[0].solubility = vec![[1500.0, 10.0], [1500.0, 20.0]];
+        }),
+        ("a host radius of zero", |f| {
+            f.check.host_radius_angstrom = 0.0;
+        }),
+        ("a native defect without a site density", |f| {
+            f.natives[0].sites_cm3 = f64::INFINITY;
+        }),
+    ];
+    for (what, breaker) in broken {
+        let mut data = good.clone();
+        breaker(&mut data);
+        assert!(
+            data.validate("corundum").is_err(),
+            "{what} must be rejected"
+        );
+    }
+}
+
+#[test]
+fn the_oxygen_potential_takes_zero_when_its_floor_lies_above_zero() {
+    let mut oxygen = corundum()
+        .fermi
+        .as_ref()
+        .expect("fermi block")
+        .oxygen
+        .clone();
+    oxygen.min_ev = 0.5;
+    let mu = oxygen.at(2000.0, 1e-6);
+    assert!(mu.abs() < 1e-12, "{mu}");
+}
+
+#[test]
+fn a_solubility_far_outside_its_measurements_only_warns() {
+    // A flux settles at 1500 K, 493 K below magnesium's lowest measured point. The continued
+    // line gives under 1 ppma there, which no source backs: the rule warns and does not fail.
+    let flux = FermiInput {
+        growth: Growth::Flux,
+        ..input(Atmosphere::Oxidizing)
+    };
+    let st = state(&[("Mg", 20.0)], flux, &[]);
+    let c1 = st
+        .check
+        .reasons
+        .iter()
+        .find(|r| r.rule == "C1")
+        .expect("magnesium is over its extrapolated solubility");
+    assert_eq!(c1.verdict, Verdict::Risk, "{c1:?}");
+    assert!(c1.text.contains("extrapolated"), "{}", c1.text);
+}
+
+#[test]
+fn an_anneal_sets_the_conditions_whatever_the_recipe_holds() {
+    // The reducing anneal names Fe and Ti for its fixed effects. With growth chemistry its
+    // atmosphere and temperature act on a nickel stone too, and nothing is skipped.
+    let amounts = [("Ni", 20.0)];
+    let grown = input(Atmosphere::Oxidizing);
+    let nickel = recipe(&amounts, Some(grown), &["reducing_anneal"]);
+    let (_, warnings) = resolve(&nickel, ChromophoreCatalogue::global()).expect("resolves");
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| matches!(w, ResolveWarning::TreatmentSkipped { .. })),
+        "{warnings:?}"
+    );
+    let st = state(&amounts, grown, &["reducing_anneal"]);
+    assert!(st.annealed);
+    assert_eq!(st.atmosphere, Atmosphere::Reducing);
 }

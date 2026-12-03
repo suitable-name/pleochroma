@@ -1,6 +1,6 @@
 # Fit records: corundum, spinel, chrysoberyl, alexandrite (lane F1, 2026-10-27)
 
-Entries of `crates/pleochroma/data/color_variants/corundum_spinel_chrysoberyl.toml` (21 variants of Sapphire, Ruby, Spinel, Chrysoberyl (Yellow) and Alexandrite; the `Yellow` variant was dropped in the 2026-10-27 fix round, `Royal Blue` added 2026-11-02 and replaced by `Medium Blue` 2026-11-03, when Royal Blue became the Material Default), pinned by `crates/pleochroma/src/optics/materials/variants/tests_corundum_spinel_chrysoberyl.rs`. Research: `docs/color_variants/R1_corundum_spinel_chrysoberyl.md`. The two estimated seed entries `sapphire.pink` / `sapphire.yellow` of `data/color_variants.toml` are replaced by the measured Pink and Yellow here (same keys). Dropped by owner decision: Spinel Grey, Chrysoberyl Honey.
+Entries of `crates/pleochroma/data/color_variants/corundum_spinel_chrysoberyl.toml` (25 variants of Sapphire, Ruby, Spinel, Chrysoberyl (Yellow) and Alexandrite; the `Yellow` variant was dropped in the 2026-10-27 fix round, `Royal Blue` added 2026-11-02 and replaced by `Medium Blue` 2026-11-03, when Royal Blue became the Material Default; four Sapphire entries that are recipes of the corundum growth chemistry were added 2026-12-01: `Nickel Yellow (Lab)`, `Cobalt Green (Lab)`, `Titanium Pink (Lab)` and `Orange (Diffused)`), pinned by `crates/pleochroma/src/optics/materials/variants/tests_corundum_spinel_chrysoberyl.rs`. Research: `docs/color_variants/R1_corundum_spinel_chrysoberyl.md`. The two estimated seed entries `sapphire.pink` / `sapphire.yellow` of `data/color_variants.toml` are replaced by the measured Pink and Yellow here (same keys). Dropped by owner decision: Spinel Grey, Chrysoberyl Honey.
 
 ## Path, units and the color pipeline
 
@@ -20,7 +20,7 @@ Applies to every entry below; the per-entry sections were corrected where the da
 * **Estimated flag (owner decision O3, 2026-10-27).** `estimated = true` when the spectral shape is not a measured spectrum of that variety, OR the strength is not anchored to a measurement (a chosen strength counts: the Cornflower / Deep Blue / Pigeon's Blood convention of lane F1 now holds in every group); `estimated = false` only when the shape is a measured spectrum of that very variety at a strength that is itself measured or published. The first `sources` line of every entry is ONE short plain sentence that names the estimated part; the UI shows it as the tooltip "Estimated: <first line>" (no tooltip for a measured entry). Citations, URLs, DOIs and repository paths start on the second line.
 * **Face-up color (decision D-G).** The swatches and pins of the Variants list show the ORIENTED face-up color, the color the renderer shows for the stone: with the c axis along the view the o-ray alone (uniaxial hosts with `c_axis` Y: Sapphire, Ruby, Zircon, Benitoite, Emerald, Morganite, Amethyst, Quartz, Rutile, Moissanite), (o + e) / 2 for the hosts whose c axis lies in the table plane (Aquamarine and Tourmaline, `c_axis` X), (alpha + beta) / 2 for biaxial hosts (gamma along `c_axis` Y: Topaz, Chrysoberyl, Alexandrite, Tanzanite, Peridot, Andalusite); isotropic hosts show the one color. The entry sections below keep the unpolarised mean (the fit target, what `body_colors` returns) in their "reached" lines and list the oriented color as "reached face-up (oriented ...)"; the tests pin both. The face-up path is 9.905 mm (`reference_path_mm` = the 7 mm stone width, decision D-A).
 * **Colorless entries (decision D-C).** An entry with no bands is valid on any host; the `pleochroic = true` trick was removed from the colorless entries.
-* **Measured entries in this file** (`estimated = false`): `sapphire.pink`, `sapphire.yellow`, `ruby.pinkish_red`, `spinel.lavender`. Every other one of the 21 entries is estimated.
+* **Measured entries in this file** (`estimated = false`): `sapphire.pink`, `sapphire.yellow`, `ruby.pinkish_red`, `spinel.lavender`. Every other one of the 25 entries is estimated.
 * **Chrysoberyl (owner decision O1).** The Material Default of Chrysoberyl (Yellow) is now 0.7 x the B1 fit of GRR 171 (one factor, per mm; the F1 "0.7" is the 0.88 cm research convention, 0.622 per mm). The `Yellow` variant duplicated it and is DROPPED; `Greenish Yellow` (0.3 x) stays; `Honey` stays dropped (owner decision: no usable data). 2026-11-03 (owner: "match the pictures of actual gemstones"): the Material Default became 0.5 x Greenish Yellow plus 0.15 x the Alexandrite Cr3+ (the dealer photos are a greenish yellow, median hue 109) and the 0.7 x default is the `Golden` variant.
 * **F-14 Ruby Pigeon's Blood.** Documented, not changed: it reproduces GIA's Cr3+ cross sections at 1000 ppma*cm; the Ruby default was 800 (since 2026-11-03 it is Cr 400 + Fe3+ 1000 ppma*cm, see the calibration record).
 * **F-13 (core F13) Chrysoberyl axis setting.** The Caltech GRR 171 headers give the cell as Pnma (a 9.40, b 5.48, c 4.43 A) and the polarizations "E||a = beta", "E||b = gamma"; GRR 874 states the beta ray vibrates along the 9.40 A axis. Walling's sort of Alexandrite uses the same Pnma setting, so beta = a and gamma = b hold. REFUTED; the comment in `aquamarine_through_citrine.rs` says so. The 3.5 x gamma / beta split contradicts Farrell & Newnham at 77 K and is kept as measured.
@@ -39,6 +39,10 @@ Applies to every entry below; the per-entry sections were corrected where the da
 | `sapphire.deep_blue` | Sapphire | yes | - | 32.3 / 74.3 / 299 | 43.9 / 47.3 / 287 |
 | `sapphire.purple` | Sapphire | yes | - | 58.8 / 46.2 / 310 | 67.1 / 28.1 / 312 |
 | `sapphire.green` | Sapphire | yes | - | 46.5 / 20.6 / 131 | 56.1 / 32.4 / 120 |
+| `sapphire.nickel_yellow` | Sapphire | yes | Lab-grown: the nickel content is chosen and the Ni3+ share comes from the charge-state model; the Ni3+ bands are measured. | 82.0 / 64.0 / 101 | 83.0 / 63.9 / 101 |
+| `sapphire.cobalt_green` | Sapphire | yes | Lab-grown: the Co3+ bands are derived, not measured, and the cobalt content is chosen; both rays carry the same bands. | 83.6 / 54.0 / 160 | 83.6 / 54.0 / 160 |
+| `sapphire.titanium_pink` | Sapphire | yes | Lab-grown: the Ti3+ bands are secondary data without a primary spectrum on file, and the titanium content is chosen. | 86.5 / 25.5 / 355 | 84.2 / 29.5 / 356 |
+| `sapphire.diffused_orange` | Sapphire | yes | Beryllium-diffused: the h.-Cr3+ pair amount comes from the charge-state model; the cross sections are measured. | 73.4 / 65.8 / 60 | 76.8 / 59.0 / 63 |
 | `sapphire.colorless` | Sapphire | yes | - | 100.0 / 0.0 / 0 | 100.0 / 0.0 / 0 |
 | `ruby.pinkish_red` | Ruby | no | - | 46.2 / 72.2 / 334 | 55.5 / 54.8 / 343 |
 | `ruby.thai` | Ruby | yes | - | 29.7 / 59.8 / 4 | 34.6 / 59.8 / 9 |
@@ -231,6 +235,58 @@ Key `sapphire.green`; `estimated = true`; 6 bands per ray (o_ray / e_ray).
 **Fit.** Energy Gaussians, bounded, 6 bands per ray (limit 8), least squares on the transmittance weighted by the observer and the D65 / 3200 K illuminants plus a log-absorbance term; residual of the transmittance over 380-780 nm (RMS / largest, in percent points) o / alpha: 0.3 / 1.3; e / gamma: 0.3 / 1.6. Band positions near 250 or 1000 nm and widths at the 16000 cm^-1 bound are UV or near-infrared edge stand-ins, as in the other fitted presets.
 
 **Per direction (reached, D65).** o / alpha: 46.5 / 20.6 / 131; e / gamma: 70.0 / 48.9 / 114. Documented (Caltech): bluish green one way, yellow-green the other. Reached: o bluish green (131 deg), e yellow-green (114 deg, stronger chroma).
+
+
+### Sapphire Nickel Yellow (Lab)
+
+Key `sapphire.nickel_yellow`; `estimated = true`; 6 bands per ray (o_ray / e_ray). Added 2026-12-01.
+
+**Measured, chosen, why.** A recipe of the corundum growth chemistry (`docs/chromophores/corundum-fermi-model-2026-11.md`), not a fit: 3 ppma Ni grown from the melt in argon, then annealed in oxygen at 1600 °C. The model puts the Fermi level at 2.96 eV and 71 % of the nickel into Ni3+ (2.1 ppma), 29 % into Ni2+. Measured: the Ni3+ cross sections of an O2-annealed synthetic sapphire, both polarisations (Emmett et al. 2023, G&G 59(3), Fig. 30; `data/reference_spectra/gia2023_ni3plus_sigma_5nm.csv`). Derived: the three weak Ni2+ bands (Mueller & Guenthard 1966). Chosen: the nickel content; the Ni3+ share is the model's. Why: a lab-grown yellow no natural stone shows, and a few ppma of nickel color strongly (GIA 2023).
+
+**Stored bands.** The per-millimetre bands the recipe resolves to, rounded (centre and sigma to 0.1, peak to four digits); the rounding moves the color by dE2000 0.01. The test `the_lab_grown_sapphires_are_their_growth_chemistry_recipes` resolves the recipe again and compares both rays with the stored entry.
+
+**Reached** (the pinned values; Python twin of the app's resolver and colorimetry, 7 mm, the face-up path; L* / C* / h): o-ray (what the table shows, c along the view) 82.0 / 64.0 / 101 at D65 (L*a*b* 82.01 / -12.04 / 62.82) and 83.2 / 58.2 / 90 at 3200 K; e-ray 85.0 / 64.0 / 103; unpolarised 83.0 / 63.9 / 101.
+
+**Per direction (reached, D65).** o / alpha: 82.0 / 64.0 / 101; e / gamma: 85.0 / 64.0 / 103. Little dichroism: both rays a greenish yellow, the o ray slightly darker.
+
+
+### Sapphire Cobalt Green (Lab)
+
+Key `sapphire.cobalt_green`; `estimated = true`; 6 bands per ray (o_ray / e_ray, the same set). Added 2026-12-01; the cobalt rows were re-fitted the same day.
+
+**Measured, chosen, why.** A recipe of the corundum growth chemistry, not a fit: 100 ppma Co grown from the melt in air. The model puts the Fermi level at 3.30 eV and 89 % of the cobalt into Co3+ (89 ppma), 11 % into Co2+. No spectrum is measured. The Co3+ bands near 440 and 645 nm are positions from the literature (Zhu et al. 2024; GIA 2020 GemNews) with the strength of the spin-allowed d-d anchor; the charge transfer band sits at the 3.72 eV level (Dorenbos 2025) with the width of the measured Ni3+ charge transfer band (GIA 2023); two Co2+ bands are Tanabe-Sugano positions (Mueller & Guenthard 1966), and the third, near 600 nm, is the one GIA 2020 reports for the cobalt of a flame-fusion crystal. The cobalt rows were re-fitted on 2026-12-01 to that crystal, the only cobalt sapphire with measured amounts and colors on file (teal at Co 140 and Cr 4 ppma, purple at Co 120 and Cr 470 ppma): before, its teal end came out green and its purple end a dusty rose (docs/chromophores/corundum-fermi-model-2026-11.md, section 7). Chosen: the cobalt content, 100 ppma, which keeps the depth the entry had with 60 ppma under the earlier rows. No polarised spectrum is on file, so both rays carry the same bands and the stone shows no pleochroism. Why: cobalt sapphire grown in air is green; grown in a neutral flame it is teal, as the measured crystal.
+
+**Stored bands.** The per-millimetre bands the recipe resolves to, rounded; the rounding moves the color by less than dE2000 0.01. The charge transfer band (20.9 per mm at 333 nm) ends before the visible with its measured-like width; the green comes from the two Co3+ bands, and the Co2+ band near 600 nm makes it a slightly bluish one. The strength of that band and the width of the charge transfer band are the least certain parts: they rest on the two colors of one crystal.
+
+**Reached** (the pinned values; L* / C* / h): 83.6 / 54.0 / 160 at D65 (L*a*b* 83.63 / -50.83 / 18.09) and 80.6 / 45.7 / 169 at 3200 K, in every direction.
+
+**Per direction (reached, D65).** o / alpha and e / gamma: 93.1 / 57.4 / 132. None documented; the entry is stored as a pleochroic tensor with one set for both rays, like Citrine Madeira.
+
+
+### Sapphire Titanium Pink (Lab)
+
+Key `sapphire.titanium_pink`; `estimated = true`; 2 bands per ray (o_ray / e_ray). Added 2026-12-01.
+
+**Measured, chosen, why.** A recipe of the corundum growth chemistry, not a fit: 500 ppm Ti of the Al sites (200 ppma, the largest amount the Ti3+ row takes) grown from the melt in argon. The model puts the Fermi level at 5.26 eV and 93 % of the titanium into Ti3+ (186 ppma); the rest is colorless Ti4+. The two Ti3+ bands (490 and 540 nm, the E par c ray 1.67 times the stronger) are the catalogue's secondary data, with no primary spectrum on file. Chosen: the titanium content. Why: titanium sapphire grown without oxygen is pink, a lab-grown color; on the fixed valence split of a recipe without growth chemistry all titanium is Ti4+ and this color cannot be made.
+
+**Stored bands.** The per-millimetre bands the recipe resolves to, rounded; the rounding moves the color by less than dE2000 0.01.
+
+**Reached** (the pinned values; L* / C* / h): o-ray (what the table shows, c along the view) 86.5 / 25.5 / 355 at D65 (L*a*b* 86.49 / 25.45 / -2.06) and 88.6 / 23.3 / 8 at 3200 K; e-ray 79.2 / 38.5 / 356; unpolarised 84.2 / 29.5 / 356.
+
+**Per direction (reached, D65).** o / alpha: 86.5 / 25.5 / 355; e / gamma: 79.2 / 38.5 / 356. The e ray is the darker one, the reverse of the natural corundum chromophores; the tests keep this entry out of their o-darker rule and check the reverse.
+
+
+### Sapphire Orange (Diffused)
+
+Key `sapphire.diffused_orange`; `estimated = true`; 8 bands in the o ray, 7 in the e ray. Added 2026-12-01.
+
+**Measured, chosen, why.** A recipe of the corundum growth chemistry, not a fit: 0.01 wt% Cr2O3 (27 ppma Cr) and 10 ppma Be, with the beryllium diffusion in oxygen at 1790 °C (Emmett et al. 2003, G&G 39(2)). The model puts the Fermi level at 2.98 eV; beryllium is an acceptor, and 5 % of the chromium holds its hole (1.4 ppma of the h.-Cr3+ pair). Measured: the Cr3+ and h.-Cr3+ pair cross sections, both polarisations (Dubinsky, Stone-Sundberg & Emmett 2020). Chosen: the chromium and beryllium contents; the pair's amount is the model's. Why: the orange of beryllium-diffused sapphire, redder and darker than the Orange entry.
+
+**Stored bands.** The per-millimetre bands the recipe resolves to, rounded; the rounding moves the color by dE2000 0.02. The recipe's trace of the neutral beryllium center (5e-7 per mm at 485 nm) is left out; it changes no digit.
+
+**Reached** (the pinned values; L* / C* / h): o-ray (what the table shows, c along the view) 73.4 / 65.8 / 60 at D65 (L*a*b* 73.37 / 32.70 / 57.10) and 78.0 / 74.6 / 59 at 3200 K; e-ray 83.0 / 49.8 / 70; unpolarised 76.8 / 59.0 / 63.
+
+**Per direction (reached, D65).** o / alpha: 73.4 / 65.8 / 60; e / gamma: 83.0 / 49.8 / 70. Documented (GIA): h.-Cr3+ 'little dichroism'. Reached: both rays orange, the o ray stronger.
 
 
 ### Sapphire Colorless

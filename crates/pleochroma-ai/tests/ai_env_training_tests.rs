@@ -11,8 +11,8 @@ use pleochroma_ai::{
         COMPONENT_YIELD_LOSS, ContinuousTierAction, DEFAULT_LINE_SEARCH, EnvError, GLOBAL_DIM,
         GemstoneRlEnv, MEAN_BOUND, N_COMPONENTS, OBS_LAYOUT_VERSION, OptimizerEnv,
         OptimizerEnvConfig, RetargetEnv, RetargetEnvConfig, RewardConfig, RewardEvaluator,
-        SLOPE_EPS, StepFlags, WEIGHT_FRACTION_INDEX, action_from_direction, direction_from_slopes,
-        weight_fractions,
+        SLOPE_EPS, SLOPE_NORM_FLOOR, StepFlags, WEIGHT_FRACTION_INDEX, action_from_direction,
+        direction_from_slopes, weight_fractions,
     },
     training::{EpisodeEnd, PpoConfig, RolloutBuffer, TrajectoryStep},
 };
@@ -131,6 +131,9 @@ fn test_ppo_config_defaults() {
     assert_eq!(cfg.clip_epsilon, 0.2);
     assert_eq!(cfg.gamma, 0.99);
     assert_eq!(cfg.gae_lambda, 0.95);
+    // The Dec-1 optimizer additions: both off by default, so historical runs are unchanged.
+    assert_eq!(cfg.lr_floor, 0.0);
+    assert_eq!(cfg.weight_decay, 0.0);
 }
 
 #[test]
@@ -149,7 +152,9 @@ fn test_the_teacher_constants_are_the_contract() {
         [0, 1, 2, 3, 4, 5, 6]
     );
     assert_eq!(DEFAULT_LINE_SEARCH, [1.0, 0.5, 0.25]);
+    // `SLOPE_EPS` is kept for callers; direction normalization floors with `SLOPE_NORM_FLOOR`.
     assert_eq!(SLOPE_EPS, 1e-6);
+    assert_eq!(SLOPE_NORM_FLOOR, 0.05);
     // The steepest tier of a composed direction moves 95 % of the step.
     assert!((MEAN_BOUND.tanh() - 0.95).abs() < 1e-6);
 }
@@ -183,10 +188,14 @@ fn test_the_observation_layout_ends_with_the_weight_fractions() {
         assert!((got - want).abs() < 1e-6, "{silent:?}");
     }
 
-    // The environment puts them in the stable seven coefficient entries.
+    // The environment puts them in the stable seven coefficient entries. `weight_fractions`
+    // describes the default case (yield measured, no shape target); compare against the
+    // observation's own entries only when the fixture satisfies that case.
     let env = retarget_env(ObjectivePreset::KeepWeight.weights()).expect("the fixture retargets");
-    let token = env.build_observation().global_token();
+    let observation = env.build_observation();
+    let token = observation.global_token();
     assert_eq!(token.len(), GLOBAL_DIM);
+    assert!(observation.global.yield_available > 0.5, "the fixture must measure yield");
     assert_eq!(
         token[WEIGHT_FRACTION_INDEX..WEIGHT_FRACTION_INDEX + N_COMPONENTS],
         weight_fractions(env.weights())

@@ -197,3 +197,23 @@ pub(super) fn imitation_terms(
         gain_loss,
     }
 }
+
+/// The terms the all-zero prediction would report on the same labels, computed through the
+/// SAME loss functions (device arithmetic, masks and coefficients included), so the numbers are
+/// directly comparable with the trained-model terms of one mini-batch.
+///
+/// `sens` and `gain` measure the scale of the remaining targets, `action` and the direction
+/// discrepancy the cost of abstaining on the verified moves. A run whose reported terms sit at
+/// these baselines has collapsed to the zero prediction instead of learning — the diagnosis the
+/// baseline exists for.
+pub(super) fn zero_baseline_terms(labels: &LabelTensors, config: &ImitationConfig) -> LossTerms {
+    let device = labels.sens_target.device();
+    let zero = BurnForward {
+        mean: Tensor::<2>::zeros(labels.action_target.dims(), &device),
+        log_std: Tensor::<2>::zeros(labels.action_target.dims(), &device),
+        value: Tensor::<2>::zeros(labels.gain_target.dims(), &device),
+        sensitivities: Tensor::<3>::zeros(labels.sens_target.dims(), &device),
+        gain: Tensor::<2>::zeros(labels.gain_target.dims(), &device),
+    };
+    imitation_terms(zero, labels.clone(), config)
+}

@@ -6,7 +6,9 @@
 //! same decisions `SolveService::submit`/`worker_loop` make, without one.
 
 use super::*;
-use pleochroma::geometry::meet_solver::{Block, MeetConstraint, SolvePhase, classify_blocks};
+use pleochroma::geometry::meet_solver::{
+    Block, MeetConstraint, SolveError, SolvePhase, classify_blocks,
+};
 use pleochroma_cut_core::PreformSpec;
 
 // --- Mailbox: last-wins coalescing ---

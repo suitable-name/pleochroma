@@ -216,7 +216,7 @@ fn classify_entry(
     let mut trace_detail = super::image_types::RayDetail::default();
     let fate = trace_line(
         entry,
-        ctx,
+        ctx.stone,
         ctx.nd,
         Line::D,
         mode,
@@ -269,19 +269,19 @@ fn classify_entry(
     }
 }
 
-/// One trace of `entry` at `line` (`index` is that line's ordinary index): as eigenmode `mode`
-/// of an anisotropic stone, or the plain isotropic / ordinary trace for `None`.
+/// One trace of `entry` through `stone` at `line` (`index` is that line's ordinary index): as
+/// eigenmode `mode` of an anisotropic stone, or the plain isotropic / ordinary trace for `None`.
 fn trace_line(
     entry: EntryRay,
-    ctx: &ApertureSampleContext,
+    stone: StoneArena<'_>,
     index: f32,
     line: Line,
     mode: Option<Mode>,
     detail: Option<&mut super::image_types::RayDetail>,
 ) -> RayFate {
     match mode {
-        Some(mode) => trace_mode(entry, ctx.stone, line, mode, index, detail),
-        None => trace_entry(entry, ctx.stone, index, detail),
+        Some(mode) => trace_mode(entry, stone, line, mode, index, detail),
+        None => trace_entry(entry, stone, index, detail),
     }
 }
 
@@ -303,8 +303,15 @@ fn fire_sample(
     // (see `fire_and_scintillation` in accumulate). A ray whose F or C image is lost to TIR
     // or pavilion leakage contributes no sample. An anisotropic ray's companions are the
     // same eigenmode at the F and C lines.
-    let fate_f = trace_line(entry, ctx, ctx.n_f, Line::F, mode, None);
-    let fate_c = trace_line(entry, ctx, ctx.n_c, Line::C, mode, None);
+    // The companions are read for their exit facet, bounce count, transmittance and direction
+    // only. Without the principal frame the trace is the same bit for bit and skips the
+    // per-axis path lengths, which only the d-line trace of the tone pass is read for.
+    let plain = StoneArena {
+        principal: None,
+        ..ctx.stone
+    };
+    let fate_f = trace_line(entry, plain, ctx.n_f, Line::F, mode, None);
+    let fate_c = trace_line(entry, plain, ctx.n_c, Line::C, mode, None);
     let (RayFate::ExitedUpward(exit_f), RayFate::ExitedUpward(exit_c)) = (fate_f, fate_c) else {
         return None;
     };

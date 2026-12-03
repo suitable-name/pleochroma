@@ -64,14 +64,14 @@ fn a_too_new_version_is_refused_before_the_body_is_read() {
     // The body is garbage a v1 reader could not parse; the version error wins.
     let text = format!(
         "format = \"pleochroma-design\"\nversion = {}\n[preform]\nshape = 7\n",
-        DESIGN_VERSION_MEET_PICKS + 1
+        DESIGN_VERSION_TARGET_KINDS + 1
     );
     match parse(&text) {
         Err(DesignFileError::UnsupportedVersion { found, supported })
-            if found == i64::from(DESIGN_VERSION_MEET_PICKS + 1) =>
+            if found == i64::from(DESIGN_VERSION_TARGET_KINDS + 1) =>
         {
-            assert_eq!(supported, DESIGN_VERSION_MEET_PICKS);
-            assert_eq!(supported, 5);
+            assert_eq!(supported, DESIGN_VERSION_TARGET_KINDS);
+            assert_eq!(supported, 6);
         }
         other => panic!("expected UnsupportedVersion, got {other:?}"),
     }
@@ -290,7 +290,7 @@ fn the_writer_refuses_a_version_below_what_the_content_needs() {
     assert!(to_string(&file).is_ok());
 
     // A version no reader of this build accepts.
-    file.version = DESIGN_VERSION_MEET_PICKS + 1;
+    file.version = DESIGN_VERSION_TARGET_KINDS + 1;
     assert!(matches!(
         to_string(&file),
         Err(DesignFileError::InvalidField {
@@ -300,11 +300,11 @@ fn the_writer_refuses_a_version_below_what_the_content_needs() {
     ));
     // A version above what the content needs is allowed, as a reader accepts it.
     let mut high = sample();
-    high.version = DESIGN_VERSION_MEET_PICKS;
+    high.version = DESIGN_VERSION_TARGET_KINDS;
     let text = to_string(&high).expect("serializes");
     assert_eq!(
         parse(&text).expect("parses").version,
-        DESIGN_VERSION_MEET_PICKS
+        DESIGN_VERSION_TARGET_KINDS
     );
 }
 
@@ -519,19 +519,19 @@ fn relations_and_concave_tiers_share_version_3() {
 }
 
 #[test]
-fn versions_1_to_5_are_all_accepted_and_6_is_not() {
-    for version in 1..=DESIGN_VERSION_MEET_PICKS {
+fn versions_1_to_6_are_all_accepted_and_7_is_not() {
+    for version in 1..=DESIGN_VERSION_TARGET_KINDS {
         let text = to_string(&sample()).expect("serializes");
         let other = text.replacen("version = 1", &format!("version = {version}"), 1);
         assert!(parse(&other).is_ok(), "version {version}");
     }
     let text = to_string(&sample()).expect("serializes");
-    let newer = text.replacen("version = 1", "version = 6", 1);
+    let newer = text.replacen("version = 1", "version = 7", 1);
     assert!(matches!(
         parse(&newer),
         Err(DesignFileError::UnsupportedVersion {
-            found: 6,
-            supported: 5
+            found: 7,
+            supported: 6
         })
     ));
 }
@@ -647,23 +647,105 @@ fn needed_version_is_5_exactly_when_a_pick_exists_and_combines_with_the_rest() {
 }
 
 #[test]
-fn a_version_6_header_is_refused_with_supported_5() {
+fn a_version_7_header_is_refused_with_supported_6() {
     let text = to_string(&picked_sample()).expect("serializes");
-    let newer = text.replacen("version = 5", "version = 6", 1);
+    let newer = text.replacen("version = 5", "version = 7", 1);
     assert!(matches!(
         parse(&newer),
         Err(DesignFileError::UnsupportedVersion {
-            found: 6,
-            supported: 5
+            found: 7,
+            supported: 6
         })
     ));
     assert!(matches!(
         check_header(&newer),
         Err(DesignFileError::UnsupportedVersion {
-            found: 6,
-            supported: 5
+            found: 7,
+            supported: 6
         })
     ));
+}
+
+/// `sample()` whose second tier carries `target`.
+fn targeted_sample(target: NativeTierTarget) -> DesignFile {
+    let mut file = sample();
+    file.tiers[1] = file.tiers[1].clone().with_target(Some(target));
+    file.version = file.needed_version();
+    file
+}
+
+#[test]
+fn a_share_or_a_center_point_makes_the_file_version_6_and_round_trips() {
+    for (target, table) in [
+        (
+            NativeTierTarget::GirdleThicknessRatio { ratio: 0.02 },
+            "[tiers.target]\nkind = \"girdle_thickness_ratio\"\nratio = 0.02\n",
+        ),
+        (
+            NativeTierTarget::TableWidthRatio { ratio: 0.55 },
+            "[tiers.target]\nkind = \"table_width_ratio\"\nratio = 0.55\n",
+        ),
+        (
+            NativeTierTarget::CenterPoint,
+            "[tiers.target]\nkind = \"center_point\"\n",
+        ),
+    ] {
+        let file = targeted_sample(target);
+        assert_eq!(file.version, DESIGN_VERSION_TARGET_KINDS, "{target:?}");
+        let text = to_string(&file).expect("serializes");
+        assert!(
+            text.starts_with("format = \"pleochroma-design\"\nversion = 6\n"),
+            "{text}"
+        );
+        assert!(text.contains(table), "{text}");
+        let parsed = parse(&text).expect("parses own output");
+        assert_eq!(parsed, file);
+        assert_eq!(parsed.tiers[1].target, Some(target));
+        assert_eq!(to_string(&parsed).expect("serializes"), text);
+    }
+}
+
+#[test]
+fn a_millimeter_target_keeps_the_version_it_had() {
+    for target in [
+        NativeTierTarget::DepthMm { mm: 3.2 },
+        NativeTierTarget::GirdleThicknessMm { mm: 0.25 },
+        NativeTierTarget::TableWidthMm { mm: 4.1 },
+    ] {
+        let file = targeted_sample(target);
+        assert_eq!(file.needed_version(), DESIGN_VERSION, "{target:?}");
+        let text = to_string(&file).expect("serializes");
+        assert!(text.starts_with("format = \"pleochroma-design\"\nversion = 1\n"));
+    }
+}
+
+#[test]
+fn a_new_target_kind_keeps_the_highest_version_with_a_pick_and_is_the_highest_itself() {
+    // A pick alone is version 5; a share beside it makes the file version 6.
+    let mut file = picked_sample();
+    file.tiers[0] = file.tiers[0]
+        .clone()
+        .with_target(Some(NativeTierTarget::CenterPoint));
+    assert_eq!(file.needed_version(), DESIGN_VERSION_TARGET_KINDS);
+    // Without the share it drops back to the pick's version.
+    file.tiers[0].target = None;
+    assert_eq!(file.needed_version(), DESIGN_VERSION_MEET_PICKS);
+}
+
+#[test]
+fn a_non_finite_ratio_is_refused() {
+    for target in [
+        NativeTierTarget::GirdleThicknessRatio { ratio: f64::NAN },
+        NativeTierTarget::TableWidthRatio {
+            ratio: f64::INFINITY,
+        },
+    ] {
+        assert_eq!(
+            refused_field(&targeted_sample(target)),
+            Some("tiers.target"),
+            "{target:?}"
+        );
+    }
 }
 
 #[test]

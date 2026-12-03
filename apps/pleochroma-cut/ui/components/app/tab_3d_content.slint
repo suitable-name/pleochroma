@@ -3,12 +3,14 @@ import { EditorModel } from "../../models/editor.slint";
 import { GuideModel } from "../../models/guide.slint";
 import { LibraryModel } from "../../models/library.slint";
 import { ParametersModel } from "../../models/parameters.slint";
+import { PathsModel } from "../../models/paths.slint";
 import { RetargetModel } from "../../models/retarget.slint";
 import { DesignPanel } from "../design_panel.slint";
 import { EditorStatusStrip } from "../editor_status_strip.slint";
 import { GuidePanel } from "../guide_panel.slint";
 import { KitSegment, KitSegmentBar } from "../kit/kit.slint";
 import { OptimizerComparePane } from "../optimizer_compare_pane.slint";
+import { PathsGallery } from "../paths_gallery.slint";
 import { SolidViewportView } from "../solid_viewport.slint";
 import { SplitHandle } from "../split_handle.slint";
 import { EditorViewportOverlay } from "viewport_overlay.slint";
@@ -64,6 +66,9 @@ export component Tab3dContent inherits VerticalLayout {
     // A dialog is up and the guide card is drawn above its scrim by `GuideOverlayLayer`
     // (`WindowState.guide_lifted`): the docked guide column stays empty meanwhile.
     in property <bool> guide_parked: false;
+    // The Design Paths gallery is in its cover mode in the narrow stack (`PathsModel.cover_layout`).
+    // Written here, from the layout's own condition, in `init` (below) and on every change of it.
+    changed edit_wide => { PathsModel.cover_layout = !root.edit_wide; }
     // The window's height (`EditorStatusStrip` picks its compact form from it).
     in property <length> window_height: 0px;
     // The window's width: whether the pane switch and the status strip fit one row.
@@ -123,6 +128,7 @@ export component Tab3dContent inherits VerticalLayout {
             || root.guide_pane_target == "retarget_button" || root.guide_pane_target == "cutting_mode_button"
             || root.guide_pane_target == "snapshot_button" || root.guide_pane_target == "compare_button"
             || root.guide_pane_target == "tune_accept_button"
+            || root.guide_pane_target == "paths_mode" || root.guide_pane_target == "paths_explore_button"
             || root.guide_pane_target == "tiers_tab" || root.guide_pane_target == "stone_tab"
             || root.guide_pane_target == "lighting_tab" || root.guide_pane_target == "render_output_tab" {
             return 1;
@@ -173,11 +179,34 @@ export component Tab3dContent inherits VerticalLayout {
         }
     }
     changed pane_pulse => { root.consume_pane_request(); }
-    init => { root.consume_pane_request(); }
+    init => {
+        root.consume_pane_request();
+        PathsModel.cover_layout = !root.edit_wide;
+    }
     // A pick on the pane switch: the user's choice, so a short visit has nothing to go back to.
     function pick_pane(pane: int) {
         EditorModel.pane_return = -1;
+        root.preview_return = -1;
         root.narrow_pane = pane;
+    }
+    // A preview that shows the viewport alone is looked at in the 3D view: while it runs the 3D
+    // view comes up, and the pane that was showing (the Paths view in the side panel) comes back
+    // when the preview ends. -1 means there is nothing to go back to; a pick on the pane switch
+    // clears it.
+    property <bool> preview_alone: PathsModel.preview_alone && PathsModel.previewed >= 0;
+    property <int> preview_return: -1;
+    changed preview_alone => {
+        if root.preview_alone {
+            if root.one_pane && root.narrow_pane != 0 {
+                root.preview_return = root.narrow_pane;
+                root.narrow_pane = 0;
+            }
+        } else if root.preview_return >= 0 {
+            if root.one_pane {
+                root.narrow_pane = root.preview_return;
+            }
+            root.preview_return = -1;
+        }
     }
     // The optimizer's side-by-side comparison is drawn in the 3D view's place: opening it (from
     // the inspector) brings that pane up.
@@ -217,23 +246,45 @@ export component Tab3dContent inherits VerticalLayout {
             Rectangle {
                 horizontal-stretch: 1;
 
+                // The viewport, the comparison and the overlay take the part of the slot the Design
+                // Paths gallery leaves (`wide_paths`): the whole slot with the gallery closed, the
+                // left `view_w` in split mode, the slot under the preview bar while a preview shows
+                // the viewport alone. Hidden while the gallery covers the slot: they stay mounted
+                // but leave the keyboard focus and the screen reader.
                 if !CompareModel.optimizer_inline_open || RetargetModel.is_open: SolidViewportView {
-                    width: 100%;
-                    height: 100%;
+                    visible: !wide_paths.covers;
+                    x: 0px;
+                    y: wide_paths.bar_h;
+                    width: wide_paths.beside ? wide_paths.view_w : parent.width;
+                    height: parent.height - wide_paths.bar_h;
                 }
                 if CompareModel.optimizer_inline_open && !RetargetModel.is_open: OptimizerComparePane {
-                    width: 100%;
-                    height: 100%;
+                    visible: !wide_paths.covers;
+                    x: 0px;
+                    y: wide_paths.bar_h;
+                    width: wide_paths.beside ? wide_paths.view_w : parent.width;
+                    height: parent.height - wide_paths.bar_h;
                 }
 
                 // Drawn over `solid_viewport.slint`: the empty-state card grid until a design is
                 // installed (`EditorModel.has_design`), then a small non-blocking "no tiers yet"
                 // hint (see `EditorViewportOverlay`).
                 EditorViewportOverlay {
-                    width: 100%;
-                    height: 100%;
+                    visible: !wide_paths.covers;
+                    x: 0px;
+                    y: wide_paths.bar_h;
+                    width: wide_paths.beside ? wide_paths.view_w : parent.width;
+                    height: parent.height - wide_paths.bar_h;
                     recent_native_files: root.recent_native_files;
                     open_recent(path) => { root.open_recent_native_file(path); }
+                }
+
+                // Design Paths: the gallery over the viewport's slot (whole-slot mode, or split mode
+                // with the viewport on its left); the viewport stays mounted underneath. It draws
+                // nothing while `PathsModel.gallery_open` is off or the gallery is popped out.
+                wide_paths := PathsGallery {
+                    width: 100%;
+                    height: 100%;
                 }
             }
 
@@ -284,48 +335,74 @@ export component Tab3dContent inherits VerticalLayout {
         // The narrow stack (`!edit_wide`) has no drag handle, since nothing horizontal is left
         // to drag, so a fixed 2:3 (viewport:panel) `vertical-stretch` ratio takes its place. On a
         // short window only one of the two is mounted (`one_pane`, `narrow_pane` above).
-        if !root.edit_wide: VerticalLayout {
-            spacing: 8px;
+        // The Design Paths gallery covers the whole stack here (cover mode, blueprint 6.1 rule 1):
+        // the viewport and the panel stay mounted under it, so the stack wraps in a `Rectangle`
+        // that carries the gallery over both. The wrapper hides the stack while the gallery covers
+        // it (it stays mounted but leaves the keyboard focus and the screen reader) and starts it
+        // under the preview bar while a preview shows the viewport alone. The stack's own minimum
+        // size, plus the bar's room, is passed on.
+        if !root.edit_wide: Rectangle {
             vertical-stretch: 1;
+            min-height: narrow_stack.min-height + narrow_paths.bar_h;
 
-            if !root.one_pane || root.narrow_pane == 0: Rectangle {
-                vertical-stretch: 2;
+            Rectangle {
+                visible: !narrow_paths.covers;
+                x: 0px;
+                y: narrow_paths.bar_h;
+                width: parent.width;
+                height: parent.height - narrow_paths.bar_h;
 
-                if !CompareModel.optimizer_inline_open || RetargetModel.is_open: SolidViewportView {
+                narrow_stack := VerticalLayout {
                     width: 100%;
                     height: 100%;
-                }
-                if CompareModel.optimizer_inline_open && !RetargetModel.is_open: OptimizerComparePane {
-                    width: 100%;
-                    height: 100%;
-                }
+                    spacing: 8px;
 
-                // Same overlay as the wide layout's copy above. The narrow stack has no room
-                // for a docked guide column, so the guide floats instead (`GuideOverlayLayer`).
-                EditorViewportOverlay {
-                    width: 100%;
-                    height: 100%;
-                    recent_native_files: root.recent_native_files;
-                    open_recent(path) => { root.open_recent_native_file(path); }
+                    if !root.one_pane || root.narrow_pane == 0: Rectangle {
+                        vertical-stretch: 2;
+
+                        if !CompareModel.optimizer_inline_open || RetargetModel.is_open: SolidViewportView {
+                            width: 100%;
+                            height: 100%;
+                        }
+                        if CompareModel.optimizer_inline_open && !RetargetModel.is_open: OptimizerComparePane {
+                            width: 100%;
+                            height: 100%;
+                        }
+
+                        // Same overlay as the wide layout's copy above. The narrow stack has no room
+                        // for a docked guide column, so the guide floats instead (`GuideOverlayLayer`).
+                        EditorViewportOverlay {
+                            width: 100%;
+                            height: 100%;
+                            recent_native_files: root.recent_native_files;
+                            open_recent(path) => { root.open_recent_native_file(path); }
+                        }
+                    }
+
+                    // The side panel under the picture at the full width. Folded it is a 40px strip
+                    // (not in the one-pane layout, where the pane switch decides what shows).
+                    if !root.one_pane || root.narrow_pane == 1: Rectangle {
+                        vertical-stretch: root.panel_folded ? 0 : 3;
+                        min-height: root.panel_folded ? 40px : 0px;
+                        max-height: root.panel_folded ? 40px : 16777215px;
+
+                        DesignPanel {
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            stacked: true;
+                            foldable: !root.one_pane;
+                            back_to_design => { root.edit_view_entered(); }
+                        }
+                    }
                 }
             }
 
-            // The side panel under the picture at the full width. Folded it is a 40px strip (not
-            // in the one-pane layout, where the pane switch decides what shows).
-            if !root.one_pane || root.narrow_pane == 1: Rectangle {
-                vertical-stretch: root.panel_folded ? 0 : 3;
-                min-height: root.panel_folded ? 40px : 0px;
-                max-height: root.panel_folded ? 40px : 16777215px;
-
-                DesignPanel {
-                    x: 0px;
-                    y: 0px;
-                    width: parent.width;
-                    height: parent.height;
-                    stacked: true;
-                    foldable: !root.one_pane;
-                    back_to_design => { root.edit_view_entered(); }
-                }
+            // Design Paths: drawn only while its gallery is open inline (`PathsModel.gallery_open`).
+            narrow_paths := PathsGallery {
+                width: 100%;
+                height: 100%;
             }
         }
 

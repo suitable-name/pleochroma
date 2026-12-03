@@ -159,6 +159,13 @@ pub(super) fn duplicate_first_tier(app: &HarnessApp) {
 
 /// `EditorModel.inspector_tab` of the History tab.
 const HISTORY_TAB: i32 = 4;
+/// The window the tier-form scenario uses: tall enough that the dock shows the whole Tier form.
+/// Slint's `is_visible` is clip-aware, so a control scrolled out of the dock is not in the tree a
+/// lookup searches.
+const TALL: (u32, u32) = (1366, 3200);
+/// `EditorModel.inspector_height` that lets the inspector grow into that window (the stored height
+/// is also the inspector's maximum, 260 px at the start).
+const TALL_INSPECTOR: f32 = 2400.0;
 
 /// Makes the Inspector's History tab the showing one (its pill, then the model when the click did
 /// not take) and waits until its list holds the "Start" row. The list is only filled while the
@@ -208,6 +215,11 @@ pub fn scenarios() -> Vec<Scenario> {
             name: "edit_tiers_undo_redo",
             seed: existing_install,
             run: edit_tiers_undo_redo,
+        },
+        Scenario {
+            name: "tier_change_applied_on_moving_on",
+            seed: existing_install,
+            run: tier_change_applied_on_moving_on,
         },
         Scenario {
             name: "solve_and_verdict",
@@ -376,6 +388,154 @@ fn edit_tiers_undo_redo(ctx: &mut Ctx<'_>) {
     });
     ctx.check_health("undo and redo");
     ctx.sweep_main_at_sizes("History tab after undo and redo");
+}
+
+/// The text of the Tier form's "Angle in Degrees" field, `None` when the field is not shown.
+fn angle_field_text(app: &HarnessApp) -> Option<String> {
+    app.main_view()
+        .by_label("Angle in Degrees")
+        .into_iter()
+        .find(|e| e.accessible_role() == Some(AccessibleRole::TextInput))
+        .and_then(|field| field.accessible_value())
+        .map(|text| text.to_string())
+}
+
+/// Types `text` into the Tier form's "Angle in Degrees" field without leaving it. Returns whether
+/// the field was found.
+fn type_angle(app: &HarnessApp, text: &str) -> bool {
+    let field = app
+        .main_view()
+        .by_label("Angle in Degrees")
+        .into_iter()
+        .find(|e| e.accessible_role() == Some(AccessibleRole::TextInput));
+    field.is_some_and(|field| {
+        field.set_accessible_value(text);
+        pump(150);
+        true
+    })
+}
+
+/// Types a valid new angle into a saved tier's form and moves the selection to another tier.
+/// Proves the change is applied first (no "Keep Draft" notice, the angle in the table, the form on
+/// the other tier) and that one Undo puts the angle back.
+fn tier_change_applied_on_moving_on(ctx: &mut Ctx<'_>) {
+    show_edit_tab(ctx.app);
+    let created = create_template(ctx.app, Card::First);
+    if !ctx.expect(
+        created,
+        "template-design",
+        "no design could be created from a template",
+    ) {
+        return;
+    }
+    let ui = ctx.app.ui().clone_strong();
+    let editor = ui.global::<EditorModel>();
+    ctx.app.set_size(TALL.0, TALL.1);
+    editor.set_inspector_collapsed(false);
+    editor.set_inspector_tab(0);
+    editor.set_inspector_height(TALL_INSPECTOR);
+    editor.set_selected_tier_index(0);
+    pump(300);
+    let angle0 = tier_angle(&ui, 0);
+    let Ok(old) = angle0.trim().parse::<f64>() else {
+        ctx.expect(
+            false,
+            "tier-angle-number",
+            format!("tier 0's angle text {angle0:?} is not a number"),
+        );
+        return;
+    };
+    let typed = if old > 0.0 { old - 1.5 } else { old + 1.5 };
+    let typed_text = format!("{typed:.2}");
+    let typed_ok = type_angle(ctx.app, &typed_text);
+    if !ctx.expect(
+        typed_ok && tier_count(&ui) >= 2,
+        "angle-typed",
+        format!(
+            "angle field found = {typed_ok}, tiers = {}, selected = {}, window = {:?}, \
+             inspector height = {}",
+            tier_count(&ui),
+            editor.get_selected_tier_index(),
+            ctx.app.main_view().size,
+            editor.get_inspector_height()
+        ),
+    ) {
+        return;
+    }
+
+    click_second_tier_row(ctx, &ui);
+    let table_angle = tier_angle(&ui, 0);
+    let applied = table_angle
+        .parse::<f64>()
+        .is_ok_and(|now| (now - typed).abs() < 1e-6);
+    let notice_up = !ctx.app.main_view().by_label("Keep Draft").is_empty();
+    let form_text = angle_field_text(ctx.app).unwrap_or_default();
+    let form_state = format!(
+        "selected = {}, tier 0 angle in the table = {table_angle:?} (typed {typed_text:?}, was {angle0:?}), \
+         tier 1 angle = {:?}, form shows {form_text:?}, notice up = {notice_up}, form error = {:?}",
+        editor.get_selected_tier_index(),
+        tier_angle(&ui, 1),
+        editor.get_tier_form_error()
+    );
+    ctx.expect(
+        !notice_up,
+        "move-on-no-notice",
+        format!("the Keep Draft notice came up: {form_state}"),
+    );
+    ctx.expect(
+        applied,
+        "move-on-applied",
+        format!("the typed angle was not applied to tier 0: {form_state}"),
+    );
+    ctx.expect(
+        editor.get_selected_tier_index() == 1
+            && form_text.parse::<f64>().ok() == tier_angle(&ui, 1).parse::<f64>().ok(),
+        "move-on-form-loaded",
+        format!("the form does not show tier 1: {form_state}"),
+    );
+    ctx.check_health("angle applied on moving on");
+    expect_one_undo_restores(ctx, &ui, &angle0);
+}
+
+/// Presses Undo once and expects tier 0's angle text to be `angle0` again.
+fn expect_one_undo_restores(ctx: &mut Ctx<'_>, ui: &MainWindow, angle0: &str) {
+    undo(ctx.app);
+    ctx.wait_for(
+        "one undo restores the angle",
+        Duration::from_secs(5),
+        || tier_angle(ui, 0) == angle0,
+    );
+    ctx.expect(
+        tier_angle(ui, 0) == angle0,
+        "move-on-undo-one-step",
+        format!(
+            "tier 0's angle after one Undo is {:?}, expected {angle0:?}",
+            tier_angle(ui, 0)
+        ),
+    );
+}
+
+/// Activates the tier table's second row, the way a row click does (a programmatic selection is
+/// not the cutter's and keeps the notice), and expects the row to exist.
+fn click_second_tier_row(ctx: &mut Ctx<'_>, ui: &MainWindow) {
+    let row = ctx.app.main_view().elements().into_iter().find(|e| {
+        e.accessible_role() == Some(AccessibleRole::ListItem)
+            && e.accessible_label()
+                .is_some_and(|label| label.starts_with("Tier 2,"))
+    });
+    let row_found = row.is_some();
+    if let Some(row) = row {
+        row.invoke_accessible_default_action();
+    }
+    pump(400);
+    ctx.expect(
+        row_found,
+        "tier-row-found",
+        format!(
+            "no list item labelled \"Tier 2, ...\"; selected = {}",
+            ui.global::<EditorModel>().get_selected_tier_index()
+        ),
+    );
 }
 
 /// Makes the design stale (auto-solve off, a small angle nudge), presses Solve and waits for the

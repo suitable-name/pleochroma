@@ -4,20 +4,23 @@
 use super::{
     ALL_GROUPS, BUILD_ID_PREFIX, BuildGuideError, BuildPlan, COMPARE_STEP_TITLE,
     EIGHT_FOLD_INDICES, Goal, GoalContext, Group, Guide, GuideCatalog, GuideCategory, GuideStep,
-    LARGE_DESIGN_TIERS, MAX_TIERS_PER_STEP, MeetKind, NEW_DESIGN_CREATED, REBUILD_ANGLE_TOL_DEG,
-    SOLVE_STEP_TITLE, START_STEP_TITLE, StartPlan, StartingState, TierRecipe, browser_rows,
-    build_guide_id,
+    LARGE_DESIGN_TIERS, MAX_TIERS_PER_STEP, MeetKind, NEW_DESIGN_CREATED, Perform,
+    REBUILD_ANGLE_TOL_DEG, SOLVE_STEP_TITLE, START_STEP_TITLE, StartPlan, StartingState,
+    TierRecipe, browser_rows, build_guide_id,
     build_text::{
         Role, angle_text, indices_phrase, indices_text, infer_roles, mast_text, number_text,
         plain_number_text, teaching_names,
     },
     build_this_design_guide, build_this_design_plan, goal_met, is_build_guide_id, is_compare_step,
-    is_valid_guide_id, original_label, plan_start, record_completion, reference_design,
-    static_guides,
+    is_valid_guide_id, lesson_preform, original_label, plan_start, record_completion,
+    reference_design, static_guides,
     tests::tier,
     worked_example_guide,
 };
-use crate::{EditorSession, loading::parse_tier_form};
+use crate::{
+    EditorSession,
+    loading::{design_from_asc_text, parse_tier_form},
+};
 use pleochroma::geometry::meet_solver::{
     MeetConstraint, SolveStrategy, SolvedTier, classify_blocks,
 };
@@ -65,6 +68,33 @@ fn imported_rbc() -> Design {
         };
     }
     design
+}
+
+/// The round brilliant with its table cut to the points where the stars and the crown mains
+/// meet, every tier then pinned to its solved depth: a meet-point design as an import leaves
+/// it, with a table depth that is a meet and no note of what meets what.
+fn rbc_with_a_table_meet() -> Design {
+    let mut design = rbc();
+    let table = design
+        .tiers
+        .iter()
+        .position(|tier| tier.name == "Table")
+        .expect("the round brilliant has a table");
+    design.tiers[table].constraint =
+        MeetConstraint::MeetNamed(vec!["Star".to_owned(), "Crown Main".to_owned()]);
+    let solved = design.solve().expect("the table meet solves");
+    for (tier, placed) in design.tiers.iter_mut().zip(&solved) {
+        tier.constraint = MeetConstraint::ScaleReference(placed.mast);
+    }
+    design
+}
+
+/// A design file of the solver's test fixtures as the library opens it: every tier pinned to
+/// its recorded depth, what the file's notes say it meets kept aside.
+fn imported(asc: &str) -> Design {
+    design_from_asc_text("fixture.asc", asc, None)
+        .expect("the fixture parses")
+        .design
 }
 
 /// Tier names the tier form cannot take as they are: a repeat, a blank, a comma, a slash.
@@ -162,14 +192,15 @@ fn solved_with(masts: &[f64]) -> Vec<SolvedTier> {
 // Following a lesson in a real editor session
 // ---------------------------------------------------------------------------------------
 
-/// The design the New Design dialog makes for `target`'s gear, symmetry, mirror and preform.
+/// The design the New Design dialog makes for `target`'s gear, symmetry, mirror and preform
+/// (with the sizes the start step asks for).
 fn dialog_design(target: &Design) -> EditorSession {
     EditorSession::from_spec(FreshDesignSpec {
         gear_teeth: target.meta.gear_teeth.abs(),
         symmetry_order: target.meta.symmetry_order,
         mirror: target.meta.mirror,
         material: MaterialSelection::none(),
-        preform: target.preform.clone(),
+        preform: lesson_preform(&target.preform),
     })
 }
 
@@ -401,10 +432,25 @@ fn a_step_title_leads_with_the_tier_code() {
         "{}",
         step_titles[4]
     );
-    // The learner still types the tier's own name.
+    // The learner types the tier's own name where it says something...
     let table = &plan.guide.steps[4];
     assert!(table.actions.contains(&"Name: Table".to_owned()));
     assert_eq!(table.check, "a Table row in the tier list.");
+    // ...and the code where the name is an old-style label, which the tier table shows as the
+    // code anyway.
+    let main = &plan.guide.steps[1];
+    assert!(
+        main.actions.contains(&"Name: P1".to_owned()),
+        "{:?}",
+        main.actions
+    );
+    assert_eq!(main.check, "a P1 row in the tier list.");
+    let typed: Vec<&str> = plan
+        .recipes
+        .iter()
+        .map(|recipe| recipe.name.as_str())
+        .collect();
+    assert_eq!(typed, ["P1", "G1", "C1", "Table"]);
 }
 
 #[test]
@@ -521,7 +567,7 @@ fn the_first_tier_of_each_block_explains_why_it_states_its_depth() {
     }
     let other = &step_titled(&guide, "Add C2 Crown Main (crown main)").why;
     assert!(!other.contains("sets that block's size"));
-    assert!(other.contains("does not say which facets this tier meets"));
+    assert!(other.contains("no meet point to name"), "{other}");
 }
 
 #[test]
@@ -555,6 +601,32 @@ fn the_start_step_names_a_custom_gear_and_the_mirror_setting() {
         "Index Gear: Custom, then Custom Teeth: 100. Symmetry Order: 8. Mirror: off."
     );
     assert!(guide.steps[0].why.contains("Mirror off"));
+}
+
+#[test]
+fn the_start_step_rounds_the_preform_up_to_two_decimals() {
+    // A rough a little bigger than the stone's own, with sizes of many decimals.
+    let mut target = rbc();
+    target.preform = PreformSpec::cylinder(96, 1.5033, 1.0417, 1.512_345_678);
+    let guide = guide_of(&target);
+    let start = &guide.steps[0];
+    assert_eq!(
+        start.actions[2],
+        "Preform Shape: Cylinder -- Half-Width 1.51, Length / Width 1.05, Depth 1.52."
+    );
+    // What Next types into the New Design dialog is the same short numbers.
+    let Some(Perform::NewDesign { spec, .. }) = &start.perform else {
+        panic!("the start step has no New Design recipe");
+    };
+    assert_eq!(spec.preform.half_width.to_string(), "1.51");
+    assert_eq!(spec.preform.length_over_width.to_string(), "1.05");
+    assert_eq!(spec.preform.depth.to_string(), "1.52");
+    // A size with two decimals already, held with float noise, stays as it is.
+    let exact = lesson_preform(&PreformSpec::block(1.35, 1.0, 0.84));
+    assert_eq!(
+        (exact.half_width, exact.length_over_width, exact.depth),
+        (1.35, 1.0, 0.84)
+    );
 }
 
 #[test]
@@ -795,6 +867,150 @@ fn a_meet_with_a_tier_cut_later_is_stated_as_an_exact_depth() {
     let step = step_titled(&plan.guide, "Add C2 Crown Main (crown main)");
     assert!(step.why.contains("cut later in the lesson"), "{}", step.why);
     assert_eq!(step.actions[2], "Meets: Exact Scale Value -- 0.59");
+}
+
+/// A tier the original pins to a depth that is a meet is taught by naming the facets it meets:
+/// the table of this brilliant ends where the stars and the crown mains meet.
+#[test]
+fn a_tier_that_ends_on_a_corner_names_the_facets_that_form_it() {
+    let plan = plan_of(&rbc_with_a_table_meet());
+    assert_eq!(
+        plan.recipes[7],
+        TierRecipe {
+            name: "Table".to_owned(),
+            angle: "0.0".to_owned(),
+            indices: String::new(),
+            constraint_kind: 1,
+            constraint_text: "Star, Crown Main".to_owned(),
+        }
+    );
+    let table = step_titled(&plan.guide, "Add T Table (table)");
+    assert_eq!(
+        table.actions[2],
+        "Meets: Named Facet(s) -- Star, Crown Main"
+    );
+    assert!(
+        table
+            .why
+            .contains("the point where Star and Crown Main meet"),
+        "{}",
+        table.why
+    );
+    assert!(
+        matches!(
+            &table.goal,
+            Goal::TierMatches {
+                constraint_kind: Some(MeetKind::Named),
+                ..
+            }
+        ),
+        "the step waits for a tier that names its facets"
+    );
+    assert_eq!(
+        table.allow,
+        [Group::TierForm, Group::TierTable, Group::History],
+        "naming facets needs no Advanced controls"
+    );
+    // The anchors, and the tiers that end on no corner, still state their depth.
+    assert!(
+        plan.recipes[..7]
+            .iter()
+            .all(|recipe| recipe.constraint_kind == 2)
+    );
+    let main = step_titled(&plan.guide, "Add C2 Crown Main (crown main)");
+    assert!(main.why.contains("no meet point to name"), "{}", main.why);
+}
+
+/// The rebuild of `plan`, typed tier by tier and then solved, has the original's depths.
+fn assert_rebuild_solves_to_the_original(target: &Design, plan: &BuildPlan) {
+    let session = follow_lesson(target, plan);
+    let solved = session.design.solve().expect("the lesson's design solves");
+    let masts: Vec<f64> = solved.iter().map(|tier| tier.mast).collect();
+    let compare = step_titled(&plan.guide, COMPARE_STEP_TITLE);
+    let ctx = GoalContext::new(&session.design)
+        .solved_closed(true)
+        .solved_masts(&masts);
+    assert!(
+        goal_met(&compare.goal, &ctx),
+        "the lesson's meets and depths reproduce the original"
+    );
+}
+
+#[test]
+fn a_lesson_with_a_named_meet_solves_to_the_originals_depths() {
+    let target = rbc_with_a_table_meet();
+    follow_to_the_end(&target);
+    assert_rebuild_solves_to_the_original(&target, &plan_of(&target));
+}
+
+/// How many tiers of `plan` name the facets they meet, and the Meets entry of every tier, one
+/// to a line, for a message.
+fn named_meets(plan: &BuildPlan) -> (usize, String) {
+    let named = plan
+        .recipes
+        .iter()
+        .filter(|recipe| recipe.constraint_kind == 1)
+        .count();
+    let lines: Vec<String> = plan
+        .recipes
+        .iter()
+        .map(|recipe| match recipe.constraint_kind {
+            0 => format!("{}: unspecified vertex", recipe.name),
+            1 => format!("{}: meets {}", recipe.name, recipe.constraint_text),
+            _ => format!("{}: depth {}", recipe.name, recipe.constraint_text),
+        })
+        .collect();
+    (named, lines.join("\n"))
+}
+
+/// Round Trichecker-12 names its tiers 1, 2, A, B and C and records no meets. The lesson types
+/// them under their codes, states the depth of the first tier of each block, and cuts a crown
+/// tier after the first to a meet point.
+#[test]
+fn a_real_design_with_old_style_names_is_taught_under_its_codes() {
+    let target = imported(include_str!(
+        "../../../pleochroma/tests/fixtures/asc/trichecker12.asc"
+    ));
+    let plan = plan_of(&target);
+    let typed: Vec<&str> = plan
+        .recipes
+        .iter()
+        .map(|recipe| recipe.name.as_str())
+        .collect();
+    assert_eq!(typed, ["P1", "G1", "C1", "C2", "C3"]);
+    let (named, lines) = named_meets(&plan);
+    println!("Round Trichecker-12, {named} of 5 tiers by named facets:\n{lines}");
+    for anchor in &plan.recipes[..3] {
+        assert_eq!(
+            anchor.constraint_kind, 2,
+            "{} anchors its block:\n{lines}",
+            anchor.name
+        );
+    }
+    assert!(named >= 1, "no tier names the facets it meets:\n{lines}");
+    assert_rebuild_solves_to_the_original(&target, &plan);
+}
+
+/// For Fun is a meet-point design: its file reads "Meet P1, P2, G1" tier after tier. The lesson
+/// asks for a depth where a size is set and names facets for most of the other tiers.
+#[test]
+fn a_real_meet_point_design_is_taught_mostly_by_naming_facets() {
+    let target = imported(include_str!(
+        "../../../pleochroma/tests/fixtures/asc/forfun.asc"
+    ));
+    let plan = plan_of(&target);
+    assert_eq!(plan.recipes.len(), 28);
+    let (named, lines) = named_meets(&plan);
+    println!("For Fun, {named} of 28 tiers by named facets:\n{lines}");
+    assert!(
+        named >= 14,
+        "only {named} of 28 tiers name the facets they meet:\n{lines}"
+    );
+    assert_eq!(
+        plan.recipes[27].name, "T",
+        "the table, U in the file, is typed under its code:\n{lines}"
+    );
+    assert_rebuild_solves_to_the_original(&target, &plan);
 }
 
 #[test]
@@ -1068,6 +1284,64 @@ fn names_the_form_cannot_take_are_replaced_by_unique_ones() {
     let order: Vec<&str> = plan.recipes.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(order, ["P1", "P2", "P3", "G1", "C1", "C2", "T"]);
     assert_eq!(plan.original_positions, [0, 1, 4, 6, 2, 3, 5]);
+}
+
+/// An old-style label (`1`, `A`) is not what the tier table shows for a tier, so the lesson
+/// types such a tier under its code; a name that says something stays.
+#[test]
+fn old_style_labels_are_taught_as_the_tiers_codes() {
+    let target = design_of(&[
+        tier("A", 35.0, &EIGHT_FOLD_INDICES),
+        tier("1", -41.0, &EIGHT_FOLD_INDICES),
+        tier("2", -43.0, &EIGHT_FOLD_INDICES),
+        tier("G", 90.0, &EIGHT_FOLD_INDICES),
+        tier("Star", 20.0, &EIGHT_FOLD_INDICES),
+        tier("T", 0.0, &[]),
+    ]);
+    let blocks = classify_blocks(&target.meet_tier_inputs());
+    assert_eq!(
+        teaching_names(&target.tiers, &blocks),
+        ["C1", "P1", "P2", "G1", "Star", "T"]
+    );
+    let plan = plan_of(&target);
+    let typed: Vec<&str> = plan
+        .recipes
+        .iter()
+        .map(|recipe| recipe.name.as_str())
+        .collect();
+    assert_eq!(typed, ["P1", "P2", "G1", "C1", "Star", "T"]);
+    let second = step_titled(&plan.guide, "Add P2 (pavilion facet)");
+    assert!(
+        second.actions.contains(&"Name: P2".to_owned()),
+        "{:?}",
+        second.actions
+    );
+    assert_eq!(second.check, "a P2 row in the tier list.");
+    follow_to_the_end(&target);
+}
+
+/// What the learner types is what the tier table shows: after every tier the rebuilt design
+/// gives each tier that was typed under its code that same code.
+#[test]
+fn a_tier_typed_under_its_code_keeps_that_code_as_the_lesson_adds_tiers() {
+    let target = design_of(&[
+        tier("A", 35.0, &EIGHT_FOLD_INDICES),
+        tier("1", -41.0, &EIGHT_FOLD_INDICES),
+        tier("2", -43.0, &EIGHT_FOLD_INDICES),
+        tier("G", 90.0, &EIGHT_FOLD_INDICES),
+        tier("B", 20.0, &EIGHT_FOLD_INDICES),
+        tier("T", 0.0, &[]),
+    ]);
+    let plan = plan_of(&target);
+    let mut session = dialog_design(&target);
+    for recipe in &plan.recipes {
+        type_recipe(&mut session, recipe);
+        let codes = session.design.tier_codes().flat;
+        for (tier, label) in session.design.tiers.iter().zip(&codes) {
+            assert_eq!(tier.name, label.code, "after adding {}", recipe.name);
+        }
+    }
+    assert_eq!(session.design.tiers.len(), 6);
 }
 
 #[test]

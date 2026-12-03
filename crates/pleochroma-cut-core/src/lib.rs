@@ -51,6 +51,9 @@
 //!   [`optimize::optimize_design`], a deterministic coordinate search over a
 //!   design's free facet angles that never moves a pinned tier, never proposes
 //!   geometry that fails to close, and never regresses a manufacturability warning.
+//! - [`explore`]: Design Paths, the structural counterpart of [`optimize`]: it senses what is weak
+//!   in a design, tries structural moves, keeps only what a cutter can cut as the design is, and
+//!   returns a few paths that differ from each other.
 //! - [`cutting_sheet`]: [`design::Design::try_cutting_sheet`] builds a
 //!   [`cutting_sheet::CuttingSheet`] from a design and its already-solved masts;
 //!   [`design::Design::facet_meets`] gives the per-facet meets and
@@ -95,6 +98,11 @@ pub mod design;
 /// [`edit::Edit`]/[`edit::History`]: the command/inverse-pair undo/redo
 /// stack built on them.
 pub mod edit;
+/// Design Paths: structural moves, a cuttability gate and a diverse search that return
+/// different, cuttable continuations of a design.
+///
+/// See the module's own doc comment.
+pub mod explore;
 /// Warnings-only checks over an already-solved [`design::Design`].
 ///
 /// Facet, gear, meet-order and concave-tool checks; see the module's own doc comment.
@@ -202,15 +210,17 @@ pub use optics_hints::{
     tier_margin_deg, windowing_risk,
 };
 pub use optimize::{
-    AngleChange, CANONICAL_LIGHTING_PRESET, FaceUpTone, LookBaseline, LookGuard, LookReport,
-    MastChange, ObjectiveComponents, ObjectiveFidelity, ObjectivePreset, ObjectiveWeights,
-    OptimizeCandidate, OptimizeConfig, OptimizeOptions, OptimizeOutcome, OptimizeResult, OrderSwap,
-    RowSearch, SearchHooks, ShapeLimitHit, ShapeLimitKind, ShapeTarget, ShareChange, ShareView,
-    ToneGoal, Zone, apply_optimize_candidate, apply_optimize_outcome, apply_optimize_result,
-    display_score, evaluate_objective, evaluate_objective_finished_under,
+    AngleChange, CANONICAL_LIGHTING_PRESET, FaceUpTone, LIVELY_DESCRIPTION, LIVELY_HINT,
+    LIVELY_LABEL, LIVELY_PATTERN_WEIGHT_START, LookBaseline, LookGuard, LookReport, MastChange,
+    ObjectiveComponents, ObjectiveFidelity, ObjectivePreset, ObjectiveWeights, OptimizeCandidate,
+    OptimizeConfig, OptimizeOptions, OptimizeOutcome, OptimizeResult, OrderSwap, PatternGoal,
+    PatternTerm, RowSearch, SearchHooks, ShapeLimitHit, ShapeLimitKind, ShapeTarget, ShareChange,
+    ShareView, ToneGoal, Zone, apply_optimize_candidate, apply_optimize_outcome,
+    apply_optimize_result, display_score, evaluate_objective, evaluate_objective_finished_under,
     evaluate_objective_finished_under_threaded, evaluate_objective_under,
     evaluate_objective_with_tone_finished_under_threaded, free_tier_indices,
-    free_tier_indices_with, optimize_design, optimize_design_with,
+    free_tier_indices_with, lively_pattern_term, lively_tile_term, lively_weights, optimize_design,
+    optimize_design_with,
 };
 pub use orbit::{OrbitUnit, expected_orbit, mirror_indices, orbit_units, rotate_indices};
 pub use preform::{MAX_CYLINDER_SIDES, MIN_CYLINDER_SIDES, PlaneSet, PreformShape, PreformSpec};

@@ -31,7 +31,8 @@ use super::{
 /// Deterministic: two calls with identical inputs produce identical outputs. No
 /// hashed iteration and no convex-hull library anywhere in this path.
 ///
-/// Latency: `O(P^3)` per refinement sweep in the plane count `P`; see the
+/// Latency: `O(P^4)` per refinement sweep in the plane count `P` (`O(P^3)` triples, each
+/// checked against every plane); see the
 /// module docs' "Cost envelope" section. Never
 /// cancels and reports no progress -- see [`solve_meet_points_with`] for
 /// that; this is a thin wrapper passing a no-op [`SolveControl`]. Above

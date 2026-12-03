@@ -1,0 +1,100 @@
+//! The run form: the round trip to the core's request, the labels and the estimate.
+
+use crate::explore_view::form::{
+    BlockChoice, NO_RATE_TEXT, RunForm, RunSize, TiltRating, estimate_text, measured_rate,
+};
+use pleochroma::geometry::meet_solver::Block;
+use pleochroma_cut_core::explore::{ExploreBudget, ExploreConfig, ExploreOptions};
+
+#[test]
+fn the_default_form_is_the_default_run() {
+    let form = RunForm::default();
+    let config = form.config();
+    assert_eq!(config.budget, ExploreBudget::standard());
+    assert_eq!(config.max_paths, 8);
+    assert_eq!(config.tilt_rating_range_deg, 30);
+    assert_eq!(config, ExploreConfig::standard(0));
+    assert_eq!(form.options(), ExploreOptions::default());
+    assert!(!form.hidden_in_use());
+}
+
+#[test]
+fn every_control_reaches_the_request() {
+    let mut form = RunForm::new(RunSize::Quick);
+    form.tilt_rating = TiltRating::Wide;
+    form.add_facets = false;
+    form.keep_outline = false;
+    form.block = BlockChoice::PavilionOnly;
+    form.max_paths = 99;
+    form.seeds_per_family = 5;
+    form.refine_evaluations = 7;
+    form.seed = 42;
+    let config = form.config();
+    assert_eq!(config.seed, 42);
+    assert_eq!(config.max_paths, 10, "ten is the most");
+    assert_eq!(config.tilt_rating_range_deg, 90);
+    assert_eq!(config.budget.seeds_per_family, 5);
+    assert_eq!(config.budget.refine_evaluations, 7);
+    assert_eq!(
+        config.budget.total_units,
+        ExploreBudget::quick().total_units
+    );
+    let options = form.options();
+    assert!(!options.add_facets && !options.keep_outline);
+    assert!(options.remove_or_merge && options.keep_meet_points);
+    assert_eq!(options.block, Some(Block::Pavilion));
+    assert!(form.hidden_in_use());
+    form.max_paths = 1;
+    assert_eq!(form.config().max_paths, 3, "three is the fewest");
+}
+
+#[test]
+fn a_new_size_resets_the_run_card() {
+    let mut form = RunForm::new(RunSize::Quick);
+    form.seeds_per_family = 3;
+    let form = form.with_size(RunSize::Thorough);
+    assert_eq!(form.seeds_per_family, 40);
+    assert_eq!(form.refine_evaluations, 150);
+    assert_eq!(RunSize::from_index(1), Some(RunSize::Standard));
+    assert_eq!(RunSize::from_index(3), None);
+}
+
+#[test]
+fn the_labels_are_the_blueprints() {
+    assert_eq!(RunSize::Quick.detail_line(), "About 50 designs");
+    assert_eq!(RunSize::Standard.detail_line(), "About 240 designs");
+    assert_eq!(RunSize::Thorough.detail_line(), "About 480 designs");
+    assert_eq!(TiltRating::Narrow.label(), "\u{b1}30\u{b0}");
+    assert_eq!(TiltRating::Wide.label(), "\u{b1}90\u{b0} (all tilts)");
+    let mut form = RunForm::default();
+    assert_eq!(form.changes_summary(), "all changes allowed");
+    assert_eq!(form.run_summary(), "Standard");
+    form.tilt_rating = TiltRating::Wide;
+    assert_eq!(
+        form.run_summary(),
+        "Standard \u{b7} tilt rated to \u{b1}90\u{b0}"
+    );
+    form.keep_outline = false;
+    form.block = BlockChoice::CrownOnly;
+    assert_eq!(form.changes_summary(), "Outline may change, crown only");
+}
+
+#[test]
+fn the_estimate_comes_from_the_measured_rate() {
+    let standard = ExploreBudget::standard();
+    // 32,000 units at 270 units a second is about two minutes.
+    assert_eq!(
+        estimate_text(&standard, 30, Some(270.0)),
+        "About 240 designs tried, about 2 minutes on this computer."
+    );
+    // The wide range costs 44,000 units: about 163 seconds, three minutes.
+    assert_eq!(
+        estimate_text(&standard, 90, Some(270.0)),
+        "About 240 designs tried, about 3 minutes on this computer."
+    );
+    let none = estimate_text(&standard, 30, None);
+    assert_eq!(none, format!("About 240 designs tried. {NO_RATE_TEXT}"));
+    assert_eq!(estimate_text(&standard, 30, Some(0.0)), none);
+    assert_eq!(measured_rate(3_000, 10.0), Some(300.0));
+    assert_eq!(measured_rate(3_000, 0.2), None);
+}

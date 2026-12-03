@@ -50,10 +50,11 @@ one-axis crystal: the **Along** color, seen looking along the crystal axis, and 
 three, **Alpha, Beta and Gamma**. A zone shows one color tile for each in the Color
 Pattern Editor and needs a birefringent material (Chapters 6 and 29).
 
-**Anchor** — A tier whose scale is stated directly (Meets: **Exact Scale
-Value**) rather than derived from meeting other facets. Every block (crown,
+**Anchor** — A tier whose depth is fixed without reference to other facets: a
+**Center Point** (needs no number) or a stated depth (Meets: **Exact Scale
+Value**, a depth, a girdle thickness or a table width). Every block (crown,
 pavilion, girdle) needs at least one anchor, or its overall size has
-nothing to be measured against.
+nothing to be measured against. The girdle's anchor is an Exact Scale Value.
 
 **Asterism** — A star of light on a gem, the six rays of a star sapphire. It comes from parallel needles that scatter light onto a cone; a true star needs a curved dome, so a faceted stone shows only fragments of one (Chapter 27).
 
@@ -94,6 +95,15 @@ n = A + B/λ² + C/λ^4, with the wavelength λ in micrometers. It describes a
 transparent material well across the visible range, and it is what the
 Material Editor builds from a refractive index and a dispersion slider
 value. You can also type its A, B and C yourself (Chapter 29).
+
+**Center Point** — A choice in a tier's Meets (the segment **Center**): the facets of
+the tier are cut until they meet in one point on the stone's axis, the way a pavilion
+or a crown is started. It needs no number. A crown or pavilion block whose only anchors
+are Center Point tiers is placed by the program, and where it places the block changes
+nothing about the stone; when another tier of the block states a depth, the tier follows
+from its meets instead. It cannot be used on a girdle tier, a table or a culet, and a
+crown and a pavilion that are both placed this way need a girdle thickness on some tier
+(Chapter 4). The tier table row reads "center point".
 
 **Centerpoint** — The point on the stone's axis where the facets of a tier meet, at the
 culet or at the top of a crown that closes to a point. The cutting sheet says "Cut to
@@ -172,6 +182,12 @@ pavilion facets meet at (or near) a point.
 **Deep Solve** — A slow, read-only diagnostic that checks a solved design's
 geometry against the catalog's own printed proportions. Never modifies
 the design (Chapter 8).
+
+**Design Paths** (**Paths**, action **Explore Paths**) — A search for different,
+cuttable ways to continue a design: it names what looks weak in the pattern of the
+face, tries structural changes that Optimize cannot make, and shows each result as a
+card with pictures, one sentence, badges and figures. Nothing changes until you click
+Apply (Chapter 31).
 
 **Detach / Reattach** — The item in a tier row's "..." menu that exempts a tier's index positions
 from automatic orbit-consistency handling, for a deliberately asymmetric
@@ -395,6 +411,12 @@ field asks for (Chapters 6 and 11).
 design's pavilion and crown angles to a different material, reviewed in a
 dialog before anything is applied (Chapter 6).
 
+**Rock** — A small tilt of the stone, up to 6 degrees in two directions, used to
+see which parts of the face change when the stone moves. The pattern figures (Static
+area, Flashes when rocked, Sparkle) and the two pattern layers of Optical Diagnostics
+are rated over a rock, table up, under the Grading tray (Chapters 9 and 31).
+Scintillation uses a smaller rock of 3 degrees (see **Scintillation**).
+
 **Snapshot** — Former name of the **Baseline**. The command bar offers **Set
 Baseline** and **Compare to Baseline** (Chapter 14).
 
@@ -407,7 +429,11 @@ list and can be marked "usable for" export (Chapters 2 and 9).
 
 **Scintillation** — The percentage measure of sparkle as light and stone
 move relative to each other; one of the app's optical performance
-readouts.
+readouts. The movement is a rock of plus and minus 3 degrees in two tilt
+directions: each spot is traced at the view itself and at the view rocked
+that far to each side and up and down, and the more often its return changes
+between them, the higher the figure. It is blended with the local contrast
+of the brilliance share.
 
 **Second Axis** — For a biaxial material, the turn, from 0 to 180 degrees, of its two
 other principal directions about the crystal axis. It decides which of a trichroic
@@ -492,6 +518,10 @@ together over a grid and drawn as a heat map, up to 900 angle pairs (Chapter 21)
 back to it or compare it with another version. Variants live in your
 library, not in the design file. Saved and opened from the inspector's
 History tab (Chapter 18).
+
+**Viewer's reflection** — The part of the face, table up, that returns the light from
+where the viewer's own head is, so it looks dark: the shadow you cast. The center is
+where it shows most (Chapter 31).
 
 **Windowing** — The percentage of a stone's face reading as see-through
 rather than reflective, caused by light leaking straight through the

@@ -1,6 +1,6 @@
 # pleochroma-cli
 
-The Pleochroma design engines from a script: solve, check, score, optimize, retarget, sweep
+The Pleochroma design engines from a script: solve, check, score, optimize, explore, retarget, sweep
 and export a faceting design without a window and without a GPU. It runs the same engines as
 the desktop editor (`pleochroma-cut-core` and `pleochroma-editor`), so a number printed here
 is the number the editor shows.
@@ -20,9 +20,10 @@ extension. Every command that takes a design takes several: see [Several designs
 | `info` | Name, gear, symmetry, preform (shape, size and offset), material and the tier list; a tier cut to a picked corner ends its meet column with the corner's three facets. Under the material it prints the Gem Data (hardness, toughness, cleavage, fracture, specific gravity, care, sources); see [Materials](#materials). Does not solve. |
 | `materials` | The optics and the gem data of the built-in materials: a table of all of them, or the details of one (optics, colors as hex, variants, effects, durability, sources). Also writes the manual's material tables as Markdown. See [Materials](#materials). |
 | `solve` | Solves every tier, checks that the facets enclose a stone, lists the manufacturability warnings. `--out` saves the design as `.psdd` (this converts `.asc`, `.gem` and `.gcs`). |
-| `metrics` | Table-up windowing, brilliance, extinction, fire, scintillation, Contrast and the zone shares, the proportions and the yield. `--tilt` also averages the tilt performance; `--aset-grid` also prints the grid Contrast is computed from. See [Contrast and the zone shares](#contrast-and-the-zone-shares). |
+| `metrics` | Table-up windowing, brilliance, extinction, fire, scintillation, Contrast and the zone shares, the proportions and the yield. `--tilt` also averages the tilt performance; `--aset-grid` also prints the grid Contrast is computed from; `--pattern` adds the figures of the face pattern by region. See [Contrast and the zone shares](#contrast-and-the-zone-shares) and [Pattern figures](#pattern-figures). |
 | `validate` | The warnings and the overall Good, Check or Problem verdict of the editor's status strip. |
 | `optimize` | The Optimize tab's search on the design's own material. Lists ranked candidates; `--out` saves the best. |
+| `explore` | Design Paths: different, cuttable ways to continue a design (tiers added, split, merged or removed, the table and crown, turned index sets), as text, JSON or CSV. Takes one design and changes none. See [Design Paths](#design-paths). |
 | `retarget` | The Retarget dialog's engine and validity gate, for another material. |
 | `sweep` | Sets one tier to every angle of a range and scores each one. |
 | `snap-meets` | Moves the depth of every tier that reaches no meet point onto the nearest point already on the stone, so the cutter has a point to cut it to. See [Snap meets](#snap-meets). |
@@ -44,8 +45,11 @@ pleochroma-cli solve round.asc --out round.psdd
 pleochroma-cli metrics round.psdd --ri 1.76 --json
 pleochroma-cli metrics round.psdd --material Sapphire --tilt --csv
 pleochroma-cli metrics round.psdd --ri 1.76 --aset-grid
+pleochroma-cli metrics round.psdd --material Sapphire --pattern --csv
 pleochroma-cli validate round.asc --json
 pleochroma-cli optimize round.psdd --preset brilliance --budget 400 --starts 4 --seed 7 --out better.psdd
+pleochroma-cli explore round.psdd --material Sapphire --budget quick
+pleochroma-cli explore round.psdd --budget standard --json --out paths.json --write-designs paths
 pleochroma-cli retarget round.psdd --material Sapphire --crown-fraction 0.33 --out sapphire.psdd
 pleochroma-cli retarget round.psdd --ri 1.7681 --mode optimize --range 4 --out sapphire.psdd
 pleochroma-cli sweep round.psdd --tier "Pavilion Main" --from 39 --to 43 --step 0.5 --csv sweep.csv
@@ -157,7 +161,8 @@ Every command that takes a design (`info`, `solve`, `metrics`, `validate`, `opti
 `retarget`, `sweep`, `snap-meets` and `export`) takes several, and a shell glob expands as usual. Each design
 runs as the command would run on it alone, in the order given: its report, its notes and its
 output file are the ones the same command gives that file by itself. With one design nothing
-changes, byte for byte. (`render` and `tilt-video` take one job file, not designs.)
+changes, byte for byte. (`render` and `tilt-video` take one job file, not designs, and
+`explore` takes one design: a run of it is long, and two designs give a usage error.)
 
 - **Standard output.** Text reports follow one another, each under a `==> FILE <==` line with
   a blank line between them, as `head` does. JSON reports follow one another as complete
@@ -341,6 +346,54 @@ Contrast = 100 x mean |difference| over the 328 left-right and up-down pairs = 2
 ASET is a registered trademark of the Gemological Institute of America, Inc. (GIA). Pleochroma is
 not affiliated with or endorsed by GIA or the American Gem Society.
 
+## Pattern figures
+
+`metrics --pattern` adds the figures of the face pattern, by region, the figures Design Paths
+reads (the manual's Chapter 31). They come from one stack of 13 poses on a 64 x 64 grid of points
+fixed to the stone: table up, then the stone rocked 2, 4 and 6 degrees about two axes, both ways.
+The face is split into thirds by distance from the center: `center`, `mid` and `rim`, plus the
+whole `face`. The pattern follows `--lighting`, which defaults to the grading tray; the app's
+Paths ratings always use the grading tray. It takes a few seconds. The figures depend on the grid, so
+compare them between designs on one grid. Without the flag the output is unchanged.
+
+With `--csv` the figures are appended as columns, after the figures that come first and before
+`tilt_range_deg`; `--json` adds them to `figures`; the text report prints them in blocks of
+their own. Each name is `pattern_<region>_<figure>`, with the region `center`, `mid`, `rim` or
+`face`:
+
+| Figure | Meaning |
+|---|---|
+| `lit_pct`, `observer_pct`, `dark_pct` | Shares of the cells table up: bright, the viewer's reflection, dark. |
+| `zone_high_pct`, `zone_low_pct`, `zone_overhead_pct` | Where the light that returns comes from: high in the sky, low, overhead. |
+| `light_mix` | 0 to 100: how evenly the four shares (high, low, overhead, dark) are spread. |
+| `static_pct` | Share of cells with the same lit state in every pose of the rock. |
+| `flip_pct` | Mean share of cells whose lit state differs from table up, over the rock poses. |
+| `grain_pct` | Mean size of a virtual facet (cells that reach the light along the same facet path), as a percent of the face. |
+| `edge_pct` | Share of neighboring cell pairs with different lit state, over all poses. |
+| `direction_spread_deg` | Mean angle between the exit directions of neighboring bright cells. |
+| `virtual_facets` | The count of virtual facets. |
+| `overhead_contrast` | Mean neighbor difference of the overhead share. |
+
+Face-wide there is also `pattern_dark_pocket_pct` (the largest connected patch that is dark in
+most poses, in percent of the face), `pattern_window_tilt_5_pct`, `pattern_window_tilt_10_pct`,
+`pattern_window_tilt_15_pct` and `pattern_window_tilt_20_pct` (the windowing at those tilts,
+each the mean over the four tilt axes in both directions: the small-tilt windowing; they do not
+depend on `--tilt` or `--tilt-range`), and `pattern_model_version`. For a colored stone (a
+material that absorbs light) three more figures give the lightness L* of the regions:
+`pattern_center_lightness`, `pattern_mid_lightness` and `pattern_rim_lightness`; for a material
+that does not absorb they are empty in CSV, `null` in JSON and `n/a` in text.
+
+**The second grid.** To read how much of a difference is only sampling, every figure above is
+printed a second time for a second grid, shifted by half a cell, under the same name with the
+prefix `pattern_grid2_` (for example `pattern_grid2_center_observer_pct`). Two figures that
+agree on both grids can be trusted more than one that moves between them. The second grid has
+no dark pocket, no small-tilt windowing and no model version of its own. `--pattern` therefore
+traces two stacks. The text report prints them in four blocks headed "Second grid, shifted by half a cell",
+one each for the center, the mid ring, the rim and the whole face.
+
+`--pattern` adds no tilt average: the tilt rows stay the `--tilt` means. With `--ri-range --csv`
+the CSV is still the RI table, so the pattern figures are in the text and JSON reports only.
+
 ## Optimize
 
 - `--budget N` is the evaluation budget of the coordinate stage (default 800), shared by all
@@ -360,6 +413,68 @@ not affiliated with or endorsed by GIA or the American Gem Society.
 - The Score column is 0 (worst) to 100 (best): higher is better. `--json` keeps `score` as the
   search's own loss (lower is better) in `start` and in every candidate, and adds
   `display_score`, `100 - score` clamped to 0 to 100, which is the number the table prints.
+
+## Design Paths
+
+`explore` does from a script what the Paths mode of the editor does (the manual's Chapter 31):
+it looks for different, cuttable ways to continue a design. Optimize only turns facet angles;
+`explore` also adds, splits, merges and removes tiers, changes the table and the crown and turns
+index sets, and keeps only what a cutter can still cut: a closed stone, a level girdle, no new tier
+without a meet point, no facet too small to polish. It takes one design. The design is never
+changed: a path is a report, and `--write-designs` writes each one as a new `.psdd` for
+inspection, never over the input. It scores on this computer under the grading tray, so there is
+no `--lighting`, no render server and no picture.
+
+```
+pleochroma-cli explore <design> [--material NAME | --ri N]
+      [--budget quick|standard|thorough] [--rate-tilt 30|90] [--paths N] [--seed N]
+      [--moves LIST] [--block pavilion|crown] [--keep-outline yes|no] [--keep-meets yes|no]
+      [--add-facets yes|no] [--remove-merge yes|no] [--table-crown yes|no]
+      [--json | --csv] [--out FILE] [--write-designs DIR] [--quiet] [--db FILE]
+```
+
+| Flag | Meaning |
+|---|---|
+| `--material NAME`, `--ri N` | Score in this material, or in a flat material of this index, instead of the design's own. |
+| `--budget SIZE` | `quick`, `standard` (default) or `thorough`: how many designs are tried and how far each is refined. Quick tries at most six move types and does not refine. |
+| `--rate-tilt DEG` | The range the tilt is rated over, `30` (default) or `90` degrees from table up. The tilt rows are headed "Rated tilt, to ±30°" (or ±90°), and the JSON and CSV carry `tilt_rating_range_deg`. There is no `--tilt-range`: the displayed tilt average of a path is `metrics --tilt --tilt-range DEG` on the design `--write-designs` wrote. |
+| `--paths N` | The most paths to return, 1 to 10 (default 8). |
+| `--seed N` | The run seed (default 0). The same inputs give the same result, whatever the number of cores. |
+| `--moves LIST` | Only these move types, separated by commas: `culet`, `split`, `table`, `star`, `crown`, `pavilion`, `break`, `girdle`, `merge`, `remove`, `pair` or `turn`. `M1` to `M12` name them in that order too; `--families` is the same flag. |
+| `--block NAME` | Only the pavilion or only the crown. |
+| `--keep-outline yes\|no` | Keep the girdle outline (default `yes`). With `no`, girdle facets are tried too and a path may change the outline; it is badged Outline changed. |
+| `--keep-meets yes\|no` | Refuse a design with more tiers without a meet point than yours (default `yes`). |
+| `--add-facets`, `--remove-merge`, `--table-crown` (`yes\|no`) | Whether the run may add facets (`culet`, `split`, `star`, `break`), merge or remove tiers (`merge`, `remove`), or change the table (`table`). All default to `yes`. |
+| `--json`, `--csv` | JSON with sorted keys, or a header line, a row for your design and a row for each path. |
+| `--out FILE` | Write the report to `FILE` instead of printing it. |
+| `--write-designs DIR` | Write each path as `DIR/<design>_path<NN>_<move>.psdd`. `DIR` must exist, and is checked before the run starts. |
+| `--quiet` | Print no progress lines. Without it, one line per stage goes to standard error, prefixed `explore: `. |
+| `--db FILE` | A design library, for custom materials. |
+
+**The text report** starts with the run (the model versions, the rated range, where it was
+scored), the design's own figures and the weaknesses found in it. Then it lists the paths: for
+each, the move type and its parameters, the weakness it addresses, every figure with its value
+and its change against your design, the cuttability badges (Meet-point appears only when no tier
+lacks a meet point), the utility and the costs. It ends with what was tried: for each move type
+the designs tried and why they were dropped, and the sentence of a short or empty result. A change
+prints signed, and `0.00` when it rounds to nothing.
+
+**JSON and CSV.** Every figure has a key and, in CSV, a second column `<key>_change`. The figure
+keys are the table-up keys of `metrics` (`table_up_brilliance_pct`, `table_up_windowing_pct`,
+`table_up_extinction_pct`, `table_up_fire_index`, `table_up_scintillation_pct`,
+`table_up_contrast`), `rated_tilt_brilliance_pct`, `rated_tilt_windowing_pct` and
+`rated_tilt_extinction_pct` (the means over the rated range), `pattern_window_tilt_5_pct` to
+`pattern_window_tilt_20_pct`, the pattern figures that `--pattern` of `metrics` prints, by
+region (`pattern_center_observer_pct`, `pattern_center_light_mix`, `pattern_center_static_pct`,
+`pattern_center_flip_pct`, `pattern_center_grain_pct`, `pattern_center_virtual_facets`,
+`pattern_face_observer_pct`, `pattern_face_static_pct`, `pattern_face_flip_pct`,
+`pattern_face_edge_pct`, `pattern_dark_pocket_pct`) and the stone (`yield_pct`, `carat_weight`,
+`depth_pct_of_width`, `table_width_pct_of_width`, `crown_height_pct_of_width`,
+`pavilion_depth_pct_of_width`, `smallest_facet_mm`, `facet_count`, `tier_count`). `model_version`,
+`pattern_model_version` and `tilt_rating_range_deg` are in the JSON, and on every CSV row.
+
+`explore` exits 0 when it finished; the other codes are the usual ones (1 for a wrong command
+line, 2 for a design that cannot be used, 3 for a file that could not be read or written).
 
 ## Retarget
 
@@ -750,6 +865,10 @@ it never opens a window.
   is measured as a flat stone, with no tools in the optics.
 - `optimize --out` writes nothing, and still exits 0, when the search found no candidate better
   than the design as it is.
+- `optimize --preset` has the seven presets of the Optimize tab and no `lively`: the tab's Lively
+  objective, which adds the pattern term, is not on the command line. `explore` never changes the
+  design; the editor's Apply, Save as Variant and Keep as Trial have no counterpart except
+  `--write-designs`.
 - `solve --out`, `export` and `metrics` refuse a design that does not close (exit code 2).
   `validate` instead reports a design that does not solve as a Problem (exit code 4).
 - `--vary-anchored` is switched on automatically when every tier is pinned, as in the tab.

@@ -14,8 +14,9 @@ use pleochroma::geometry::meet_solver::{Block, classify_blocks};
 /// each named block.
 ///
 /// [`std::fmt::Display`] gives the actionable remedy sentence for every named
-/// block (e.g. `"Pavilion has no anchor: add a tier with an exact scale
-/// value."`, also available one block at a time via [`Self::block_sentence`]);
+/// block (e.g. `"Pavilion has no anchor: set one of its tiers to Center Point, or give one
+/// a depth or a girdle thickness."`, also available one block at a time via
+/// [`Self::block_sentence`]);
 /// when the caller also needs to know exactly which of
 /// [`super::Design::tiers`] belong to each named block -- to mark only those,
 /// and nothing else -- see [`Self::block_details`].
@@ -84,11 +85,17 @@ impl std::fmt::Display for BlockSentence {
         let name = match self.0 {
             Block::Crown => "Crown",
             Block::Pavilion => "Pavilion",
-            Block::Girdle => "Girdle",
+            Block::Girdle => {
+                return write!(
+                    f,
+                    "Girdle has no anchor: add a tier with an exact scale value."
+                );
+            }
         };
         write!(
             f,
-            "{name} has no anchor: add a tier with an exact scale value."
+            "{name} has no anchor: set one of its tiers to Center Point, or give one a depth or \
+             a girdle thickness."
         )
     }
 }

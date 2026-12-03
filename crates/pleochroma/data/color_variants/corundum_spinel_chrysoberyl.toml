@@ -3,6 +3,10 @@
 # docs/color_variants/R1_corundum_spinel_chrysoberyl.md. Fit records:
 # docs/color_variants/fit_records/corundum_spinel_chrysoberyl.md (one section per entry).
 #
+# The four Sapphire entries Nickel Yellow (Lab), Cobalt Green (Lab), Titanium Pink (Lab) and Orange (Diffused) are
+# recipes of the corundum growth chemistry (docs/chromophores/corundum-fermi-model-2026-11.md): their peaks are the
+# per-millimetre bands the recipe resolves to, rounded, and a test resolves each recipe again and compares the colors.
+#
 # Every entry is PerMm at reference_path_mm = 7.0 (the stone width). The peaks are the face-up optical
 # depth of the fitted spectrum divided by the face-up path of a 7 mm stone, MODEL_UNIT_FACE_UP_PATH x
 # 7 / 2.0 = 9.905 mm (variants::face_up_swatch_path), so a peak times 9.905 is the face-up optical depth
@@ -302,6 +306,135 @@ fit_record = "docs/color_variants/fit_records/corundum_spinel_chrysoberyl.md#sap
     { center_nm = 710.5, width_nm = 2030.6, peak = 0.1078, shape = "energy" },
     { center_nm = 545.3, width_nm = 1508.9, peak = 0.04012, shape = "energy" },
     { center_nm = 428.3, width_nm = 301.4, peak = 0.01917, shape = "energy" },
+  ]
+
+[[variant]]
+material = "Sapphire"
+key = "sapphire.nickel_yellow"
+label = "Nickel Yellow (Lab)"
+unit = "per_mm"
+reference_path_mm = 7.0
+estimated = true
+sources = [
+  "Lab-grown: the nickel content is chosen and the Ni3+ share comes from the charge-state model; the Ni3+ bands are measured.",
+  "Emmett, Atikarnsakul, Stone-Sundberg & Sangsawong 2023, G&G 59(3) 268-297, Fig. 30: Ni3+ absorption cross sections of an O2-annealed synthetic sapphire, E perp c and E par c (data/reference_spectra/gia2023_ni3plus_sigma_5nm.csv), as the energy Gaussians of the corundum Ni3+ rows of data/chromophores.toml",
+  "Ni2+ rows: Mueller & Guenthard 1966, J. Chem. Phys. 44, 365 (Delta 10700 cm-1, B 970), Tanabe-Sugano positions, strength from the spin-allowed d-d anchor",
+  "Recipe of the corundum growth chemistry (docs/chromophores/corundum-fermi-model-2026-11.md): 3 ppma Ni grown from the melt in argon, then annealed in oxygen at 1600 C; 71 % of the nickel is Ni3+ (2.1 ppma) and 29 % Ni2+",
+]
+fit_record = "docs/color_variants/fit_records/corundum_spinel_chrysoberyl.md#sapphire-nickel-yellow-lab"
+
+  [variant.absorption]
+  pleochroic = true
+  o_ray = [
+    { center_nm = 332.6, width_nm = 3985.9, peak = 0.4959, shape = "energy" },
+    { center_nm = 414.9, width_nm = 1709.7, peak = 0.2896, shape = "energy" },
+    { center_nm = 560.2, width_nm = 5453.2, peak = 0.03983, shape = "energy" },
+    { center_nm = 934.6, width_nm = 1274.0, peak = 0.001027, shape = "energy" },
+    { center_nm = 574.0, width_nm = 1274.0, peak = 0.001027, shape = "energy" },
+    { center_nm = 342.1, width_nm = 1274.0, peak = 0.001027, shape = "energy" },
+  ]
+  e_ray = [
+    { center_nm = 328.9, width_nm = 3805.2, peak = 0.489, shape = "energy" },
+    { center_nm = 411.9, width_nm = 1681.3, peak = 0.3581, shape = "energy" },
+    { center_nm = 539.0, width_nm = 5781.2, peak = 0.03432, shape = "energy" },
+    { center_nm = 934.6, width_nm = 1274.0, peak = 0.001027, shape = "energy" },
+    { center_nm = 574.0, width_nm = 1274.0, peak = 0.001027, shape = "energy" },
+    { center_nm = 342.1, width_nm = 1274.0, peak = 0.001027, shape = "energy" },
+  ]
+
+[[variant]]
+material = "Sapphire"
+key = "sapphire.cobalt_green"
+label = "Cobalt Green (Lab)"
+unit = "per_mm"
+reference_path_mm = 7.0
+estimated = true
+sources = [
+  "Lab-grown: the Co3+ bands are derived, not measured, and the cobalt content is chosen; both rays carry the same bands.",
+  "Co3+ rows of data/chromophores.toml: bands near 440 and 645 nm (Zhu et al. 2024, J. Lumin., 10.1016/j.jlumin.2023.120354; GIA 2020 GemNews, bicolor synthetic sapphire) with the strength of the spin-allowed d-d anchor, and the oxygen-to-cobalt charge transfer at the 3.72 eV level (Dorenbos 2025, Opt. Mater. 164, 117007, Fig. 26) with the width of the measured Ni3+ charge transfer band (GIA 2023); no polarised spectrum is on file",
+  "Co2+ rows: Mueller & Guenthard 1966, J. Chem. Phys. 44, 365 (Delta 12300 cm-1, B 915), Tanabe-Sugano positions, strength from the spin-allowed d-d anchor; and the band near 600 nm that GIA 2020 reports for the cobalt of a bicolor flame-fusion crystal, its strength fitted to that crystal's two colors (teal at Co 140 ppma, purple at Co 120 with Cr 470 ppma)",
+  "Recipe of the corundum growth chemistry (docs/chromophores/corundum-fermi-model-2026-11.md): 100 ppma Co grown from the melt in air; 89 % of the cobalt is Co3+ (89 ppma) and 11 % Co2+",
+]
+fit_record = "docs/color_variants/fit_records/corundum_spinel_chrysoberyl.md#sapphire-cobalt-green-lab"
+
+  [variant.absorption]
+  pleochroic = true
+  o_ray = [
+    { center_nm = 333.3, width_nm = 1712.7, peak = 20.93, shape = "energy" },
+    { center_nm = 645.0, width_nm = 1274.0, peak = 0.1046, shape = "energy" },
+    { center_nm = 440.0, width_nm = 1274.0, peak = 0.1046, shape = "energy" },
+    { center_nm = 600.0, width_nm = 1274.0, peak = 0.03854, shape = "energy" },
+    { center_nm = 914.9, width_nm = 1274.0, peak = 0.01285, shape = "energy" },
+    { center_nm = 429.4, width_nm = 1274.0, peak = 0.01285, shape = "energy" },
+  ]
+  e_ray = [
+    { center_nm = 333.3, width_nm = 1712.7, peak = 20.93, shape = "energy" },
+    { center_nm = 645.0, width_nm = 1274.0, peak = 0.1046, shape = "energy" },
+    { center_nm = 440.0, width_nm = 1274.0, peak = 0.1046, shape = "energy" },
+    { center_nm = 600.0, width_nm = 1274.0, peak = 0.03854, shape = "energy" },
+    { center_nm = 914.9, width_nm = 1274.0, peak = 0.01285, shape = "energy" },
+    { center_nm = 429.4, width_nm = 1274.0, peak = 0.01285, shape = "energy" },
+  ]
+
+[[variant]]
+material = "Sapphire"
+key = "sapphire.titanium_pink"
+label = "Titanium Pink (Lab)"
+unit = "per_mm"
+reference_path_mm = 7.0
+estimated = true
+sources = [
+  "Lab-grown: the Ti3+ bands are secondary data without a primary spectrum on file, and the titanium content is chosen.",
+  "Ti3+ rows of data/chromophores.toml: bands at 490 and 540 nm, the E par c ray the stronger one (confidence secondary, no primary source on file)",
+  "Recipe of the corundum growth chemistry (docs/chromophores/corundum-fermi-model-2026-11.md): 500 ppm Ti of the Al sites (200 ppma) grown from the melt in argon; 93 % of the titanium is Ti3+ (186 ppma) and 7 % colorless Ti4+",
+]
+fit_record = "docs/color_variants/fit_records/corundum_spinel_chrysoberyl.md#sapphire-titanium-pink-lab"
+
+  [variant.absorption]
+  pleochroic = true
+  o_ray = [
+    { center_nm = 490.0, width_nm = 1698.6, peak = 0.05575, shape = "energy" },
+    { center_nm = 540.0, width_nm = 1061.7, peak = 0.02788, shape = "energy" },
+  ]
+  e_ray = [
+    { center_nm = 490.0, width_nm = 1698.6, peak = 0.09292, shape = "energy" },
+    { center_nm = 540.0, width_nm = 1061.7, peak = 0.04646, shape = "energy" },
+  ]
+
+[[variant]]
+material = "Sapphire"
+key = "sapphire.diffused_orange"
+label = "Orange (Diffused)"
+unit = "per_mm"
+reference_path_mm = 7.0
+estimated = true
+sources = [
+  "Beryllium-diffused: the h.-Cr3+ pair amount comes from the charge-state model; the cross sections are measured.",
+  "Dubinsky, Stone-Sundberg & Emmett 2020, G&G 56(1) 2-28, absorption cross-section supplement: Cr3+ and h.-Cr3+ pair cross sections, E perp c and E par c, as the energy Gaussians of the corundum Cr3+ and Cr4+ (h.-Cr3+) rows of data/chromophores.toml",
+  "Recipe of the corundum growth chemistry (docs/chromophores/corundum-fermi-model-2026-11.md): 0.01 wt% Cr2O3 (27 ppma Cr) and 10 ppma Be, beryllium diffusion in oxygen at 1790 C (Emmett et al. 2003, G&G 39(2)); 5 % of the chromium holds a hole (1.4 ppma of the h.-Cr3+ pair)",
+]
+fit_record = "docs/color_variants/fit_records/corundum_spinel_chrysoberyl.md#sapphire-orange-diffused"
+
+  [variant.absorption]
+  pleochroic = true
+  o_ray = [
+    { center_nm = 355.9, width_nm = 4179.8, peak = 0.1618, shape = "energy" },
+    { center_nm = 490.4, width_nm = 1468.1, peak = 0.1146, shape = "energy" },
+    { center_nm = 441.1, width_nm = 2042.7, peak = 0.1033, shape = "energy" },
+    { center_nm = 404.4, width_nm = 1395.7, peak = 0.04861, shape = "energy" },
+    { center_nm = 559.9, width_nm = 672.6, peak = 0.03433, shape = "energy" },
+    { center_nm = 538.4, width_nm = 1220.7, peak = 0.01971, shape = "energy" },
+    { center_nm = 693.3, width_nm = 23.4, peak = 0.002654, shape = "energy" },
+    { center_nm = 345.0, width_nm = 1565.9, peak = 0.001533, shape = "energy" },
+  ]
+  e_ray = [
+    { center_nm = 347.7, width_nm = 4903.7, peak = 0.1598, shape = "energy" },
+    { center_nm = 400.4, width_nm = 1383.3, peak = 0.08331, shape = "energy" },
+    { center_nm = 461.0, width_nm = 1725.9, peak = 0.06745, shape = "energy" },
+    { center_nm = 505.9, width_nm = 1226.5, peak = 0.03578, shape = "energy" },
+    { center_nm = 537.8, width_nm = 1026.0, peak = 0.01645, shape = "energy" },
+    { center_nm = 345.0, width_nm = 5095.9, peak = 0.001008, shape = "energy" },
+    { center_nm = 693.3, width_nm = 23.4, peak = 0.000345, shape = "energy" },
   ]
 
 [[variant]]

@@ -2,14 +2,18 @@
 //! moves the working directory and redirects the user variables.
 //!
 //! Tutorials are picked by the harness itself: arguments after `--` that do not start with `-`
-//! select scenarios (`video:<id>`) by name substring.
+//! select scenarios (`video:<id>`) by name substring. The one argument read here is
+//! [`ARG_SERIES`]; the harness passes over arguments that start with `-`.
 
-use crate::support::{
-    SettingsSeed,
-    library_source::{ENV_LIBRARY, LibrarySource, configured_source},
-    remote_seed::{RemoteSeed, remote_from_env},
+use crate::{
+    series::Episode,
+    support::{
+        SettingsSeed,
+        library_source::{ENV_LIBRARY, LibrarySource, configured_source},
+        remote_seed::{RemoteSeed, remote_from_env},
+    },
 };
-use std::{fs, path::PathBuf};
+use std::{ffi::OsString, fs, path::PathBuf};
 
 /// Environment variable that overrides the output folder (default: the workspace `videos`).
 pub const ENV_OUT: &str = "PLEOCHROMA_VIDEOS_OUT";
@@ -26,6 +30,13 @@ pub const ENV_INJECT: &str = "PLEOCHROMA_VIDEOS_ALLOW_INJECT";
 /// Environment variable naming a `settings.toml` whose `[settings.remote]` the live renders use
 /// next to this computer (the owner's own settings file; it is read once and never written).
 pub const ENV_REMOTE: &str = "PLEOCHROMA_VIDEOS_REMOTE";
+/// Environment variable that makes the run film the design videos instead of the tutorials
+/// (`crate::series`): the table of episodes, or `1` for the workspace's `designs/series.toml`.
+pub const ENV_SERIES: &str = "PLEOCHROMA_VIDEOS_SERIES";
+/// Argument after `--` that films the design videos of the workspace's table, as [`ENV_SERIES`]
+/// set to `1` does (the `cargo tutorial-series` alias passes it). The variable wins when both
+/// are given.
+pub const ARG_SERIES: &str = "--series";
 /// The tutorials that render on this computer even with [`ENV_REMOTE`] set: their export dialog
 /// and Export Script show where a job renders, and the lessons say to keep This Computer.
 const LOCAL_ONLY_TUTORIALS: [&str; 2] = ["output-render-jobs", "output-render-jobs-queue"];
@@ -70,6 +81,9 @@ pub struct Config {
     pub remote: Option<RemoteSeed>,
     /// What the run says about [`ENV_REMOTE`]: the remote in use, or why it is not.
     pub remote_note: Option<String>,
+    /// The design videos to film when [`ENV_SERIES`] is set or [`ARG_SERIES`] is given, or why
+    /// the table cannot be used; `None` for a run of the tutorial videos.
+    pub series: Option<Result<Vec<Episode>, String>>,
 }
 
 impl Config {
@@ -122,6 +136,17 @@ impl Config {
                 )),
             ),
         };
+        // The table and its design files are read here, before the profile moves the
+        // working directory a relative path would be read against.
+        let series = std::env::var_os(ENV_SERIES)
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                std::env::args_os()
+                    .skip(1)
+                    .any(|argument| argument == ARG_SERIES)
+                    .then(|| OsString::from("1"))
+            })
+            .map(|value| crate::series::load(&manifest, &value));
         Self {
             out_dir,
             four_k: flag(ENV_4K),
@@ -133,7 +158,14 @@ impl Config {
             private_words,
             remote,
             remote_note,
+            series,
         }
+    }
+
+    /// The folder the design videos are written to.
+    #[must_use]
+    pub fn series_dir(&self) -> PathBuf {
+        self.out_dir.join("series")
     }
 
     /// The settings file tutorial `id` starts from: the existing install, plus the remote when

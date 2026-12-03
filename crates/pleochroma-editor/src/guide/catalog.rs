@@ -66,6 +66,11 @@ pub const HIGHLIGHT_TARGETS: &[&str] = &[
     "tune_accept_button",
     // The Add Pattern... button of the Gem Material Editor's Color Pattern section.
     "pattern_add_button",
+    // The Design Paths lesson (`tutorials::solving::paths`): the Paths segment of the Optimize
+    // tab, its Explore Paths button, and the gallery of cards (which outlines itself).
+    "paths_mode",
+    "paths_explore_button",
+    "paths_gallery",
     // The viewing, output, library and app tutorials (`tutorials::viewing`).
     // The Solid viewport picture.
     "solid_viewport",
@@ -142,6 +147,11 @@ pub const EVENTS: &[&str] = &[
     tutorials::solving_events::OPTIMIZE_PRESET_CHOSEN,
     tutorials::solving_events::OPTIMIZE_RANGES_OPENED,
     tutorials::solving_events::OPTIMIZE_FINISHED,
+    // Design Paths: a sensing landed, a run ended, a path was previewed, a path was applied.
+    tutorials::solving_events::PATHS_SENSED,
+    tutorials::solving_events::PATHS_FINISHED,
+    tutorials::solving_events::PATHS_PREVIEWED,
+    tutorials::solving_events::PATHS_APPLIED,
     tutorials::solving_events::OPTIMIZE_CANDIDATE_PICKED,
     tutorials::solving_events::VARIANTS_OPENED,
     tutorials::solving_events::VARIANT_SAVED,

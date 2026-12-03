@@ -886,6 +886,9 @@ impl std::error::Error for ZoningError {}
 /// This is the isotropic / orientation-mean form, [`ZoneAbsorption::alpha`] with
 /// `mode = None`. For a pleochroic tensor along a ray whose eigenmode is known use
 /// [`segment_optical_depth_mode`].
+///
+/// This is the reference path: it builds a [`ZoneKernel`] per call. To query many segments build
+/// the kernel once and pass its lengths to [`optical_depth_from_lengths`]; the tracer does.
 #[must_use]
 pub fn segment_optical_depth(z: &ZonedAbsorption, from: DVec3, to: DVec3, lambda_nm: f64) -> f64 {
     segment_optical_depth_mode(z, from, to, lambda_nm, None)

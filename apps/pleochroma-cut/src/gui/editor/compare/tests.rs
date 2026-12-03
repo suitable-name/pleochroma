@@ -238,21 +238,49 @@ fn a_stale_frame_is_dropped_and_solid_never_paints_over_traced() {
     let mut book = FrameBook::default();
     let first = book.bump();
     let second = book.bump();
-    assert_ne!(first, second);
-    // A frame issued for an older view is dropped, whatever its kind.
-    assert!(!book.accept(FrameKind::Solid, first, Renderer::Solid));
-    assert!(!book.accept(FrameKind::Traced, first, Renderer::Traced));
-    // A traced frame is dropped once the cutter switched back to Solid.
-    assert!(!book.accept(FrameKind::Traced, second, Renderer::Solid));
-    // The current solid pair lands, then the traced pair replaces it...
-    assert!(book.accept(FrameKind::Solid, second, Renderer::Traced));
-    assert!(book.accept(FrameKind::Traced, second, Renderer::Traced));
-    // ...and a late solid pair for the same view no longer paints over it.
-    assert!(!book.accept(FrameKind::Solid, second, Renderer::Traced));
-    // A new view starts clean.
     let third = book.bump();
-    assert_eq!(book.generation(), third);
+    assert_ne!(first, second);
+    // An orbit drag moved on while a solid pair was rendering: the pair still lands,
+    // because it is newer than anything on screen, so the picture follows the drag...
+    assert!(book.accept(FrameKind::Solid, second, Renderer::Solid));
+    assert!(book.overlay_fits(second));
+    // ...but a pair older than the one shown never does, nor does its layer.
+    assert!(!book.accept(FrameKind::Solid, first, Renderer::Solid));
+    assert!(!book.overlay_fits(first));
+    // A traced frame issued for an older view is dropped.
+    assert!(!book.accept(FrameKind::Traced, second, Renderer::Traced));
+    // A traced frame is dropped once the cutter switched back to Solid.
+    assert!(!book.accept(FrameKind::Traced, third, Renderer::Solid));
+    // The current solid pair lands, then the traced pair replaces it...
     assert!(book.accept(FrameKind::Solid, third, Renderer::Traced));
+    assert!(book.accept(FrameKind::Traced, third, Renderer::Traced));
+    // ...and a late solid pair for the same view no longer paints over it, though its
+    // difference layer still describes the view on screen.
+    assert!(!book.accept(FrameKind::Solid, third, Renderer::Traced));
+    assert!(book.overlay_fits(third));
+    assert!(!book.overlay_fits(second));
+    // A new view starts clean.
+    let fourth = book.bump();
+    assert_eq!(book.generation(), fourth);
+    assert!(book.accept(FrameKind::Solid, fourth, Renderer::Traced));
+}
+
+/// The freeze this guards against: during a drag every pointer move starts a new view
+/// before the previous pair is rendered, so every pair arrives one view late. Each one
+/// must still land, or the picture stands still until the button is released.
+#[test]
+fn a_drag_that_outruns_the_solid_worker_still_moves_the_picture() {
+    let mut book = FrameBook::default();
+    let mut issued = book.bump();
+    for _ in 0..5 {
+        let next = book.bump();
+        assert!(book.accept(FrameKind::Solid, issued, Renderer::Solid));
+        assert!(book.overlay_fits(issued));
+        issued = next;
+    }
+    // The release: the last pair is current and lands too.
+    assert!(book.accept(FrameKind::Solid, issued, Renderer::Solid));
+    assert_eq!(issued, book.generation());
 }
 
 #[test]

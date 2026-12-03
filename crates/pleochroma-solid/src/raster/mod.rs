@@ -182,11 +182,14 @@ pub struct SolidStyle {
     /// switching to Diagram mode. Defaults to `true`.
     pub show_orientation_marker: bool,
     /// Where the CROWN/PAVILION caption of [`Self::show_orientation_marker`] sits:
-    /// `false` (the default) at the top-left corner, `true` at the bottom-right corner
-    /// (above the viewport's bottom row), scaled with the raster ([`SolidStyle::viewport`]; only rasters at least 300 px
-    /// tall, smaller ones keep the top-left corner). The viewports lay a toolbar over
-    /// the raster's top edge, which hid or clipped the top-left caption.
-    pub orientation_caption_bottom: bool,
+    /// `None` (the default) at the top-left corner, `Some(inset)` at the bottom-right corner
+    /// ([`SolidStyle::viewport`]; only rasters at least 300 px tall, smaller ones keep the
+    /// top-left corner). `inset` is the height, in raster pixels, that the viewport's own
+    /// controls cover at the bottom edge (the Cut To slider, its margin and a gap): the
+    /// caption is drawn wholly above it, and never lower than a default of 36 px per text
+    /// scale, so `Some(0)` keeps just that default. The viewports lay a toolbar over the
+    /// raster's top edge, which hid or clipped the top-left caption.
+    pub orientation_caption_bottom_inset: Option<u32>,
     /// Facet ids below this are the rough's own bounding (preform) planes, in
     /// `Design::planes_from_solved`'s order (`facet_map::FacetMap::preform_plane_count`).
     /// `0` (the default) means no preform to distinguish.
@@ -232,7 +235,7 @@ impl Default for SolidStyle {
             moved: Vec::new(),
             facet_labels: Vec::new(),
             show_orientation_marker: true,
-            orientation_caption_bottom: false,
+            orientation_caption_bottom_inset: None,
             preform_plane_count: 0,
             show_preform: true,
             preform_tint_color: [80, 90, 140],
@@ -246,7 +249,7 @@ impl SolidStyle {
     #[must_use]
     pub fn viewport() -> Self {
         Self {
-            orientation_caption_bottom: true,
+            orientation_caption_bottom_inset: Some(0),
             ..Self::default()
         }
     }
@@ -474,8 +477,11 @@ mod high_contrast_tests {
         assert_eq!(style.provisional_color, [74, 222, 128]);
         assert_eq!(style.moved_color, [251, 146, 60]);
         assert_eq!(style.preform_tint_color, [80, 90, 140]);
-        assert!(!style.orientation_caption_bottom);
-        assert!(SolidStyle::viewport().orientation_caption_bottom);
+        assert_eq!(style.orientation_caption_bottom_inset, None);
+        assert_eq!(
+            SolidStyle::viewport().orientation_caption_bottom_inset,
+            Some(0)
+        );
     }
 
     /// The high-contrast style differs, and its single-selection color is distinct from every
@@ -487,7 +493,7 @@ mod high_contrast_tests {
         assert_ne!(high.edge_color, default.edge_color);
         assert_ne!(high.base_color, default.base_color);
         assert_ne!(high.selected_color, default.selected_color);
-        assert!(high.orientation_caption_bottom);
+        assert_eq!(high.orientation_caption_bottom_inset, Some(0));
         let others = [
             high.pending_color,
             high.hover_color,

@@ -54,6 +54,12 @@ fn head_shadow_cosines_cached(deg: f32) -> [f32; 2] {
 /// direction from the stone towards the eye (see
 /// [`sample_studio_environment_observed`](super::sample_studio_environment_observed)). Both
 /// are unused for `HdrMap`.
+///
+/// # Panics
+///
+/// Panics when `environment` is `Studio` and `studio_rig` is `None`. The trace builds the rig
+/// for exactly the `Studio` environments (`transport/inner/bounce_body.rs`), so every caller
+/// in the tracer holds it.
 #[inline]
 pub fn sample_environment_channel(
     environment: EnvironmentSource<'_>,
@@ -954,6 +960,11 @@ pub(super) fn sample_studio_environment_channels_with_trays<const N: usize>(
 /// All channels share the exit direction `dir`. Element
 /// `k` matches `sample_environment_channel` at `lambdas[k]`, up to the Planck rounding
 /// noted on [`sample_studio_environment_channels`].
+///
+/// # Panics
+///
+/// Panics when `environment` is `Studio` and `studio_rig` is `None`, as
+/// [`sample_environment_channel`] does.
 #[inline]
 pub fn sample_environment_channels<const N: usize>(
     environment: EnvironmentSource<'_>,
@@ -1010,6 +1021,11 @@ pub fn sample_environment_channels<const N: usize>(
 /// As Lit's own ground, so a fully shadowed spot must stay positive. That branch evaluates the
 /// direction once and each channel's spectral power on its own, so it may differ from the hoisted
 /// function by Planck rounding.
+///
+/// # Panics
+///
+/// Panics when `environment` is `Studio` and `studio_rig` is `None`, as
+/// [`sample_environment_channel`] does.
 #[must_use]
 pub fn sample_environment_channels_at<const N: usize>(
     environment: EnvironmentSource<'_>,
@@ -1053,6 +1069,11 @@ pub fn sample_environment_channels_at<const N: usize>(
 /// Equals [`sample_environment_channel`] bit for bit without a map, and for a ray that lands
 /// outside it. Inside the map the tray radiance is floored at `f32::MIN_POSITIVE`, as in
 /// [`sample_environment_channels_at`].
+///
+/// # Panics
+///
+/// Panics when `environment` is `Studio` and `studio_rig` is `None`, as
+/// [`sample_environment_channel`] does.
 #[must_use]
 pub fn sample_environment_channel_at(
     environment: EnvironmentSource<'_>,

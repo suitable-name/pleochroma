@@ -45,7 +45,7 @@ pub fn wire(window: &AppWindow, state: &Shared) {
     let model = window.global::<OptimizeModel>();
     model.set_release_ready(RELEASE_READY);
     model.set_presets(ModelRc::new(VecModel::from(
-        optimize_view::preset_labels()
+        optimize_view::preset_labels_without_lively()
             .into_iter()
             .map(Into::into)
             .collect::<Vec<slint::SharedString>>(),
@@ -272,12 +272,15 @@ fn controls(
             .map_err(|_| "Custom weight/tone must be a number.".to_owned())
     };
     let form = RunForm {
-        preset_index: usize::try_from(model.get_preset()).unwrap_or(0),
+        preset_index: optimize_view::preset_index_without_lively(
+            usize::try_from(model.get_preset()).unwrap_or(0),
+        ),
         weight_windowing: &window_weight,
         weight_extinction: &extinction_weight,
         weight_tilt_brilliance: &tilt_weight,
         yield_weight: number(model.get_yield_weight())?,
         tone: number(model.get_tone())?,
+        weight_lively: 0.0,
         vary_anchored: model.get_vary_anchored(),
         keep_girdle: model.get_keep_girdle(),
         keep_look: model.get_keep_look(),

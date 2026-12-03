@@ -69,6 +69,21 @@ pub struct Reach {
     pub amount: f64,
 }
 
+/// A co-dopant that moves a recipe's Fermi level towards a wanted one: the answer of
+/// [`co_dopant_towards`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct CoDopantMove {
+    /// The Fermi level the amounts give by themselves, eV above the VBM.
+    pub natural_ef_ev: f64,
+    /// The co-dopant with its total amount. `None` when the wanted level is the amounts' own
+    /// (within the tolerance of the crystal check), or no co-dopant that may be added moves the
+    /// level that way.
+    pub co_dopant: Option<Reach>,
+    /// The Fermi level with that co-dopant: the wanted one, or as near to it as the co-dopant's
+    /// bound brings it. Without a co-dopant it is the natural one.
+    pub ef_ev: f64,
+}
+
 /// The result of [`solve`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct FermiState {
@@ -222,14 +237,14 @@ impl Model<'_> {
             return hi;
         }
         for _ in 0..80 {
-            let mid = 0.5 * (lo + hi);
+            let mid = f64::midpoint(lo, hi);
             if self.charge(mid) > 0.0 {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
-        0.5 * (lo + hi)
+        f64::midpoint(lo, hi)
     }
 
     /// Total native defect amount in ppma at `ef`, per defect.
@@ -318,10 +333,14 @@ impl<'a> Ctx<'a> {
             .filter(|e| e.co_dopant && lowers_ef(e) == want_lower)
         {
             let have = ppma.get(&co.element).copied().unwrap_or(0.0);
-            let ef_with = |x: f64| {
-                let mut p = ppma.clone();
-                p.insert(co.element.clone(), have + x);
-                self.model(&p).neutral_ef()
+            // One copy of the amounts per co-dopant: a trial only moves this element's amount.
+            let mut trial = ppma.clone();
+            trial.entry(co.element.clone()).or_insert(have);
+            let mut ef_with = |x: f64| {
+                if let Some(amount) = trial.get_mut(&co.element) {
+                    *amount = have + x;
+                }
+                self.model(&trial).neutral_ef()
             };
             let room = (co.max_ppma - have).max(0.0);
             if room <= 0.0 || !past(ef_with(room)) {
@@ -329,7 +348,7 @@ impl<'a> Ctx<'a> {
             }
             let (mut lo, mut hi) = (0.0, room);
             for _ in 0..60 {
-                let mid = 0.5 * (lo + hi);
+                let mid = f64::midpoint(lo, hi);
                 if past(ef_with(mid)) {
                     hi = mid;
                 } else {
@@ -346,6 +365,91 @@ impl<'a> Ctx<'a> {
             }
         }
         best
+    }
+}
+
+impl Ctx<'_> {
+    /// The co-dopant addition that brings the dopants' Fermi level from `natural` to `target`, or
+    /// as near as a co-dopant's bound allows, with the level it gives.
+    ///
+    /// Among the co-dopants `addable` allows that move the level the right way: the smallest
+    /// total that reaches `target`; where none reaches it, the one whose bound comes nearest.
+    fn closest_reach(
+        &self,
+        ppma: &BTreeMap<String, f64>,
+        natural: f64,
+        target: f64,
+        addable: &dyn Fn(&str) -> bool,
+    ) -> Option<(Reach, f64)> {
+        let want_lower = target < natural;
+        let past = |ef: f64| {
+            if want_lower {
+                ef <= target
+            } else {
+                ef >= target
+            }
+        };
+        // The co-dopant, the level it gives, and whether that level is the target.
+        let mut best: Option<(Reach, f64, bool)> = None;
+        for co in self
+            .fermi
+            .elements
+            .iter()
+            .filter(|e| e.co_dopant && lowers_ef(e) == want_lower && addable(&e.element))
+        {
+            let have = ppma.get(&co.element).copied().unwrap_or(0.0);
+            let room = (co.max_ppma - have).max(0.0);
+            if room <= 0.0 {
+                continue;
+            }
+            // One copy of the amounts per co-dopant: a trial only moves this element's amount.
+            let mut trial = ppma.clone();
+            trial.entry(co.element.clone()).or_insert(have);
+            let mut ef_with = |x: f64| {
+                if let Some(amount) = trial.get_mut(&co.element) {
+                    *amount = have + x;
+                }
+                self.model(&trial).neutral_ef()
+            };
+            let at_bound = ef_with(room);
+            if (at_bound - natural).abs() < 1e-9 {
+                continue;
+            }
+            let arrives = past(at_bound);
+            let (added, level) = if arrives {
+                let (mut lo, mut hi) = (0.0, room);
+                for _ in 0..60 {
+                    let mid = f64::midpoint(lo, hi);
+                    if past(ef_with(mid)) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                (hi, target)
+            } else {
+                (room, at_bound)
+            };
+            let total = have + added;
+            let better = best
+                .as_ref()
+                .is_none_or(
+                    |(kept, kept_level, kept_arrives)| match (arrives, *kept_arrives) {
+                        (true, true) => total < kept.ppma,
+                        (false, false) => (level - target).abs() < (kept_level - target).abs(),
+                        (now, _) => now,
+                    },
+                );
+            if better {
+                let reach = Reach {
+                    element: co.element.clone(),
+                    ppma: total,
+                    amount: from_ppma(self.host, &co.element, total),
+                };
+                best = Some((reach, level, arrives));
+            }
+        }
+        best.map(|(reach, level, _)| (reach, level))
     }
 }
 
@@ -536,6 +640,54 @@ pub fn solve(
         split: split_at(fermi, ef, kt),
         reach,
         check,
+    })
+}
+
+/// The Fermi level the amounts give by themselves under the conditions of `input` (its mode is
+/// not read: the level always follows the amounts here).
+///
+/// `amounts` and `treatments` as for [`solve`]. Returns `None` for a host without a Fermi block.
+#[must_use]
+pub fn natural_ef(
+    host: &HostData,
+    amounts: &BTreeMap<String, f64>,
+    input: &FermiInput,
+    treatments: &[String],
+) -> Option<f64> {
+    let fermi = host.fermi.as_ref()?;
+    let s = setup(host, fermi, amounts, input, treatments);
+    Some(s.ctx.model(&s.ppma).neutral_ef())
+}
+
+/// The co-dopant that brings a recipe's Fermi level to `target_ef_ev`, or as near as its bound
+/// allows ([`CoDopantMove`]).
+///
+/// `amounts` and `treatments` as for [`solve`]; the mode of `input` is not read. `addable` says
+/// which co-dopants may be added or raised (a recipe's locked ones may not). Returns `None` for a
+/// host without a Fermi block.
+#[must_use]
+pub fn co_dopant_towards(
+    host: &HostData,
+    amounts: &BTreeMap<String, f64>,
+    input: &FermiInput,
+    treatments: &[String],
+    target_ef_ev: f64,
+    addable: &dyn Fn(&str) -> bool,
+) -> Option<CoDopantMove> {
+    let fermi = host.fermi.as_ref()?;
+    let s = setup(host, fermi, amounts, input, treatments);
+    let natural = s.ctx.model(&s.ppma).neutral_ef();
+    let target = target_ef_ev.clamp(0.0, fermi.band_gap_ev);
+    let moved = if (target - natural).abs() > fermi.check.ef_tolerance_ev {
+        s.ctx.closest_reach(&s.ppma, natural, target, addable)
+    } else {
+        None
+    };
+    let (co_dopant, ef_ev) = moved.map_or((None, natural), |(reach, level)| (Some(reach), level));
+    Some(CoDopantMove {
+        natural_ef_ev: natural,
+        co_dopant,
+        ef_ev,
     })
 }
 

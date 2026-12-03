@@ -3,6 +3,7 @@ import { ComboBox, Slider, LineEdit, ScrollView, CheckBox } from "std-widgets.sl
 import { ViewportModel } from "../models/viewport.slint";
 import { PhysicscolorModel } from "../models/physics_color.slint";
 import { DispersionEditorModel } from "../models/dispersion_editor.slint";
+import { ColorVariantsModel } from "../models/color_variants.slint";
 import { GuideModel } from "../models/guide.slint";
 import { HelpTopics } from "../models/help.slint";
 import { ConfirmActionDialog } from "confirm_action_dialog.slint";
@@ -134,39 +135,91 @@ export component MaterialEditorDialog inherits Rectangle {
         || gem_section.dirty;
     property <bool> discard_confirm_open: false;
 
-    // Pre-fills every optics field from the selected custom material's saved values
+    // The editor was opened on a named material (the Material Reference's "Edit Material..." or
+    // "Duplicate as Custom...") and not on the design's own: `ViewportModel.material_editor_edit_name`
+    // held its name when the dialog was built. `named_source` is that name; `is_new_material` says
+    // the values are the start of a new material (a copy or a built-in's values), so closing
+    // asks before discarding them. Set once, in `init`.
+    property <bool> opened_for_named: false;
+    property <string> named_source: "";
+    property <bool> is_new_material: false;
+    // The Color Pattern buttons act on the design's material (`gui::color_pattern`). They are
+    // offered only when that is the material this dialog edits.
+    property <bool> pattern_buttons_ok: !root.opened_for_named
+        || (!root.is_new_material
+            && root.named_source == ViewportModel.material_options[ViewportModel.selected_material_index]);
+
+    // Copies the pre-filled values (`ViewportModel.selected_custom_material_*`) into the fields and
+    // their baselines. The name is the caller's.
+    function load_stored_fields() {
+        root.ri_val = ViewportModel.selected_custom_material_ri;
+        root.disp_val = ViewportModel.selected_custom_material_dispersion;
+        root.sg_val = ViewportModel.selected_custom_material_specific_gravity;
+        root.biref_val = ViewportModel.selected_custom_material_birefringence;
+        root.selected_crystal_system_idx = ViewportModel.selected_custom_material_crystal_system_idx;
+        root.selected_optical_character_idx = ViewportModel.selected_custom_material_optical_character_idx;
+        root.biaxial_delta_beta_alpha_val = ViewportModel.selected_custom_material_biaxial_delta_beta_alpha;
+        // Selects the swatch of the material's saved color: 0-8 for the nine fixed presets,
+        // 9 = "Custom (keep)" when it matches none. Without it a re-save would silently flatten
+        // the color to "Clear" (0).
+        root.selected_color_preset = ViewportModel.selected_custom_material_color_idx;
+        root.baseline_ri_val = root.ri_val;
+        root.baseline_disp_val = root.disp_val;
+        root.baseline_sg_val = root.sg_val;
+        root.baseline_biref_val = root.biref_val;
+        root.baseline_crystal_system_idx = root.selected_crystal_system_idx;
+        root.baseline_optical_character_idx = root.selected_optical_character_idx;
+        root.baseline_biaxial_delta_beta_alpha_val = root.biaxial_delta_beta_alpha_val;
+        root.baseline_color_preset = root.selected_color_preset;
+    }
+
+    // After the editor closed on a named material, the editor's fields for the design's own
+    // material are pushed again, so the Stone tab's "New/Edit Material..." behaves as before.
+    function restore_design_fields() {
+        if (root.opened_for_named) {
+            ViewportModel.selected_material_changed_for_editor_prefill();
+        }
+    }
+
+    // Pre-fills every optics field from a custom material's saved values
     // (`ViewportModel.selected_custom_material_*`), read from the original database row by
-    // `gui::optics::custom_materials::push_selected_custom_material_fields`. When the selection
+    // `gui::optics::custom_materials::push_selected_custom_material_fields`. When the material
     // is not a valid custom material, every field keeps its literal default. A name-only
     // pre-fill is never done: Save would then overwrite a real custom material's optics with
-    // default values. `mat_name` reads the render-material combo's current entry.
+    // default values.
+    //
+    // Two sources. When `ViewportModel.material_editor_edit_name` is set, the material is that
+    // one: Rust pushed its values (`material_editor_prefill_for`) before it opened the dialog,
+    // because the sections below read their state as they are built. Otherwise it is the design's
+    // material, and `mat_name` reads the render-material combo's current entry.
     init => {
-        if (ViewportModel.selected_custom_material_valid) {
+        if (ViewportModel.material_editor_edit_name != "") {
+            root.opened_for_named = true;
+            root.named_source = ViewportModel.material_editor_edit_name;
+            root.is_new_material = ViewportModel.material_editor_as_copy
+                || ViewportModel.material_editor_new_name != "";
+            root.mat_name = ViewportModel.material_editor_new_name != "" ? ViewportModel.material_editor_new_name
+                : (ViewportModel.material_editor_as_copy ? root.named_source + " Copy" : root.named_source);
+            if (ViewportModel.selected_custom_material_valid) {
+                root.load_stored_fields();
+            }
+            // A new material has no saved state to compare with: it counts as edited.
+            root.baseline_mat_name = root.is_new_material ? "" : root.mat_name;
+            // The Color Variants section built itself on the design's material; open it on this one.
+            ColorVariantsModel.opened(root.named_source);
+        } else if (ViewportModel.selected_custom_material_valid) {
             root.mat_name = ViewportModel.material_options[ViewportModel.selected_material_index];
-            root.ri_val = ViewportModel.selected_custom_material_ri;
-            root.disp_val = ViewportModel.selected_custom_material_dispersion;
-            root.sg_val = ViewportModel.selected_custom_material_specific_gravity;
-            root.biref_val = ViewportModel.selected_custom_material_birefringence;
-            root.selected_crystal_system_idx = ViewportModel.selected_custom_material_crystal_system_idx;
-            root.selected_optical_character_idx = ViewportModel.selected_custom_material_optical_character_idx;
-            root.biaxial_delta_beta_alpha_val = ViewportModel.selected_custom_material_biaxial_delta_beta_alpha;
-            // Selects the swatch of the material's saved color: 0-8 for the nine fixed presets,
-            // 9 = "Custom (keep)" when it matches none. Without it a re-save would silently flatten
-            // the color to "Clear" (0).
-            root.selected_color_preset = ViewportModel.selected_custom_material_color_idx;
+            root.load_stored_fields();
             root.baseline_mat_name = root.mat_name;
-            root.baseline_ri_val = root.ri_val;
-            root.baseline_disp_val = root.disp_val;
-            root.baseline_sg_val = root.sg_val;
-            root.baseline_biref_val = root.biref_val;
-            root.baseline_crystal_system_idx = root.selected_crystal_system_idx;
-            root.baseline_optical_character_idx = root.selected_optical_character_idx;
-            root.baseline_biaxial_delta_beta_alpha_val = root.biaxial_delta_beta_alpha_val;
-            root.baseline_color_preset = root.selected_color_preset;
         }
         // Every open rebuilds the physics state from the selected material (nothing leaks
         // from a previous open): mode, recipe, undo stack, locks and picked color.
         PhysicscolorModel.dialog_opened();
+        // The request is spent. It is cleared only now: `dialog_opened` reads
+        // `material_editor_edit_name` to pick the default host crystal of the edited material.
+        ViewportModel.material_editor_edit_name = "";
+        ViewportModel.material_editor_as_copy = false;
+        ViewportModel.material_editor_new_name = "";
         // A template asked for by name (the Material Reference's "Duplicate as Custom...") is
         // loaded as if it had been picked in the combo, once; the request is then spent.
         if (ViewportModel.material_editor_template != "") {
@@ -281,7 +334,10 @@ export component MaterialEditorDialog inherits Rectangle {
         "n\u{03b2} \u{2212} n\u{03b1} must be between 0 and the birefringence.";
 
     callback close();
-    close => { ViewportModel.material_editor_open = false; }
+    close => {
+        root.restore_design_fields();
+        ViewportModel.material_editor_open = false;
+    }
     // Arguments: name, ri, dispersion, birefringence, color_idx, crystal_system_idx,
     // optical_character_idx, biaxial_delta_beta_alpha, sg (`0.0` = not recorded), apply.
     // `apply` also switches the live render to this material. Without it, a cutter can save
@@ -298,11 +354,13 @@ export component MaterialEditorDialog inherits Rectangle {
             name, ri, disp, biref, color_idx, crystal_system_idx, optical_character_idx, biaxial_delta_beta_alpha, sg, apply,
             PhysicscolorModel.mode_json
         );
+        root.restore_design_fields();
         ViewportModel.material_editor_open = false;
     }
     callback delete_material(string);
     delete_material(name) => {
         ViewportModel.delete_custom_material(name);
+        root.restore_design_fields();
         ViewportModel.material_editor_open = false;
     }
 
@@ -504,7 +562,14 @@ export component MaterialEditorDialog inherits Rectangle {
                 // Color Pattern: the pattern of a zoned material (or the zones of an adopted rough
                 // color) and the buttons that open the pattern editor. Editing the body color
                 // below changes the base zone only.
-                if Zoning.pattern_state != 4: ColorPatternSection {}
+                if Zoning.pattern_state != 4 && root.pattern_buttons_ok: ColorPatternSection {}
+                if Zoning.pattern_state != 4 && !root.pattern_buttons_ok: Text {
+                    text: "The color pattern of this material is changed from a design that uses it.";
+                    font-size: 10px;
+                    color: Theme.text-muted;
+                    wrap: word-wrap;
+                    accessible-role: AccessibleRole.text;
+                }
 
                 // Color area: Fantasy or Physics (`material_editor/color_section.slint`).
                 MaterialColorSection {

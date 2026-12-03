@@ -104,6 +104,10 @@ export component ActionButton inherits Rectangle {
     in property <bool> highlighted: false;
     callback clicked();
 
+    // The width the label needs: its text, the two 10 px paddings and, with an icon, the icon and
+    // its gap. A button with a fixed width takes `max(its width, natural_width)`.
+    out property <length> natural_width: action_label.preferred-width + 20px + (root.icon.width > 0 ? 18px : 0px);
+
     height: 30px;
     border-radius: Theme.radius-sm;
     opacity: root.enabled ? 1.0 : 0.45;
@@ -149,7 +153,7 @@ export component ActionButton inherits Rectangle {
                 height: 12px;
             }
         }
-        Text {
+        action_label := Text {
             text: root.text;
             font-size: root.font_size;
             font-weight: root.weight;

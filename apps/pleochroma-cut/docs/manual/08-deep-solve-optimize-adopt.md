@@ -140,9 +140,10 @@ strategy, and Optimize will not move it (see below) until it is fixed.
 
 To fix an uncertain tier:
 
-- **No anchor yet** — its own block has no Exact-scale-value tier at all.
-  Use the row's **Add Anchor** button (Chapter 3) or Chapter 4's Girdle
-  Facet Preset, then Solve.
+- **No anchor yet** — its own block has no anchor tier at all. For a crown or
+  a pavilion, set one of its tiers to **Center Point** (Chapter 4), which
+  needs no number. Otherwise use the row's **Add Anchor** button (Chapter 3)
+  or Chapter 4's Girdle Facet Preset, then Solve.
 - **Blocked** — a *different* block is missing its anchor. Fix that block
   first; this tier needs nothing done to it directly.
 - **Least-squares est. / FAILED** — the tier's own **Meets** constraint
@@ -251,7 +252,7 @@ choose what to favor, say what may change, run, and pick a result. A small
 **?** button at the right of the tab row opens this section.
 
 **In the Simple interface** (Chapter 17) the tab shows only what most designs
-need: the **Objective** list (the seven presets; **Custom** appears only when it
+need: the **Objective** list (the seven presets and **Lively**; **Custom** appears only when it
 is already chosen), the **Optimize** and **Cancel** buttons with the time
 estimate and progress bar, and the whole candidate list with **Preview**,
 **Compare** and **Apply**. The "What May Change" ticks, the angle ranges, the
@@ -318,6 +319,12 @@ out) so you can set them yourself. A weight is any
 positive number, and higher matters more relative to the others. The fields
 accept a calculation such as `1 + 0.5`. Choosing a preset first and then
 **Custom** starts you from that preset's numbers.
+
+#### Lively
+
+**Lively** is the Balanced objective plus one more term, which looks at the pattern of the face and not only at the three figures. It keeps the center from going flat or mirroring the viewer: while the search tries angles, each try is also rocked a few degrees, and a try that leaves the center mirroring the viewer, one-note, static or short of sparkle scores worse (the weaknesses of Chapter 31, "What the App Sees"). Its hint reads "Keeps the center from going flat or mirroring the viewer. Slower: each try also rocks the stone." The line under the list says "Lively: Balanced, plus a pattern term: keeps the center from going flat or mirroring the viewer."
+
+Because every try is also rocked, a Lively run takes longer than the other objectives. The estimate says so: "Estimated time: about 40 seconds (each try also rocks the stone)." Like every other term it is rated under the Grading tray. It is in the Objective list in the Simple and the Advanced interface. In **Custom** it is one more weight, **Lively** (a slider; 0 leaves the pattern out and is the same as not using the term). Retarget's objective list has no Lively, and the Android app does not list it.
 
 #### Lightening Dark Rough and Intensifying Pale Rough
 
@@ -630,6 +637,21 @@ The badge is a report, not a rule: a candidate marked **Look changed** can
 still be picked, previewed and applied. A run with the switch on shows no
 badges, because every candidate in it already keeps the look.
 
+### Pattern Rows
+
+A run can raise brilliance by flattening the pattern of the face, so the picked candidate also shows four rows, under the figures and the tone rows, each with the starting value, the value for the candidate, the change and a word (better, worse or same):
+
+- **Contrast** — the face's Contrast (Chapter 2, "How the Face-Up Figures Are Measured").
+- **Viewer's reflection (center)** — the share of the center that mirrors the viewer. Lower is better.
+- **Static area (center)** — the share of the center that looks the same in every pose of a small rock. Lower is better.
+- **Light mix (center)** — how many different directions the center returns light from, 0 (one) to 100 (even). Higher is better.
+
+Under the rows a line reads "Pattern rows are rated table up and rocked under the grading tray." They are measured after you pick a candidate, a moment later than the other figures and off the main thread, once for the starting design and once for each candidate you pick. The row's own change is read as "same" inside a small band. A design whose material is a custom one from your library gets no pattern rows. The tilt rows of the result do not change: they stay the mean over every tilt to ±90°.
+
+### The Explore Paths Offer
+
+When a run ends with no better angles, with a best candidate that changes no tier by much, or with only a small gain, the result ends in a box that says so ("Optimize found no better angles." or "Optimize found only a small gain: 0.20 points.") with a link, **Explore Paths**. Its tooltip reads "Tries structural changes the Optimize search cannot make, and keeps the ones that can be cut." The link opens the Paths view (Chapter 31). A cancelled run and a stale result show no offer.
+
 ### A Result Is Only a Report Until You Click Apply
 
 Nothing in the list changes the design on its own. Click **Apply This
@@ -756,6 +778,6 @@ A typical improvement workflow after loading a catalog design:
 
 ## Next Steps
 
-Continue to Chapter 9 for rendering and export, Chapter 11 for saving and
+Chapter 31 covers Design Paths, which tries the changes that Optimize cannot make. Continue to Chapter 9 for rendering and export, Chapter 11 for saving and
 file formats, or Chapter 14 for the Baseline, Compare to Baseline and the
 tilt-curve persistence rule.

@@ -50,6 +50,14 @@ pub(super) const TIER_ACTION: &[Check] = &[
     Check::Design,
     Check::TierSelected,
 ];
+// The tier builders of the Add menu and the row menu (culet, break, split, merge): the Tier form's
+// lock, like Add Tier; the row ones also need a selected tier.
+pub(super) const TIER_BUILDER: &[Check] = &[Check::Guide(GuideGroup::TierForm), Check::Design];
+pub(super) const TIER_BUILDER_ROW: &[Check] = &[
+    Check::Guide(GuideGroup::TierForm),
+    Check::Design,
+    Check::TierSelected,
+];
 pub(super) const SOLVE: &[Check] = &[
     Check::Guide(GuideGroup::Solve),
     Check::Editor,

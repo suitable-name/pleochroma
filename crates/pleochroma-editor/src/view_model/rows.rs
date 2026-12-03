@@ -93,8 +93,12 @@ fn build_tier_row(
     let tier_blocks = row_context.tier_blocks;
     let warnings = row_context.warnings;
     let pavilion_partner_deg = row_context.pavilion_partner_deg;
-    let (constraint_kind, constraint_text) =
-        constraint_kind_and_text(&tier.constraint, design.tier_target(index));
+    // The Meets field lists the tiers under the names this table shows them by.
+    let shown_meets = crate::tier_save::meets_as_shown(design, &tier.constraint);
+    let (constraint_kind, constraint_text) = constraint_kind_and_text(
+        shown_meets.as_ref().unwrap_or(&tier.constraint),
+        design.tier_target(index),
+    );
     let units = pleochroma_cut_core::orbit_units(&tier.indices, &design.meta);
     let (orbit_status, orbit_incomplete) = orbit_status_text(&units);
     let (margin_text, risk_level) = tier_margin_and_risk(

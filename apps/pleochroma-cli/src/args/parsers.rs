@@ -112,6 +112,7 @@ pub(super) fn parse_metrics(args: &[String]) -> Result<Command, String> {
     let mut tilt_range_deg = None;
     let mut aset_grid = false;
     let mut ri_range = false;
+    let mut pattern = false;
     let (mut json, mut csv) = (false, false);
     let mut lighting = CANONICAL_LIGHTING_PRESET;
     let (mut out, mut out_dir, mut db) = (None, None, None);
@@ -131,6 +132,7 @@ pub(super) fn parse_metrics(args: &[String]) -> Result<Command, String> {
             }
             "--aset-grid" => aset_grid = true,
             "--ri-range" => ri_range = true,
+            "--pattern" => pattern = true,
             "--json" => json = true,
             "--csv" => csv = true,
             "--lighting" => lighting = parse_lighting(cursor.value("--lighting")?)?,
@@ -174,6 +176,7 @@ pub(super) fn parse_metrics(args: &[String]) -> Result<Command, String> {
             tilt_range_deg,
             aset_grid,
             ri_range,
+            pattern,
             format,
             lighting,
             out,

@@ -7,10 +7,13 @@
 //! 3. **REVIEW:** otherwise, screen the difference with the Tier-3 z-test helpers from
 //!    `pleochroma::renderer::gpu::z_stats` (`SIGMA_THRESHOLD = 3.0`, `MAX_CLUSTER_PIXELS = 6`) on
 //!    X, Y and Z: the per-pixel rule on the largest `|z|` of the three, and the aggregate bound of
-//!    each component's mean z. A capture stores only per-pixel sums, so the z's standard error is
+//!    each component's mean z. A capture stores only per-pixel sums, so the z's scale is
 //!    estimated from the 3x3 neighbourhood of buffer `a`, which holds image structure as well as
-//!    sampling noise: this is a screen that asks for a human decision, not a statistical test, and
-//!    a scene that passes it is never reported as passing.
+//!    sampling noise. The two captures trace the same samples (same scenes, sample offset and
+//!    seeds), so their difference is not independent noise, and the scale is not the standard
+//!    error of such a difference: with it, one unit of z is about one sample that flipped in a
+//!    pixel. This is a screen that asks for a human decision, not a statistical test, and a scene
+//!    that passes it is never reported as passing.
 
 use std::{fmt::Write as _, path::Path};
 
@@ -194,8 +197,11 @@ fn allowed_tol_failures(total_pixels: usize) -> usize {
     2.max((0.001 * total_pixels as f64) as usize)
 }
 
-/// Sample variance of one component (per sample) in the 3x3 window around `(x, y)` of
-/// `image`, clipped at the image border.
+/// Sample variance of one component of the pixel means (each pixel's sum divided by `spp`) in
+/// the 3x3 window around `(x, y)` of `image`, clipped at the image border.
+///
+/// It is the spread of the neighbouring pixels' means, not the variance of one sample: where
+/// noise dominates it is about the variance of one pixel's mean, and image structure adds to it.
 fn window_variance(
     image: &[Vec3],
     (width, height): (usize, usize),
@@ -230,6 +236,14 @@ fn window_variance(
 /// difference over a standard error estimated from `a`'s own 3x3 neighbourhood (floored by the
 /// TOL tolerance). An equal pixel scores 0; a pixel whose components differ elsewhere is judged
 /// on those components.
+///
+/// The scale is `sqrt(2 * variance / spp)`, where `variance` is the spread of the neighbouring
+/// pixels' means ([`window_variance`]). It is not the standard error of the difference of two
+/// independent renders. The two captures trace the same samples (same scenes, sample offset
+/// and seeds, which `meta::mismatches` enforces), so their difference is not independent noise:
+/// it is the samples whose outcome changed. With this scale, where noise dominates the
+/// neighbourhood, one unit of z is about one sample that flipped in the pixel, and a large `|z|`
+/// is many flips at once.
 fn z_scores(
     (a, b): (&[Vec3], &[Vec3]),
     (width, height): (u32, u32),

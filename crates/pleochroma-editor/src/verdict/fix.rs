@@ -30,6 +30,9 @@
 //!   refuse it: the plan's question ([`FixPlan::confirm`]) names them before anything is
 //!   applied, and the verdict, recomputed afterwards, offers to remove them.
 //!
+//! - **Explore Paths** plans no edit: [`FixAction::opens_paths`] tells the desktop to open the
+//!   Paths mode instead of planning, and [`plan_fix`] refuses it with a sentence.
+//!
 //! The planner solves the design (and candidates) itself, so a caller runs it on a worker
 //! thread. It never mutates the design it is given.
 
@@ -53,6 +56,9 @@ use std::{collections::BTreeSet, ops::Range};
 
 /// Shown when the design changed under the verdict (a stale tier position).
 const STALE: &str = "The design changed since this was checked. Look at the verdict again.";
+
+/// Said when [`plan_fix`] is asked for [`FixAction::ExplorePaths`]: it plans no edit.
+const OPENS_PATHS: &str = "Explore Paths opens the Paths mode. It changes nothing in the design.";
 
 /// An index position this close to a whole tooth counts as on the tooth (the manufacturability
 /// check's own tolerance).
@@ -112,6 +118,7 @@ pub fn plan_fix(design: &Design, action: &FixAction, n_d: f64) -> Result<FixPlan
         FixAction::SteepenPavilion { tier } => steepen_pavilion(design, *tier, n_d),
         FixAction::AddTable => add_table(design),
         FixAction::SnapToMeets => super::snap::snap_to_meets(design),
+        FixAction::ExplorePaths => Err(OPENS_PATHS.to_string()),
     }
 }
 

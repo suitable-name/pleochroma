@@ -23,7 +23,7 @@ fn one_dopant_gets_the_defaults() {
     assert_eq!(args.atmosphere, Atmosphere::Neutral);
     assert_eq!(args.growth, Growth::Melt);
     assert_eq!(args.fermi_ev, None);
-    assert!(args.anneals.is_empty());
+    assert_eq!(args.anneals, [] as [Anneal; 0]);
     assert!((args.path_mm - 5.0).abs() < f32::EPSILON);
     assert!(!args.json);
 }

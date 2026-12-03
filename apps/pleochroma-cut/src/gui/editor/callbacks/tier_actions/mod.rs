@@ -21,6 +21,7 @@
 mod adopt;
 mod concave_tier;
 mod design_forms;
+mod explore_commands;
 mod facet_editing;
 mod facet_overlay;
 mod frosting;
@@ -52,6 +53,7 @@ pub(in crate::gui::editor) use design_forms::{
     setup_apply_preform_callback, setup_apply_preform_y_offset_callback,
     setup_apply_tier_note_callback, setup_apply_yield_inputs_callback,
 };
+pub(in crate::gui::editor) use explore_commands::setup_explore_command_callbacks;
 pub(in crate::gui::editor) use gear_remap::{
     setup_gear_apply_callback, setup_gear_remap_cancel_callback, setup_gear_remap_confirm_callback,
 };

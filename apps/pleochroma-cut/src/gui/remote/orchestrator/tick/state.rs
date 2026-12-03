@@ -44,7 +44,7 @@ pub(super) fn current_pose(ctx: &Mutex<RenderContext>) -> Pose {
     Pose {
         yaw: guard.yaw,
         camera_roll: guard.camera_roll,
-        camera_pan: guard.camera_pan,
+        camera_pan: guard.view_pan(),
         pitch: guard.pitch,
         distance: guard.distance,
         light_yaw: guard.light_yaw,

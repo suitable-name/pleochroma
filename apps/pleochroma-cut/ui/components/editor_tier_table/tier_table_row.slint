@@ -97,7 +97,7 @@ export component TierTableRow inherits Rectangle {
     // Whether the row matches the filter box. The case-insensitive test runs in Rust.
     function row_matches(candidate: EditorTierItem) -> bool {
         return !GuideModel.shows_advanced() || EditorModel.tier_filter_text == ""
-            || EditorModel.tier_matches_filter(candidate.name + " " + candidate.indices + " " + candidate.block + " " + candidate.strategy + " " + candidate.constraint_text + " " + candidate.tool_line, EditorModel.tier_filter_text);
+            || EditorModel.tier_matches_filter(candidate.name + " " + candidate.indices + " " + candidate.block + " " + candidate.strategy + " " + candidate.constraint_text + (candidate.constraint_share ? "%" : "") + " " + candidate.tool_line, EditorModel.tier_filter_text);
     }
 
     property <bool> unlocked: GuideModel.allows_tier_table();
@@ -123,9 +123,10 @@ export component TierTableRow inherits Rectangle {
         : (root.item.constraint_kind == 2 ? "scale " + root.rounded_scale
         : (root.item.constraint_kind == 1 ? "meets " + root.item.constraint_text
         : (root.item.constraint_kind == 3 ? root.item.constraint_text + " mm depth"
-        : (root.item.constraint_kind == 4 ? "girdle " + root.item.constraint_text + " mm"
-        : (root.item.constraint_kind == 5 ? "table " + root.item.constraint_text + " mm"
-        : "meet point")))));
+        : (root.item.constraint_kind == 4 ? "girdle " + root.item.constraint_text + (root.item.constraint_share ? "%" : " mm")
+        : (root.item.constraint_kind == 5 ? "table " + root.item.constraint_text + (root.item.constraint_share ? "%" : " mm")
+        : (root.item.constraint_kind == 6 ? "center point"
+        : "meet point"))))));
     property <string> detail_text: (root.item.name != "" && root.item.name != root.item.code ? root.item.name + " \u{b7} " : "")
         + root.meets_text
         + (root.item.orbit_incomplete && !root.item.is_detached ? " \u{b7} " + root.item.orbit_status : "")

@@ -265,9 +265,11 @@ fn bragg_draw(rng_seed: u32, bounce: u32, stream: u32, index: u32) -> f32 {
 // `sigma_bar * t_max_model` plus 64 (at most 2^20) where that is more. A non-finite or
 // non-positive expected count keeps `BRAGG_MAX_COLLISIONS`. The result never exceeds
 // `BRAGG_GPU_COLLISION_LIMIT`.
+// The bound is the largest finite f32. Rust prints it as 3.4028235e38, but that decimal lies
+// above it, and the browser's WGSL compiler (Tint) refuses such a literal where naga rounds it.
 fn bragg_collision_cap(sigma_bar: f32, t_max_model: f32) -> u32 {
     let expected = sigma_bar * t_max_model;
-    if (expected > 0.0 && expected <= 3.4028235e38) {
+    if (expected > 0.0 && expected <= 3.402823466e38) {
         let wanted = min(fma(2.0, expected, 64.0), 1048576.0);
         return min(max(BRAGG_MAX_COLLISIONS, u32(wanted)), BRAGG_GPU_COLLISION_LIMIT);
     }

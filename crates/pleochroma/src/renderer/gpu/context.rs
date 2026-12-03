@@ -557,7 +557,8 @@ fn declined_text(detail: Option<&str>) -> Option<&str> {
 }
 
 /// Publish the diagnostic before the flag. Never replace the first error with a
-/// cascading submission rejection; a genuine device-loss callback adds its reason.
+/// cascading submission rejection; a genuine device-loss callback adds its reason, once: a text
+/// that already carries the [`LOST_MARKER`] takes no further reason.
 fn record_failure(
     flag: &AtomicBool,
     detail: &Mutex<Option<String>>,
@@ -568,7 +569,7 @@ fn record_failure(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match first.as_mut() {
-        Some(first) if device_lost => {
+        Some(first) if device_lost && !first.contains(LOST_MARKER) => {
             first.push_str("; ");
             first.push_str(&message);
         }

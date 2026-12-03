@@ -49,10 +49,17 @@ pub const ZSTD_LEVEL: i32 = 2;
 /// Largest uncompressed tile a chunk may claim (guards the decoder's allocation).
 pub const MAX_TILE_BYTES: u64 = 1 << 31;
 
-/// Most bytes one payload byte may expand to; a header that claims more is refused before the
+/// Most bytes one zstd payload byte may expand to; a header that claims more is refused before the
 /// decoder allocates.
+///
+/// Twice the format's best: a block of one repeated byte holds 128 KiB in four payload bytes.
 #[cfg(feature = "path-cache-disk")]
 const MAX_COMPRESSION_RATIO: usize = 1 << 16;
+
+/// Most bytes one lz4 payload byte may expand to: a block spends one byte per 255 bytes of a long
+/// run at best, so no valid payload exceeds this.
+#[cfg(feature = "path-cache-disk")]
+const MAX_LZ4_RATIO: usize = 1 << 9;
 
 /// Bytes of one record.
 const RECORD_BYTES: usize = RECORD_WORDS * size_of::<u32>();
@@ -303,6 +310,60 @@ fn words_le_bytes(words: &[u32]) -> Vec<u8> {
     out
 }
 
+/// `true` when a payload of `payload_len` bytes can hold the `uncompressed_len` bytes its header
+/// claims.
+///
+/// A stored payload claims exactly its own length; a compressed one claims no more than the best
+/// ratio of its codec allows.
+#[cfg(feature = "path-cache-disk")]
+pub(super) const fn claim_fits(
+    compression: CacheCompression,
+    uncompressed_len: usize,
+    payload_len: usize,
+) -> bool {
+    match compression {
+        CacheCompression::None => uncompressed_len == payload_len,
+        CacheCompression::Zstd => {
+            uncompressed_len <= payload_len.saturating_mul(MAX_COMPRESSION_RATIO)
+        }
+        CacheCompression::Lz4 => uncompressed_len <= payload_len.saturating_mul(MAX_LZ4_RATIO),
+    }
+}
+
+/// Decompresses a payload whose header claims `uncompressed_len` bytes.
+///
+/// A codec sizes its buffer before it decodes, so a claim the payload cannot hold
+/// ([`claim_fits`]) is refused first: lz4 allocates the claim itself. zstd allocates the size its
+/// own frame records, which the writers here always store, so there a wrong claim costs no
+/// memory. A decoded length other than the claim is an error.
+///
+/// # Errors
+///
+/// Returns [`ChunkError::BadLength`] when the payload cannot hold, or does not hold, exactly
+/// `uncompressed_len` bytes, and [`ChunkError::Codec`] when the compression library fails.
+#[cfg(feature = "path-cache-disk")]
+pub(super) fn decompress_payload(
+    compression: CacheCompression,
+    payload: &[u8],
+    uncompressed_len: usize,
+) -> Result<Vec<u8>, ChunkError> {
+    if !claim_fits(compression, uncompressed_len, payload.len()) {
+        return Err(ChunkError::BadLength);
+    }
+    let bytes = match compression {
+        CacheCompression::None => payload.to_vec(),
+        CacheCompression::Zstd => zstd::bulk::decompress(payload, uncompressed_len)
+            .map_err(|error| ChunkError::Codec(error.to_string()))?,
+        CacheCompression::Lz4 => lz4_flex::block::decompress(payload, uncompressed_len)
+            .map_err(|error| ChunkError::Codec(error.to_string()))?,
+    };
+    if bytes.len() == uncompressed_len {
+        Ok(bytes)
+    } else {
+        Err(ChunkError::BadLength)
+    }
+}
+
 /// The parsed, checked header of a chunk.
 #[cfg(feature = "path-cache-disk")]
 struct ChunkHeader {
@@ -342,15 +403,8 @@ impl ChunkHeader {
         let to_usize = |value: u64| usize::try_from(value).map_err(|_| ChunkError::BadLength);
         let uncompressed_len = to_usize(uncompressed_len)?;
         let payload_len = to_usize(payload_len)?;
-        // The codecs allocate the claimed size before the CRC is seen: a compressed payload cannot
-        // claim more than the codecs' best ratio, and a stored one claims exactly its own length.
-        let claim_fits = match compression {
-            CacheCompression::None => uncompressed_len == payload_len,
-            CacheCompression::Zstd | CacheCompression::Lz4 => {
-                uncompressed_len <= payload_len.saturating_mul(MAX_COMPRESSION_RATIO)
-            }
-        };
-        if !claim_fits {
+        // Refused from the header alone, before the payload is looked at.
+        if !claim_fits(compression, uncompressed_len, payload_len) {
             return Err(ChunkError::BadLength);
         }
         let prefix_words = u32_at(36) as usize;
@@ -429,16 +483,7 @@ pub fn decode_tile(bytes: &[u8]) -> Result<TileCache, ChunkError> {
     if payload.len() > header.payload_len {
         return Err(ChunkError::BadLength);
     }
-    let transformed = match header.compression {
-        CacheCompression::None => payload.to_vec(),
-        CacheCompression::Zstd => zstd::bulk::decompress(payload, header.uncompressed_len)
-            .map_err(|error| ChunkError::Codec(error.to_string()))?,
-        CacheCompression::Lz4 => lz4_flex::block::decompress(payload, header.uncompressed_len)
-            .map_err(|error| ChunkError::Codec(error.to_string()))?,
-    };
-    if transformed.len() != header.uncompressed_len {
-        return Err(ChunkError::BadLength);
-    }
+    let transformed = decompress_payload(header.compression, payload, header.uncompressed_len)?;
 
     let (prefix, record_bytes) = transformed.split_at(header.prefix_words * size_of::<u32>());
     let mut words = unshuffle_words(prefix);

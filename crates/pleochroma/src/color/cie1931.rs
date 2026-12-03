@@ -31,7 +31,7 @@ const TABLE_STEP_NM: f32 = 5.0;
 /// 380-780nm at 5nm intervals (81 entries) -- CIE 15:2004 Table T.4 / CIE 1931 2°
 /// observer, 5 nm, as conventionally published to 4 decimal places.
 #[rustfmt::skip]
-const CIE_1931_TABLE: [[f32; 3]; 81] = [
+pub(crate) const CIE_1931_TABLE: [[f32; 3]; 81] = [
     [0.0014, 0.0000, 0.0065], // 380nm
     [0.0022, 0.0001, 0.0105], // 385nm
     [0.0042, 0.0001, 0.0201], // 390nm

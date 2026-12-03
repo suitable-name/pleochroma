@@ -423,7 +423,8 @@ impl EnvCore {
             core.set_execution(execution);
         }
         if let Some(snapshot) = snapshot {
-            snapshot.restore(&mut core)?;
+            // The baseline was validated just above; only the state application remains.
+            snapshot.restore_validated(&mut core)?;
         }
         Ok(core)
     }

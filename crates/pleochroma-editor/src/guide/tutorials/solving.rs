@@ -8,6 +8,7 @@
 //! - `compare`: the History panel and jumping, variants, Snapshot and Compare, and Edit as Text
 //!   with its comparison.
 //! - `tuning`: the two-tier sweep, Keep as Trial and the Trials view, and Tune by hand.
+//! - `paths`: Design Paths, from "Look at This Design" to applying a path.
 //!
 //! Every lesson starts from a design it can rely on (a teaching template with fixed tier names,
 //! or the open design), judges each step from the design as it is now (a tier, the material, the
@@ -32,6 +33,7 @@
 
 mod compare;
 mod optimize;
+mod paths;
 mod solve;
 mod tuning;
 
@@ -123,6 +125,7 @@ pub fn guides() -> Vec<Guide> {
     guides.extend(optimize::guides());
     guides.extend(compare::guides());
     guides.extend(tuning::guides());
+    guides.extend(paths::guides());
     guides
 }
 

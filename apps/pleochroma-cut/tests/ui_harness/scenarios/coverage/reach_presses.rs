@@ -20,6 +20,7 @@ use super::{
         open_cutting_mode, parameters, parameters_stone_open, show_panel,
     },
     overlays,
+    rows_color::settle_design,
     setups::wait_editor_design,
     state_pieces,
     states_dialogs::scroll_until_visible,
@@ -1119,9 +1120,83 @@ fn quick_add(ctx: &mut Ctx<'_>) {
     ctx.check_health("Add Tier menu over an empty design");
 }
 
+/// How often [`press_in_banner`] shows a banner before a missing control is a finding.
+const BANNER_TRIES: usize = 3;
+
+/// Shows a banner of the design viewport with `show` and presses the `kind` labelled `label` in it.
+///
+/// `show` writes properties the app writes too: every solve asks for a verdict, which lands after
+/// a debounce and a worker and replaces a level written here (and hides a notice, when it is the
+/// design's first verdict or the design changed), and the panel refresh of a solve writes
+/// `can_undo`. Those writes come from worker threads in real time, and a pump
+/// only advances mock time and runs what is queued, so a pump between the writes here and the
+/// press ran such a write whenever its thread had just finished (the run of 2026-12-01: no
+/// "Undo Last Change", while the next step of the piece pressed the cross of the same banner).
+/// So the design settles first, which waits in real time for the verdict, and a control that is
+/// still missing is shown again: a late write is one event, and a control that never comes stays
+/// a finding, which says what decides the two banners at that moment ([`banner_state`]). A press
+/// that needed another showing leaves a note.
+fn press_in_banner(
+    ctx: &mut Ctx<'_>,
+    what: &str,
+    label: &str,
+    kind: &str,
+    show: &dyn Fn(),
+) -> bool {
+    let ui = ctx.app.ui().clone_strong();
+    let pressed_at = (1..=BANNER_TRIES).find(|_| {
+        settle_design(&ui);
+        show();
+        pump(300);
+        activate(&ctx.app.main_view(), |control| {
+            control.label == label && control.type_name == kind
+        })
+    });
+    if let Some(showing) = pressed_at.filter(|&showing| showing > 1) {
+        ctx.report.note(format!(
+            "coverage reach: {what}: {label:?} was pressed at showing {showing} of its banner"
+        ));
+    }
+    let detail = if pressed_at.is_some() {
+        String::new()
+    } else {
+        format!(
+            "{what}: no enabled {kind} labelled {label:?} is showing ({})",
+            banner_state(ctx.app)
+        )
+    };
+    ctx.expect(pressed_at.is_some(), "coverage-reach", detail)
+}
+
+/// What decides the two banners of the design viewport, in words for a finding.
+///
+/// The notice shows while `vanish_notice_shown` holds and the problem banner does not show. The
+/// problem banner shows for a failed solve or a Problem verdict (level 2) that is not out of
+/// date, unless its cross hid it or a solve runs. Neither shows while the picture is not the
+/// editor's design, view owner 1 (`ui/components/solid_viewport/vanish_notice.slint`,
+/// `problem_banner.slint`, `banners.slint`).
+fn banner_state(app: &HarnessApp) -> String {
+    let ui = app.ui();
+    let verdict = ui.global::<VerdictModel>();
+    let editor = ui.global::<EditorModel>();
+    format!(
+        "notice shown {}, verdict level {}, out of date {}, problem banner hidden {}, \
+         solve state {:?}, solve running {}, can undo {}, editor enabled {}, view owner {}",
+        verdict.get_vanish_notice_shown(),
+        verdict.get_level(),
+        verdict.get_stale(),
+        verdict.get_problem_banner_hidden(),
+        editor.get_solve_state(),
+        editor.get_solve_running(),
+        editor.get_can_undo(),
+        editor.get_enabled(),
+        ui.global::<ViewportModel>().get_view_owner(),
+    )
+}
+
 /// The design viewport's two banners over an edited design (their Undo buttons need an edit to take
-/// back): the vanished-facet notice, then the problem banner, each shown by the properties the
-/// verdict presenter writes.
+/// back): the vanished-facet notice, then the problem banner, each with its Undo and its cross
+/// and each shown by the properties the verdict presenter writes ([`press_in_banner`]).
 fn edit_banners(ctx: &mut Ctx<'_>) {
     let what = "design viewport banners";
     if !launch(ctx, Base::Edited, what) {
@@ -1131,44 +1206,70 @@ fn edit_banners(ctx: &mut Ctx<'_>) {
     let editor = ui.global::<EditorModel>();
     let verdict = ui.global::<VerdictModel>();
     edit_tab(ctx.app);
-    let _ = wait_until(Duration::from_secs(10), || !editor.get_solve_running());
-    pump(400);
-    verdict.set_vanish_notice_text("This cut away Pavilion Main.".into());
-    verdict.set_vanish_notice_tier(0);
-    verdict.set_vanish_notice_tier_label("Pavilion Main".into());
-    verdict.set_vanish_notice_shown(true);
-    editor.set_can_undo(true);
-    pump(300);
-    press_kind(ctx, what, "Undo", "KitButton");
+    // The problem banner has the slot before the notice (`VanishNoticeState.shown`), and it
+    // shows for a design with a Problem once the verdict has landed, which every showing waits
+    // for. So a showing of the notice closes that banner with its own cross first, which the app
+    // remembers for the problem it words. In the run of 2026-12-01 15:10 the notice's cross was
+    // not showing in any of three showings; should a control of the notice be missing again,
+    // the finding says what held the notice back.
+    let show_notice = || {
+        verdict.invoke_problem_banner_dismiss();
+        verdict.set_vanish_notice_text("This cut away Pavilion Main.".into());
+        verdict.set_vanish_notice_tier(0);
+        verdict.set_vanish_notice_tier_label("Pavilion Main".into());
+        verdict.set_vanish_notice_shown(true);
+        editor.set_can_undo(true);
+    };
+    press_in_banner(ctx, what, "Undo", "KitButton", &show_notice);
     let _ = wait_until(Duration::from_secs(10), || !editor.get_solve_running());
     pump(400);
     quiet(ctx, "vanished-facet notice, Undo");
 
-    // The problem banner takes the notice's place while the verdict is a Problem. The Undo above
-    // marked the verdict out of date, and an out-of-date verdict does not hold the banner up
-    // (`ProblemBannerState.shown`), so the mark is cleared with the level.
-    verdict.set_vanish_notice_shown(false);
-    verdict.set_level(2);
-    verdict.set_stale(false);
-    editor.set_can_undo(true);
-    pump(300);
-    press_kind(ctx, what, "Undo Last Change", "KitButton");
+    // The notice's cross hides it. The click-through state of the notice lists its controls
+    // once, and in the run of 2026-12-01 12:42 it listed them without the notice, so nothing
+    // pressed the cross. Here a cross that is not showing is a finding that says so.
+    if press_in_banner(ctx, what, "Dismiss", "KitIconButton", &show_notice) {
+        pump(300);
+        let _ = ctx.expect(
+            !verdict.get_vanish_notice_shown(),
+            "coverage-reach",
+            "vanished-facet notice: its cross did not hide it",
+        );
+    }
+    quiet(ctx, "vanished-facet notice, Dismiss");
+
+    // The problem banner takes the notice's place while the verdict is a Problem. An out-of-date
+    // verdict does not hold the banner up (`ProblemBannerState.shown`), so the mark is cleared
+    // with the level, and the cross of an earlier press is taken back (the notice's showings
+    // pressed it). The app still remembers that cross and hides the banner again with its next
+    // verdict; a showing that loses the banner that way is shown again.
+    let show_problem = || {
+        verdict.set_vanish_notice_shown(false);
+        verdict.set_problem_banner_hidden(false);
+        verdict.set_level(2);
+        verdict.set_stale(false);
+        editor.set_can_undo(true);
+    };
+    press_in_banner(ctx, what, "Undo Last Change", "KitButton", &show_problem);
     let _ = wait_until(Duration::from_secs(10), || !editor.get_solve_running());
     pump(400);
     quiet(ctx, "problem banner, Undo Last Change");
 
-    // The banner's cross hides it. The Undo marked the verdict out of date again.
-    verdict.set_problem_banner_hidden(false);
-    verdict.set_level(2);
-    verdict.set_stale(false);
-    pump(300);
-    press_kind(ctx, what, "Hide This Message", "KitIconButton");
-    pump(300);
-    let _ = ctx.expect(
-        verdict.get_problem_banner_hidden(),
-        "coverage-reach",
-        "problem banner: its cross did not hide it",
-    );
+    // The banner's cross hides it.
+    if press_in_banner(
+        ctx,
+        what,
+        "Hide This Message",
+        "KitIconButton",
+        &show_problem,
+    ) {
+        pump(300);
+        let _ = ctx.expect(
+            verdict.get_problem_banner_hidden(),
+            "coverage-reach",
+            "problem banner: its cross did not hide it",
+        );
+    }
     quiet(ctx, "problem banner, Hide This Message");
     ctx.check_health("Design viewport banners");
 }

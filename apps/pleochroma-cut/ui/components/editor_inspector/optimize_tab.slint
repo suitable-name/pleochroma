@@ -11,10 +11,12 @@ import { TipButton } from "../compact_controls.slint";
 import { AdvancedNote } from "../advanced_note.slint";
 import { TuneModel } from "../../models/tune.slint";
 import { TuneTab } from "tune_tab.slint";
+import { PathsModel } from "../../models/paths.slint";
+import { PathsView } from "paths_view.slint";
 import { FormRowMetrics } from "form_row.slint";
 import { WrapNote } from "wrap_note.slint";
 import { ColumnHead, CandidateRowView } from "candidate_row.slint";
-import { KitSection, KitSegmentBar, KitSegment, KitIcon, KitIcons, KitCard } from "../kit/kit.slint";
+import { KitSection, KitSegmentBar, KitSegment, KitIcon, KitIcons, KitCard, KitButton } from "../kit/kit.slint";
 import { R3Tile, R3Wide, R3Link } from "../kit/r3c.slint";
 
 // A tick box with a label that wraps and can be clicked, for the long option texts of this tab (a
@@ -123,6 +125,10 @@ export component OptimizeTab inherits VerticalLayout {
     // Mirror of the Preview checkbox state that `EditorInspector` owns.
     in-out property <bool> optimize_preview_checked: false;
 
+    // Custom's "Lively" weight (objective points per unit of severity), 0 = no pattern term.
+    // Mirrored two-way by `EditorInspector` to `EditorModel.optimize_weight_lively`.
+    in-out property <float> lively_weight: 0.0;
+
     property <bool> advanced: GuideModel.shows_advanced();
     // Whether a control the Simple interface hides holds a value that is not its default.
     property <bool> hidden_in_use: !root.advanced && OptimizeModel.settings_in_use(
@@ -188,9 +194,12 @@ export component OptimizeTab inherits VerticalLayout {
     // rows, which spreads the sections apart and stretches the Optimize button.
     alignment: start;
 
-    // --- Search | Tune ---
+    // --- Search | Tune | Paths ---
     // Search is the tab as it always was; Tune is its own view (`tune_tab.slint`, state in
-    // `models/tune.slint`). Tune is Advanced: the Simple interface shows Search alone.
+    // `models/tune.slint`); Paths is Design Paths' view (`paths_view.slint`, state in
+    // `models/paths.slint`). Tune and Paths are Advanced: the Simple interface shows Search alone,
+    // and reaches Paths by the button "Explore Paths…" under the Optimize button. While Paths is
+    // showing, neither of the other two views is (`PathsModel.active` wins).
     if root.advanced: HorizontalLayout {
         KitSegmentBar {
             width: mode_row.preferred-width + 4px;
@@ -201,9 +210,10 @@ export component OptimizeTab inherits VerticalLayout {
                 KitSegment {
                     text: "Search";
                     hint: "Let Optimize search for better angles and rank the candidates.";
-                    on: !TuneModel.active;
+                    on: !TuneModel.active && !PathsModel.active;
                     enabled: root.unlocked;
                     picked => {
+                        PathsModel.active = false;
                         TuneModel.active = false;
                         TuneModel.mode_changed();
                     }
@@ -211,21 +221,39 @@ export component OptimizeTab inherits VerticalLayout {
                 KitSegment {
                     text: "Tune";
                     hint: "Take the tiers one at a time and set their\nangles by hand, with a small sweep of each.";
-                    on: TuneModel.active;
+                    on: TuneModel.active && !PathsModel.active;
                     enabled: root.unlocked;
                     picked => {
+                        PathsModel.active = false;
                         TuneModel.active = true;
                         TuneModel.mode_changed();
+                    }
+                }
+                KitSegment {
+                    text: "Paths";
+                    hint: "Look for ways forward that Optimize cannot take: add, remove or\nmerge tiers, and see each way as a card.";
+                    on: PathsModel.active;
+                    enabled: root.unlocked;
+                    picked => {
+                        PathsModel.active = true;
+                        PathsModel.mode_changed();
+                    }
+                    // The guide's Explore Paths lesson outlines this segment.
+                    if GuideModel.highlight_target == "paths_mode": Rectangle {
+                        border-width: 2px;
+                        border-color: Theme.accent-cyan;
+                        border-radius: 7px;
                     }
                 }
             }
         }
         Rectangle { horizontal-stretch: 1; }
     }
-    if TuneModel.active && root.advanced: TuneTab {
+    if PathsModel.active: PathsView { }
+    if TuneModel.active && root.advanced && !PathsModel.active: TuneTab {
         unlocked: root.unlocked;
     }
-    if !TuneModel.active || !root.advanced: VerticalLayout {
+    if (!TuneModel.active || !root.advanced) && !PathsModel.active: VerticalLayout {
     spacing: 10px;
     alignment: start;
 
@@ -246,7 +274,7 @@ export component OptimizeTab inherits VerticalLayout {
             text: label;
             on: OptimizeModel.preset_index == i;
             enabled: root.unlocked;
-            hint: OptimizeModel.preset_index == i ? OptimizeModel.preset_description : "";
+            hint: OptimizeModel.preset_index == i ? (label == "Lively" ? "Keeps the center from going flat or mirroring the viewer. Slower: each try also rocks the stone." : OptimizeModel.preset_description) : "";
             picked => {
                 OptimizeModel.preset_index = i;
                 OptimizeModel.preset_changed(i);
@@ -328,6 +356,32 @@ export component OptimizeTab inherits VerticalLayout {
                 maximum: 3.0;
                 accessible-label: "Tone Weight";
                 value <=> EditorModel.optimize_weight_tone;
+            }
+        }
+        // The pattern term of Optimize (Design Paths): 0 leaves it out, which is no term at all.
+        // The editor inspector binds `lively_weight` two-way to `EditorModel.optimize_weight_lively`.
+        Rectangle {
+            height: lively_weight_lbl.preferred-height;
+            Tooltip { text: @markdown("How much a lively center counts: the mean severity of the viewer's reflection, the one-note center, the static center and weak sparkle, rated under the grading tray. `0` leaves it out."); }
+            lively_weight_lbl := Text {
+                text: "Lively: " + Math.round(root.lively_weight * 10) / 10;
+                font-size: 10px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
+                accessible-role: AccessibleRole.text;
+            }
+        }
+        Rectangle {
+            height: max(lively_slider.min-height, 24px);
+            Tooltip { text: @markdown("Lively weight, from 0 to 30. Drag, or click it and use the arrow keys."); }
+            lively_slider := Slider {
+                width: parent.width;
+                height: parent.height;
+                enabled: root.unlocked;
+                minimum: 0.0;
+                maximum: 30.0;
+                accessible-label: "Lively Weight";
+                value <=> root.lively_weight;
             }
         }
     }
@@ -616,6 +670,21 @@ export component OptimizeTab inherits VerticalLayout {
         }
     }
 
+    // --- Explore Paths… (Simple; Advanced has the segment above) ---
+    // Opens the Paths view, which then starts with its own "‹ Back to Optimize".
+    if !root.advanced: HorizontalLayout {
+        alignment: start;
+        KitButton {
+            text: "Explore Paths…";
+            hint: "Tries structural changes the Optimize search cannot make, and keeps the ones that can be cut.";
+            enabled: root.unlocked;
+            clicked => {
+                PathsModel.active = true;
+                PathsModel.mode_changed();
+            }
+        }
+    }
+
     // --- Results: the starting stone and the ranked candidates ---
     if OptimizeModel.has_results && !EditorModel.optimize_running: VerticalLayout {
         spacing: 6px;
@@ -757,6 +826,12 @@ export component OptimizeTab inherits VerticalLayout {
                         accessible-role: AccessibleRole.text;
                     }
                 }
+                // Says how the pattern rows at the end of the table are rated; empty while
+                // they are not shown (they wait for the measurement).
+                if OptimizeModel.result_note != "": WrapNote {
+                    text: OptimizeModel.result_note;
+                    font_size: 9px;
+                }
             }
             // Which tiers the picked candidate would change, and by how much.
             if EditorModel.optimize_change_rows.length > 0: VerticalLayout {
@@ -782,6 +857,31 @@ export component OptimizeTab inherits VerticalLayout {
         WrapNote {
             text: "Windowing (Wind.), tilt brilliance (Bril., all tilts to " + TiltWindows.scored + "), extinction (Ext.) and yield loss as percentages. ▲ green beats the starting stone, ▼ red is worse. Tone is the face-up lightness L* with its predicted color. Click a card to preview it.";
             font_size: 10px;
+        }
+        // --- The offer after a run that found nothing or little: opens Paths, never by itself ---
+        if OptimizeModel.paths_offer != "" && !OptimizeModel.results_stale: Rectangle {
+            background: Theme.bg-input;
+            border-radius: Theme.radius-sm;
+            border-width: 1px;
+            border-color: Theme.accent-emerald;
+            VerticalLayout {
+                padding: 6px;
+                spacing: 4px;
+                WrapNote {
+                    text: OptimizeModel.paths_offer;
+                    font_size: 10px;
+                    ink: Theme.accent-emerald;
+                }
+                HorizontalLayout {
+                    R3Link {
+                        text: "Explore Paths";
+                        hint: "Tries structural changes the Optimize search cannot make, and keeps the ones that can be cut.";
+                        enabled: root.unlocked;
+                        clicked => { OptimizeModel.explore_paths_clicked(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                }
+            }
         }
     }
     } // The Search view.

@@ -80,7 +80,7 @@ pub(super) fn start_remote_render(
     // A material that does not resolve makes the capture fail, so the wrong stone is never
     // sent to a worker. The render loop shows the refusal; here the dispatch is skipped and
     // the next settle retries.
-    let Ok(snapshot) = SceneSnapshot::capture(render_ctx) else {
+    let Ok(snapshot) = SceneSnapshot::capture_live(render_ctx) else {
         return;
     };
     let scene = scene_state_from_snapshot(&snapshot, width, height);

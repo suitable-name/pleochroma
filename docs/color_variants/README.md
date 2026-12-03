@@ -36,6 +36,7 @@ pleochroism.
 | `fit_records/garnet_peridot_zircon_benitoite_tanzanite.md` | `garnet_peridot_zircon_benitoite_tanzanite.toml` |
 | `fit_records/quartz_diamond_opal_synthetics_glass.md` | `quartz_diamond_opal_synthetics_glass.toml` |
 | `fit_records/diamond.md` | `diamond.toml` |
+| `../chromophores/calibration-records.md#nanosital` | `nanosital.toml` |
 
 ## The data files
 

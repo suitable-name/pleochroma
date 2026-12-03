@@ -15,7 +15,9 @@
 //! Every request carries the view generation it was issued at; a worker checks the
 //! shared `latest` generation before (and, for the tracer, between) the expensive
 //! steps and skips work that is already stale, and the UI thread checks again on
-//! delivery (`super::session::FrameBook`). Finished pixels travel back as
+//! delivery (`super::session::FrameBook`: a solid pair newer than the one on screen
+//! still lands during a drag, a traced pair only for the current view). Finished
+//! pixels travel back as
 //! `SharedPixelBuffer`s (`Send`, unlike `slint::Image`) through the `post` function
 //! the wiring supplies, which hops onto the event loop.
 //!

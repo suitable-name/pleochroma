@@ -7,6 +7,9 @@ use pleochroma_editor::guide::TierEntry;
 use slint::{ComponentHandle, Model};
 use std::time::Duration;
 
+/// How long the Pick rings must stay where they are before the route aims at one.
+const RINGS_STILL: Duration = Duration::from_millis(400);
+
 impl Film<'_> {
     /// Changes the Quick Add Table's scale in the Tier form, then adds a real Pavilion ring.
     #[expect(clippy::too_many_lines, reason = "one filmed route step by step")]
@@ -121,6 +124,7 @@ impl Film<'_> {
     /// Cuts `tier` to a corner of the stone as a learner does: the row is picked, Pick in View is
     /// clicked in the Meet Point row of the Tier form, and the first ringed corner of the
     /// picture is clicked.
+    #[expect(clippy::too_many_lines, reason = "one filmed route step by step")]
     pub(crate) fn film_pick_meet_corner(&mut self, tier: &str) -> Result<(), String> {
         let editor = self.ui.global::<EditorModel>();
         let manipulate = self.ui.global::<ManipulateModel>();
@@ -146,39 +150,70 @@ impl Film<'_> {
             return Err("pick mode shows no corner ring the tier can be cut to".into());
         }
         self.hold(pacing::RESULT_HOLD)?;
-        let viewport = self.viewport()?;
-        let obstructions = targets::viewport_obstructions(&self.view());
-        let (index, label, x, y) = manipulate
-            .get_pick_rings()
-            .iter()
-            .enumerate()
-            .filter(|(_, ring)| ring.kind == 0)
-            .map(|(index, ring)| {
-                let label = if ring.sub.is_empty() {
-                    ring.label.to_string()
-                } else {
-                    format!("{}. {}", ring.label, ring.sub)
-                };
-                (index, label, viewport.x + ring.x, viewport.y + ring.y)
-            })
-            .find(|&(_, _, x, y)| {
-                x > viewport.x + 8.0
-                    && x < viewport.x + viewport.w - 8.0
-                    && y > viewport.y + 8.0
-                    && y < viewport.y + viewport.h - 8.0
-                    && !obstructions.iter().any(|spot| {
-                        x >= spot.x && x <= spot.x + spot.w && y >= spot.y && y <= spot.y + spot.h
-                    })
-            })
-            .ok_or("every corner ring the tier can be cut to is covered or off the picture")?;
-        let lit = i32::try_from(index).unwrap_or(-1);
-        self.pointer(x, y)?;
-        if !pacing::wait_real(pacing::START_TIMEOUT, || manipulate.get_pick_lit() == lit) {
-            return Err(format!(
-                "hovering the corner ring {label:?} at ({x:.0}, {y:.0}) did not light it (lit ring {}, wanted {lit})",
-                manipulate.get_pick_lit()
-            ));
-        }
+        // The first rings can come from a frame of the finished stone; the frame of the stone
+        // before the tier lands a moment later and moves them. A ring that moves away from a
+        // still pointer is never lit (only a pointer move lights one), so the route waits for
+        // the rings to stop moving and aims again when they move after all.
+        let ring_places = || {
+            manipulate
+                .get_pick_rings()
+                .iter()
+                .map(|ring| (ring.x, ring.y, ring.kind))
+                .collect::<Vec<_>>()
+        };
+        let mut attempt = 0;
+        let (label, x, y) = loop {
+            attempt += 1;
+            for _ in 0..20 {
+                let before = ring_places();
+                if !pacing::wait_real(RINGS_STILL, || ring_places() != before) {
+                    break;
+                }
+            }
+            let viewport = self.viewport()?;
+            let obstructions = targets::viewport_obstructions(&self.view());
+            let (index, label, x, y) = manipulate
+                .get_pick_rings()
+                .iter()
+                .enumerate()
+                .filter(|(_, ring)| ring.kind == 0)
+                .map(|(index, ring)| {
+                    let label = if ring.sub.is_empty() {
+                        ring.label.to_string()
+                    } else {
+                        format!("{}. {}", ring.label, ring.sub)
+                    };
+                    (index, label, viewport.x + ring.x, viewport.y + ring.y)
+                })
+                .find(|&(_, _, x, y)| {
+                    x > viewport.x + 8.0
+                        && x < viewport.x + viewport.w - 8.0
+                        && y > viewport.y + 8.0
+                        && y < viewport.y + viewport.h - 8.0
+                        && !obstructions.iter().any(|spot| {
+                            x >= spot.x
+                                && x <= spot.x + spot.w
+                                && y >= spot.y
+                                && y <= spot.y + spot.h
+                        })
+                })
+                .ok_or("every corner ring the tier can be cut to is covered or off the picture")?;
+            let lit = i32::try_from(index).unwrap_or(-1);
+            let aimed_at = ring_places();
+            self.pointer(x, y)?;
+            if pacing::wait_real(pacing::START_TIMEOUT, || {
+                manipulate.get_pick_lit() == lit || ring_places() != aimed_at
+            }) && manipulate.get_pick_lit() == lit
+            {
+                break (label, x, y);
+            }
+            if attempt >= 3 || ring_places() == aimed_at {
+                return Err(format!(
+                    "hovering the corner ring {label:?} at ({x:.0}, {y:.0}) did not light it (lit ring {}, wanted {lit}, attempt {attempt})",
+                    manipulate.get_pick_lit()
+                ));
+            }
+        };
         crate::support::app::pump(60);
         if targets::run_label(&self.view(), &label).is_none() {
             return Err(format!(

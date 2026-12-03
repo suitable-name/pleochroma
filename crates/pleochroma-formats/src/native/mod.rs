@@ -12,6 +12,11 @@
 //!   notes, and a constraint that pins a tier's mast to a scale reference has no field.
 //!   Reimporting `.asc` re-derives every constraint from geometry and silently drops a
 //!   deliberate "meet an existing facet" or "meet a named facet" choice.
+//! - A tier's authoring target: a depth, girdle thickness or table width in millimeters, a
+//!   girdle thickness or table width as a share of the stone's width
+//!   (`target = { kind = "girdle_thickness_ratio", ratio = 0.02 }`), or a center point
+//!   (`target = { kind = "center_point" }`). A file that holds a share or a center point is
+//!   written as version 6, so that an older build refuses it instead of dropping the target.
 //! - Which of a tier's symmetry-generated facets are exempt from group propagation.
 //! - A real-world millimeter binding for the design's girdle diameter -- `.asc` is
 //!   unitless.

@@ -45,6 +45,10 @@ fn the_imitation_and_utilisation_fields_default_in_old_files() {
     assert_eq!(point.action_loss, 0.0);
     assert_eq!(point.action_samples, 0);
     assert_eq!(point.gain_loss, 0.0);
+    assert_eq!(point.zero_loss, 0.0);
+    assert_eq!(point.zero_sens, 0.0);
+    assert_eq!(point.zero_action, 0.0);
+    assert_eq!(point.zero_gain, 0.0);
     assert!(point.train_cosine.is_none());
     assert_eq!(point.labelled_samples, 0);
     assert_eq!(point.labels_this_round, 0);
@@ -121,6 +125,10 @@ fn the_imitation_and_utilisation_fields_round_trip() {
     point.action_loss = 0.125;
     point.action_samples = 128;
     point.gain_loss = 0.25;
+    point.zero_loss = 1.25;
+    point.zero_sens = 1.0;
+    point.zero_action = 0.125;
+    point.zero_gain = 0.125;
     point.labelled_samples = 4096;
     point.labels_this_round = 512;
     point.oracle_gain_mean = Some(1.5);
@@ -139,6 +147,10 @@ fn the_imitation_and_utilisation_fields_round_trip() {
     assert_eq!(back.action_loss, 0.125);
     assert_eq!(back.action_samples, 128);
     assert_eq!(back.gain_loss, 0.25);
+    assert_eq!(back.zero_loss, 1.25);
+    assert_eq!(back.zero_sens, 1.0);
+    assert_eq!(back.zero_action, 0.125);
+    assert_eq!(back.zero_gain, 0.125);
     assert_eq!(back.labelled_samples, 4096);
     assert_eq!(back.labels_this_round, 512);
     assert_eq!(back.oracle_gain_mean, Some(1.5));

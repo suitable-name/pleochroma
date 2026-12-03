@@ -1,6 +1,40 @@
 use super::*;
 
 #[test]
+fn the_zero_baseline_reports_the_hand_computed_zero_prediction_losses() {
+    // One sample: one labelled component (target 0.8), one verified move of tanh(0.5) plus a
+    // stationary coordinate, and one gain (0.3). The zero prediction reports these figures
+    // through the SAME loss functions as a trained model, so they must equal the hand
+    // computation: sens_mse = 0.8^2, action = half of the moving Huber (the stationary half is
+    // zero), direction = tanh(0.5)^2 (bounded at norm 1), gain = 0.5 * 0.3^2.
+    let labels = LabelTensors {
+        sens_target: cube(vec![0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1, 1, N_COMPONENTS]),
+        sens_mask: cube(vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1, 1, N_COMPONENTS]),
+        action_target: matrix(vec![0.5_f32.tanh(), 0.0], 1, 2),
+        action_mask: matrix(vec![1.0, 1.0], 1, 2),
+        gain_target: matrix(vec![0.3], 1, 1),
+        gain_mask: matrix(vec![1.0], 1, 1),
+        rejected: matrix(vec![0.0], 1, 1),
+    };
+    let config = ImitationConfig::default();
+    let zero = zero_baseline_terms(&labels, &config);
+    let tanh_half = 0.5_f32.tanh();
+    let moving = 0.5 * tanh_half * tanh_half; // Huber below the knee is half the square
+    let action = 0.5 * moving; // one moving and one stationary coordinate split equally
+    let direction = tanh_half * tanh_half; // ||y||^2 / max(1, ||y||^2) at a zero prediction
+    assert_close(&[host_scalar(zero.sens_mse).unwrap()], &[0.64], 1e-5);
+    assert_close(&[host_scalar(zero.action_loss).unwrap()], &[action], 1e-5);
+    assert_close(&[host_scalar(zero.gain_loss).unwrap()], &[0.045], 1e-5);
+    // The total composes the optimized per-sample sensitivity Huber (0.5 * 0.64), the bounded
+    // direction, the balanced action and the gain under the default coefficients.
+    let total = 0.5 * 0.64
+        + config.cosine_coeff * direction
+        + config.action_coeff * action
+        + config.gain_coeff * 0.045;
+    assert_close(&[host_scalar(zero.total).unwrap()], &[total], 1e-4);
+}
+
+#[test]
 fn sensitivity_mse_is_the_masked_mean_over_labelled_entries() {
     let mut hat_values = vec![1.0; 2 * N_COMPONENTS];
     hat_values[N_COMPONENTS + 2] = 7.0;

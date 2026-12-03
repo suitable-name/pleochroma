@@ -96,7 +96,7 @@ fn config(cfg: &RunConfig) -> Value {
 }
 
 pub(super) fn corpus(records: &[DbDesignRecord], split: &DatasetSplit) -> Value {
-    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    let mut hash = crate::hash::FNV1A64_BASIS;
     for record in records {
         let id = record.id.to_le_bytes();
         for data in [
@@ -106,7 +106,7 @@ pub(super) fn corpus(records: &[DbDesignRecord], split: &DatasetSplit) -> Value 
             &record.asc_bytes,
         ] {
             for byte in (data.len() as u64).to_le_bytes().iter().chain(data) {
-                hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3);
+                hash = crate::hash::fnv1a64_round(hash, *byte);
             }
         }
     }

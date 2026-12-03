@@ -10,8 +10,8 @@
 //! - [`push`]: copies a session and a `MaterialDetail` into `MaterialReferenceModel`.
 //! - [`designs`]: the details page's list "Designs that work here", from the vault's stored
 //!   RI ranges.
-//! - [`actions`]: Preview As, Duplicate as Custom and Use for Design, through the app's
-//!   existing paths.
+//! - [`actions`]: Preview As, Edit Material, Duplicate as Custom and Use for Design, through the
+//!   app's existing paths.
 //! - This file: creating, showing and focusing the window, and the callbacks between the
 //!   window's global and the session. The rows and the details come from
 //!   `pleochroma_editor::material_reference`, the one view model the web, Android and CLI
@@ -124,6 +124,7 @@ pub(in crate::gui) fn release_window_state() {
     designs::release();
 }
 
+pub(in crate::gui) use actions::push_built_in_simple_optics;
 pub(in crate::gui) use designs::set_database as set_designs_database;
 
 /// Refills the details page's list "Designs that work here" after ranges were stored (the
@@ -168,6 +169,16 @@ fn custom_materials(deps: &Deps) -> CustomMaterials {
         specific_gravity: (*ctx.custom_material_specific_gravity).clone(),
         gem_data: (*ctx.custom_material_gem_data).clone(),
     }
+}
+
+/// The stored spelling of the user's own material `name`, `None` for any other material.
+fn custom_name_of(deps: &Deps, name: &str) -> Option<String> {
+    let name = name.trim();
+    RenderContext::lock(&deps.render_ctx)
+        .custom_materials
+        .iter()
+        .find(|material| material.name.eq_ignore_ascii_case(name))
+        .map(|material| material.name.clone())
 }
 
 /// The table rows of every built-in and custom material.
@@ -448,7 +459,18 @@ fn register_detail_callbacks(model: &MaterialReferenceModel<'_>) {
     });
     model.on_preview_as(|name| with_host(|_, ui| actions::preview_as(ui, name.as_str())));
     model.on_duplicate_as_custom(|name| {
-        with_host(|_, ui| actions::duplicate_as_custom(ui, name.as_str()));
+        let Some(deps) = deps() else {
+            return;
+        };
+        let custom = custom_name_of(&deps, name.as_str());
+        with_host(|_, ui| actions::duplicate_as_custom(ui, name.as_str(), custom.as_deref()));
+    });
+    model.on_edit_material(|name| {
+        let Some(deps) = deps() else {
+            return;
+        };
+        let custom = custom_name_of(&deps, name.as_str());
+        with_host(|_, ui| actions::edit_material(ui, custom.as_deref()));
     });
     model.on_variant_selected(|index| {
         with_host(|host, ui| {

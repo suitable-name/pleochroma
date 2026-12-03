@@ -423,9 +423,10 @@ impl Film<'_> {
         self.inspector_form_control(label, uiprobe::AccessibleRole::TextInput)
     }
 
-    /// Reveals a control inside the Inspector's scrolling form. Pinned commit buttons
-    /// are outside this area and must be targeted separately. Both scroll boundaries
-    /// matter: an accessible child can have window coordinates while clipped by either.
+    /// Reveals a control inside the Inspector's scrolling form, wheeling only when it is not
+    /// fully in view. Pinned commit buttons are outside this area and must be targeted
+    /// separately. Both scroll boundaries matter: an accessible child can have window
+    /// coordinates while clipped by either.
     #[expect(
         clippy::too_many_lines,
         reason = "one scroll-and-reveal loop step by step"
@@ -453,7 +454,10 @@ impl Film<'_> {
         {
             return Ok(None);
         }
-        self.scroll_inspector(3000.0)?;
+        // The control is looked for where the form stands first: the cursor goes to the scroll
+        // bar only when the control is not in view, as a learner reaches for it only then. A
+        // control the form does not list at all yet is searched from the top down, once.
+        let mut from_top = false;
         let mut saw_control = false;
         let mut last_y: Option<f32> = None;
         for _ in 0..32 {
@@ -590,6 +594,10 @@ impl Film<'_> {
                     self.scroll_inspector(-delta)?;
                     continue;
                 }
+            } else if !from_top {
+                from_top = true;
+                self.scroll_inspector(3000.0)?;
+                continue;
             }
             // The control may not enter the accessibility tree until it approaches the
             // viewport. Advance by a bounded fraction of the freshly measured viewport.

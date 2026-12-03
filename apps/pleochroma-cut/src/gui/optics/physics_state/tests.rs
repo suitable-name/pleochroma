@@ -403,24 +403,91 @@ fn an_older_data_version_shows_the_badge_and_updating_is_explicit() {
     assert!(s.undo(), "the update is undoable");
 }
 
+/// The sum of the share units of the state's recipe.
+fn share_total(s: &PhysicsState) -> f64 {
+    let host = cat().host(&s.host_id).expect("host");
+    share_units(host, s.recipe().expect("recipe"))
+        .iter()
+        .map(|(_, u)| u)
+        .sum()
+}
+
+/// The recipe's amount of `id` in the item's own unit.
+fn amount_of(s: &PhysicsState, id: &str) -> f64 {
+    s.recipe().expect("recipe").amount(id)
+}
+
 #[test]
 fn fractions_keep_their_sum_when_one_is_dragged() {
     let mut s = ruby_state();
-    let ids: Vec<String> = cat()
-        .selectable_elements(&s.host_id)
-        .into_iter()
-        .take(3)
-        .collect();
-    for id in &ids {
-        assert!(s.add_item(id, cat()));
+    // Three elements with room above their typical amounts. The first three of the host's list
+    // are no such choice any more: Be holds 50 ppma at most (the next test).
+    for id in ["Cr", "Fe", "V"] {
+        assert!(s.add_item(id, cat()), "{id}");
     }
-    let first = ids[0].clone();
-    s.set_fraction(&first, 0.7, cat());
+    let before = share_total(&s);
+    s.set_fraction("Cr", 0.7, cat());
     let view = s.view(cat());
     let total: f64 = view.rows.iter().map(|r| r.fraction).sum();
     assert!((total - 1.0).abs() < 1e-6, "{total}");
-    let row = view.rows.iter().find(|r| r.id == first).expect("row");
+    let row = view.rows.iter().find(|r| r.id == "Cr").expect("row");
     assert!((row.fraction - 0.7).abs() < 0.02, "{}", row.fraction);
+    // The others filled the rest: the total amount did not move.
+    let after = share_total(&s);
+    assert!((after / before - 1.0).abs() < 1e-9, "{before} -> {after}");
+}
+
+/// A share stops at the item's largest amount and the total stays where it was. Beryllium holds
+/// 50 ppma at most, far below 70 % of a recipe with chromium at its typical amount (1342 ppma):
+/// the share stops at 3.5 %. Before, Be went to its 50 ppma while the others still shrank to
+/// 30 % of the old total, which left 484 of 1447 ppma and a share of 10 %.
+#[test]
+fn a_dragged_share_stops_at_the_largest_amount_and_keeps_the_total() {
+    let mut s = ruby_state();
+    for id in ["Be", "Co", "Cr"] {
+        assert!(s.add_item(id, cat()), "{id}");
+    }
+    let before = share_total(&s);
+    let others_before = amount_of(&s, "Co") / amount_of(&s, "Cr");
+    s.set_fraction("Be", 0.7, cat());
+    let largest = s.max_for("Be", cat());
+    let be = amount_of(&s, "Be");
+    assert!((be / largest - 1.0).abs() < 1e-9, "{be} of {largest}");
+    let view = s.view(cat());
+    let row = view.rows.iter().find(|r| r.id == "Be").expect("row");
+    assert!(row.fraction < 0.1, "{}", row.fraction);
+    let after = share_total(&s);
+    assert!((after / before - 1.0).abs() < 1e-9, "{before} -> {after}");
+    let others_after = amount_of(&s, "Co") / amount_of(&s, "Cr");
+    assert!(
+        (others_after / others_before - 1.0).abs() < 1e-9,
+        "the others keep their proportion: {others_before} -> {others_after}"
+    );
+
+    // On the way down the others fill the rest: Be stays at its largest amount and Co takes
+    // what Be cannot.
+    s.set_fraction("Cr", 0.0, cat());
+    assert!(amount_of(&s, "Cr").abs() < 1e-12, "{}", amount_of(&s, "Cr"));
+    let be = amount_of(&s, "Be");
+    assert!((be / largest - 1.0).abs() < 1e-9, "{be} of {largest}");
+    let after = share_total(&s);
+    assert!((after / before - 1.0).abs() < 1e-9, "{before} -> {after}");
+}
+
+/// The rest goes to the open items in their proportions; one at its cap stays there.
+#[test]
+fn the_rest_is_shared_in_proportion_below_the_caps() {
+    // Nothing is capped: plain proportions, the item of weight 0 gets nothing.
+    assert_eq!(
+        fill_rest(&[1.0, 3.0, 0.0], &[10.0, 10.0, 10.0], 8.0),
+        [2.0, 6.0, 0.0]
+    );
+    // The second item stops at 4, the first takes the other 4.
+    assert_eq!(fill_rest(&[1.0, 3.0], &[10.0, 4.0], 8.0), [4.0, 4.0]);
+    // More than the caps hold: every item at its cap, the surplus is left out.
+    assert_eq!(fill_rest(&[1.0, 1.0], &[1.0, 2.0], 8.0), [1.0, 2.0]);
+    // Nothing to share.
+    assert_eq!(fill_rest(&[1.0, 1.0], &[1.0, 2.0], 0.0), [0.0, 0.0]);
 }
 
 /// A physics state on the catalogue host `host_id`, opened the way the editor opens one.
@@ -820,4 +887,211 @@ fn an_anneal_says_how_it_re_sets_the_charge_states() {
         anneal.conditions
     );
     assert!(anneal.conditions.contains('\u{b0}'));
+}
+
+#[test]
+fn a_solve_job_carries_the_search_budget_of_the_state() {
+    let mut s = ruby_state();
+    assert_eq!(s.pick([200, 30, 60]).max_evals, MAX_EVALS);
+    s.search_evals = usize::MAX;
+    assert_eq!(s.pick([200, 30, 60]).max_evals, usize::MAX);
+    // And the most elements a recipe combines.
+    assert_eq!(s.pick([200, 30, 60]).max_items, DEFAULT_MAX_ITEMS);
+    s.search_max_items = 6;
+    assert_eq!(s.pick([200, 30, 60]).max_items, 6);
+}
+
+#[test]
+fn elements_show_their_full_names_after_the_symbol() {
+    let mut s = ruby_state();
+    assert!(s.add_item("Cr", cat()));
+    let view = s.view(cat());
+    let row = view
+        .rows
+        .iter()
+        .find(|r| r.id == "Cr")
+        .expect("the chromium row");
+    assert_eq!(row.label, "Cr (Chromium)");
+    let label_of = |id: &str| {
+        view.add_options
+            .iter()
+            .find(|o| o.id == id)
+            .map(|o| o.label.clone())
+    };
+    assert_eq!(label_of("Fe").as_deref(), Some("Fe (Iron)"));
+    // Growth chemistry is on for a new corundum recipe: its co-dopants say what they are.
+    assert_eq!(label_of("Mg").as_deref(), Some("Mg (Magnesium, co-dopant)"));
+    assert_eq!(
+        label_of("Cr"),
+        None,
+        "an item of the recipe is not offered again"
+    );
+}
+
+#[test]
+fn the_progress_line_says_where_the_search_is() {
+    let lead = "Solving\u{2026}";
+    let mut seen = ProgressSnapshot {
+        search: 0,
+        with_co_dopant: false,
+        stage_items: 0,
+        stage_done: 0,
+        stage_total: 0,
+        evals: 0,
+        closest_delta_e: None,
+    };
+    assert_eq!(progress_line(lead, &seen, false), "Solving\u{2026}");
+    seen.search = 1;
+    seen.stage_items = 1;
+    seen.stage_done = 4;
+    seen.stage_total = 11;
+    seen.closest_delta_e = Some(12.44);
+    assert_eq!(
+        progress_line(lead, &seen, false),
+        "Solving\u{2026} 1 element: 36 % \u{b7} closest \u{394}E 12.4"
+    );
+    seen.search = 2;
+    seen.stage_items = 3;
+    seen.stage_done = 165;
+    seen.stage_total = 165;
+    assert_eq!(
+        progress_line(lead, &seen, false),
+        "Solving\u{2026} round 2 \u{b7} 3 elements: 100 % \u{b7} closest \u{394}E 12.4"
+    );
+    seen.search = 6;
+    seen.with_co_dopant = true;
+    seen.stage_done = 0;
+    assert_eq!(
+        progress_line(lead, &seen, false),
+        "Solving\u{2026} with a co-dopant \u{b7} 3 elements: 0 % \u{b7} closest \u{394}E 12.4"
+    );
+    // Asked to stop, the line says only that.
+    assert!(progress_line(lead, &seen, true).starts_with("Stopping"));
+}
+
+#[test]
+fn a_running_solve_shows_its_progress_and_can_be_stopped() {
+    let mut s = ruby_state();
+    assert_eq!(s.progress_text(), "");
+    assert!(!s.stop_solve(), "nothing runs");
+    let job = s.pick([200, 30, 60]);
+    assert_eq!(s.progress_text(), "Solving\u{2026}");
+    assert!(s.view(cat()).can_stop);
+    assert!(!job.progress.stop_requested());
+    assert!(s.stop_solve());
+    assert!(job.progress.stop_requested(), "the solver sees it");
+    assert!(!job.cancel.load(Ordering::SeqCst), "a stop is not a cancel");
+    assert!(s.progress_text().starts_with("Stopping"));
+    assert!(!s.view(cat()).can_stop);
+    // The stopped solve's answer is taken like any other, and the readout says what it is.
+    let found = pleochroma_cut_core::material::color::solve_blocking(
+        cat(),
+        &s.host_id,
+        job.target_lab,
+        job.reference_path_mm,
+        &[],
+    );
+    assert!(s.finish_solve(job.generation, found, cat()));
+    assert_eq!(s.progress_text(), "");
+    assert_eq!(s.summary.map(|summary| summary.stopped), Some(true));
+    let text = s.view(cat()).match_text;
+    assert!(text.ends_with("search stopped"), "{text}");
+    // The next pick starts unstopped.
+    let next = s.pick([20, 20, 200]);
+    assert!(!next.progress.stop_requested());
+    assert!(s.view(cat()).can_stop);
+}
+
+#[test]
+fn the_other_recipes_of_a_solve_can_be_chosen() {
+    let mut s = ruby_state();
+    assert_eq!(s.view(cat()).found, [] as [FoundView; 0]);
+    let job = s.pick([200, 30, 60]);
+    let mut result = pleochroma_cut_core::material::color::solve_blocking(
+        cat(),
+        &s.host_id,
+        job.target_lab,
+        job.reference_path_mm,
+        &[],
+    );
+    // One other recipe by hand, whatever the solver listed: vanadium alone.
+    let mut other = ColorRecipe::new(s.host_id.clone(), cat().data_version);
+    other.set_amount("V", 300.0);
+    assert!(!same_items(&other, &result.recipe));
+    result.alternatives = vec![pleochroma::optics::chromophore::Alternative {
+        recipe: other,
+        achieved: result.achieved,
+        delta_e: 9.0,
+        delta_e_a: None,
+        reachable: false,
+    }];
+    assert!(s.finish_solve(job.generation, result, cat()));
+    let view = s.view(cat());
+    assert_eq!(view.found.len(), 2);
+    assert!(view.found[0].current && !view.found[1].current);
+    assert_eq!(view.found[1].label, "V (Vanadium)");
+    assert!(
+        view.found
+            .iter()
+            .all(|f| f.delta_text.starts_with("\u{394}E ")),
+        "{:?}",
+        view.found
+    );
+    // The answer's distance is the readout's.
+    assert!(
+        view.match_text.starts_with(&view.found[0].delta_text),
+        "{}",
+        view.match_text
+    );
+
+    // Choosing the other one is an edit of its own.
+    assert!(s.choose_found(1, cat()));
+    assert!(
+        s.recipe()
+            .is_some_and(|r| r.amount("V") > 0.0 && r.entries.len() == 1)
+    );
+    let view = s.view(cat());
+    assert!(!view.found[0].current && view.found[1].current);
+    assert!(
+        view.match_text.starts_with(&view.found[1].delta_text),
+        "{}",
+        view.match_text
+    );
+    assert!(!s.choose_found(1, cat()), "it is the recipe already");
+    assert!(!s.choose_found(7, cat()), "no such recipe");
+
+    // Undo brings the answer back, and the list stays to choose from again.
+    assert!(s.undo());
+    let view = s.view(cat());
+    assert_eq!(view.found.len(), 2);
+    assert!(view.found[0].current && !view.found[1].current);
+
+    // A recipe changed by hand is none of the list: here it gets growth chemistry.
+    s.set_growth_chemistry(true, cat());
+    assert!(s.recipe().is_some_and(|r| r.fermi.is_some()));
+    let view = s.view(cat());
+    assert_eq!(view.found.len(), 2);
+    assert!(view.found.iter().all(|f| !f.current), "{:?}", view.found);
+
+    // The next pick starts a new list.
+    let _next = s.pick([20, 20, 200]);
+    assert_eq!(s.view(cat()).found, [] as [FoundView; 0]);
+}
+
+#[test]
+fn a_recipe_without_items_is_called_the_pure_host() {
+    let pure = ColorRecipe::new("corundum", cat().data_version);
+    assert_eq!(recipe_label(cat(), &pure), "Pure host");
+    let mut mix = pure;
+    mix.set_amount("Fe", 500.0);
+    mix.set_amount("Cr", 0.3);
+    mix.set_amount("Ti", 0.0);
+    assert_eq!(recipe_label(cat(), &mix), "Cr (Chromium) + Fe (Iron)");
+    assert!(same_items(&mix, &mix.clone()));
+    let mut stronger = mix.clone();
+    stronger.strength = 2.0;
+    assert!(!same_items(&mix, &stronger));
+    let mut longer = mix.clone();
+    longer.reference_path_mm = 9.0;
+    assert!(same_items(&mix, &longer), "the path is not compared");
 }

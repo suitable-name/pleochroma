@@ -206,6 +206,8 @@ impl JobController {
                     ui: ui_weak.clone(),
                     job_id: id,
                     last_progress: None,
+                    #[cfg(feature = "ui-harness")]
+                    cancel: Arc::clone(&cancel),
                 };
                 let outcome = execute_job_catching(&job, &ctx, &cancel, &mut sink);
                 // Always delivered: `execute_job_catching` turns a panic into an outcome.

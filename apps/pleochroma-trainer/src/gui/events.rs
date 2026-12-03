@@ -220,6 +220,9 @@ impl Gui {
                     c.set_db_state(2);
                     c.set_db_error(reason.into());
                     c.set_db_designs_count(0);
+                    c.set_train_designs_count(0);
+                    c.set_val_designs_count(0);
+                    c.set_test_designs_count(0);
                 });
             }
         }

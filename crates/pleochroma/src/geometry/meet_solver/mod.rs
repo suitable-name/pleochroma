@@ -100,9 +100,10 @@
 //!
 //! # Cost envelope
 //!
-//! [`candidates::enumerate_candidate_vertices_cancellable`] tests every well-conditioned
-//! triple of the `P` planes, which is `O(P^3)` per call. Phase 1 avoids paying that per
-//! tier through `phase1_cache`'s incremental candidate set. Phase 3 re-enumerates the
+//! [`candidates::enumerate_candidate_vertices_cancellable`] walks every triple of the `P`
+//! planes (`O(P^3)` of them) and checks each well-conditioned one against every plane, so
+//! a call costs `O(P^4)` in the worst case. The enumeration has no pair prune. Phase 1
+//! avoids paying that per tier through `phase1_cache`'s incremental candidate set. Phase 3 re-enumerates the
 //! whole arrangement from scratch on each sweep, up to [`MAX_REFINE_SWEEPS`] times. This
 //! is deliberate: most tiers move on every sweep, so a persistent cache costs more in
 //! bookkeeping than it saves (see the note in `candidates`).

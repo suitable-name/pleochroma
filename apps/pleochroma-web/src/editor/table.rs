@@ -414,7 +414,12 @@ fn row_data(row: &TierRow, flat_count: usize, multi_selected: bool) -> TierRowDa
         indices: row.indices.as_str().into(),
         indices_full: row.indices_full.as_str().into(),
         constraint_kind: row.constraint_kind,
-        constraint_text: row.constraint_text.as_str().into(),
+        constraint_text: row
+            .constraint_text
+            .strip_suffix('%')
+            .unwrap_or(&row.constraint_text)
+            .into(),
+        constraint_share: row.constraint_text.ends_with('%'),
         mast: row.mast.as_str().into(),
         mast_mm: row.mast_mm.as_str().into(),
         mast_full: row.mast_full.as_str().into(),

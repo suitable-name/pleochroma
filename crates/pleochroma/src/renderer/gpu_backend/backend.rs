@@ -127,6 +127,9 @@ pub struct GpuBackend {
     /// A pool, because concurrent requests interleave their turns and each needs its own
     /// partial sums.
     scratch_pool: Mutex<Vec<Vec<Vec3>>>,
+    /// Resident runs that ended while another render held the renderer. The next lock of the
+    /// renderer frees their buffers ([`Self::lock_renderer`]), so the end of a run never waits.
+    ended_runs: Mutex<Vec<u64>>,
     /// Test seam: the 1-based turn number, counted per request, whose outcome is replaced
     /// by an injected [`GpuFrameError::DeviceLost`] (`0` = never). Clears itself when it fires.
     #[cfg(test)]
@@ -198,6 +201,7 @@ impl GpuBackend {
             recovery: Mutex::new(RecoveryPolicy::new()),
             recovering: AtomicBool::new(false),
             scratch_pool: Mutex::new(Vec::new()),
+            ended_runs: Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_on_turn: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -719,15 +723,48 @@ impl GpuBackend {
 
     /// Locks the renderer for one batch step. A poisoned mutex is never recovered (see
     /// `run_turns`): it marks the backend lost and yields `None`.
+    ///
+    /// Every lock first frees the buffers of the resident runs that ended while the renderer was
+    /// busy ([`Self::defer_resident_release`]).
     fn lock_renderer<'m>(
         &self,
         mutex: &'m Mutex<GpuFrameRenderer>,
     ) -> Option<MutexGuard<'m, GpuFrameRenderer>> {
-        let Ok(guard) = mutex.lock() else {
+        let Ok(mut guard) = mutex.lock() else {
             self.mark_poisoned();
             return None;
         };
+        self.release_ended_runs(&mut guard);
         Some(guard)
+    }
+
+    /// Frees the resident buffers of every run that ended while the renderer was busy.
+    fn release_ended_runs(&self, renderer: &mut GpuFrameRenderer) {
+        let ended = std::mem::take(
+            &mut *self
+                .ended_runs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        for owner in ended {
+            renderer.release_resident(owner);
+        }
+    }
+
+    /// Hands the buffers of the ended resident run `owner` to whoever holds the renderer.
+    ///
+    /// Called when the run could not lock the renderer itself. The holder may have let go since,
+    /// so the lock is tried once more after the run is noted: either it is free and the buffers
+    /// are freed here, or a render holds it and its next lock frees them. A render that does not
+    /// lock again leaves them to the next request on this backend.
+    fn defer_resident_release(&self, mutex: &Mutex<GpuFrameRenderer>, owner: u64) {
+        self.ended_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(owner);
+        if let Ok(mut renderer) = mutex.try_lock() {
+            self.release_ended_runs(&mut renderer);
+        }
     }
 
     /// Locks the renderer for a question that must not wait for a render (a first-time shader

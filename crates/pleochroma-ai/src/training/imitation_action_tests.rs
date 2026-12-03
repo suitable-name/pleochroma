@@ -127,3 +127,23 @@ fn repeated_optimizer_updates_count_action_samples_only_once() {
     assert_eq!(metrics.updates, 3);
     assert_eq!(metrics.action_samples, 3);
 }
+
+#[test]
+fn a_bounded_search_miss_alone_does_not_count_as_a_label() {
+    // A sample whose only label is `oracle_gain == 0.0` (a search miss) teaches nothing: its
+    // mini-batch is skipped without an optimizer step and without touching the weights.
+    let mut fx = Fixture::blank(2, MAX_TIERS);
+    for sample in 0..2 {
+        fx.oracle_gain[sample] = 0.0;
+    }
+    let mut student = trainer(MAX_TIERS, 1);
+    let before = export(&student);
+    let metrics = student
+        .train_imitation_epochs(&fx.batch(), &single_step(2))
+        .unwrap();
+    assert_eq!(metrics.updates, 0);
+    assert_eq!(metrics.labelled_tiers, 0);
+    assert_eq!(metrics.gain_loss, 0.0);
+    assert_eq!(metrics.skipped_minibatches, 0);
+    assert_eq!(export(&student), before);
+}

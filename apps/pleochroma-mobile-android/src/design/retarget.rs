@@ -3,7 +3,7 @@ use super::Shared;
 use crate::{AppWindow, RetargetModel, push::toast};
 use pleochroma_editor::{
     material::design_material_options,
-    optimize_view::{parse_seed, preset_labels},
+    optimize_view::{parse_seed, preset_labels_without_lively},
     retarget::{
         CrownShift, GirdleAllowance,
         search::SearchSettings,
@@ -50,7 +50,8 @@ pub fn wire(window: &AppWindow, shared: &Shared) {
         .global::<RetargetModel>()
         .set_release_ready(super::optimization::RELEASE_READY);
     // Retarget has preset objectives; the separate custom-weight form belongs to Optimize.
-    let labels = preset_labels();
+    // The presets only: neither "Lively" nor "Custom" (the list without Lively ends in Custom).
+    let labels = preset_labels_without_lively();
     window
         .global::<RetargetModel>()
         .set_presets(ModelRc::new(VecModel::from(

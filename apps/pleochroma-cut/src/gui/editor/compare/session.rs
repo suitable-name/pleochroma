@@ -542,23 +542,31 @@ pub(super) enum FrameKind {
 }
 
 /// Request-generation bookkeeping: every view change (pose, size, renderer) bumps
-/// the generation, every render request carries the generation it was issued at,
-/// and a finished frame is shown only when it still describes the current view.
+/// the generation, and every render request carries the generation it was issued at.
 ///
-/// Within one generation a traced frame outranks a solid one: the solid pair lands
-/// first (instantly) and the traced pair replaces it once ready, but a late solid
-/// pair for the same view must never paint over a traced one already shown.
+/// A solid pair is shown when it is newer than the pair on screen, even if the view
+/// has moved on since it was requested. An orbit drag starts a new generation on
+/// every pointer move, and a pair that takes longer to render than the gap between
+/// two moves (the Overlay layout rasterizes both sides at full size and builds the
+/// difference layer too) would otherwise always arrive stale: the picture froze until
+/// the button was released. The one solid worker delivers its pairs in request
+/// order, so the picture never steps back.
+///
+/// A traced pair is shown only for the current view. Within one generation it
+/// outranks the solid pair: the solid pair lands first (instantly) and the traced
+/// pair replaces it once ready, but a late solid pair for the same view must never
+/// paint over a traced one already shown.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct FrameBook {
     generation: u64,
-    traced_shown: bool,
+    /// The generation of the pair on screen, `0` before the first.
+    shown: u64,
 }
 
 impl FrameBook {
     /// Starts a new view and returns its generation.
     pub(super) const fn bump(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
-        self.traced_shown = false;
         self.generation
     }
 
@@ -569,25 +577,29 @@ impl FrameBook {
     }
 
     /// Whether a finished `kind` frame issued at `generation` should be shown, given
-    /// the renderer currently selected; records a shown traced frame.
+    /// the renderer currently selected; records the shown frame's generation.
     pub(super) const fn accept(
         &mut self,
         kind: FrameKind,
         generation: u64,
         renderer: Renderer,
     ) -> bool {
-        if generation != self.generation {
-            return false;
+        let wanted = match kind {
+            FrameKind::Solid => generation > self.shown && generation <= self.generation,
+            FrameKind::Traced => generation == self.generation && renderer.is_traced(),
+        };
+        if wanted {
+            self.shown = generation;
         }
-        match kind {
-            FrameKind::Solid => !self.traced_shown,
-            FrameKind::Traced => {
-                if !renderer.is_traced() {
-                    return false;
-                }
-                self.traced_shown = true;
-                true
-            }
-        }
+        wanted
+    }
+
+    /// Whether the difference layer of a solid report issued at `generation` belongs
+    /// on screen: it describes the pair shown (after [`Self::accept`] has seen that
+    /// report), which may be a traced pair of the same view. A layer older than the
+    /// pair on screen is dropped.
+    #[must_use]
+    pub(super) const fn overlay_fits(&self, generation: u64) -> bool {
+        generation == self.shown
     }
 }

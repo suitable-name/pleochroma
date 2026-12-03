@@ -24,7 +24,7 @@ use super::{
     worker::{self, Job, Part, Poll, RunHandle, Scored},
 };
 use crate::{
-    EditorModel, MainWindow, SweepModel, TuneModel,
+    EditorModel, MainWindow, PathsModel, SweepModel, TuneModel,
     bridge::render_thread::RenderContext,
     gui::{
         editor::{
@@ -338,6 +338,7 @@ impl Hub {
         let busy_elsewhere = editor_model.get_optimize_running()
             || editor_model.get_deep_solve_running()
             || ui.global::<SweepModel>().get_running()
+            || ui.global::<PathsModel>().get_running()
             || ui.global::<TuneModel>().get_sweep_state() == 1;
         let solving = editor_model.get_solve_running();
 

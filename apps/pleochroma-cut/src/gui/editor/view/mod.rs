@@ -37,8 +37,9 @@ pub(in crate::gui) use inspector::push_gem_card;
 // The worker's findings of the last solved generation, for a finish-only edit.
 pub(in crate::gui::editor) use kept_findings::remember as remember_worker_findings;
 pub(in crate::gui::editor) use optimize_apply::{
-    optimize_result_rows, result_row, submit_design_ghost_preview,
-    try_build_optimize_preview_design,
+    PatternRowFigures, clear_explore_paths_offer, optimize_result_rows, pattern_result_rows,
+    result_row, setup_explore_paths_offer, show_explore_paths_offer, show_pattern_rows_note,
+    submit_design_ghost_preview, try_build_optimize_preview_design,
 };
 // Test-only paths to these helpers.
 #[cfg(test)]

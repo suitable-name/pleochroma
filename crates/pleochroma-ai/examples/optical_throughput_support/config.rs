@@ -56,6 +56,8 @@ impl Config {
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Option<Self>, String> {
         let mut config = Self::default();
         let mut args = args.into_iter();
+        // The first occurrence replaces the defaults; a second one is a mistake, not a merge.
+        let mut in_flight_seen = false;
         while let Some(flag) = args.next() {
             let flag = flag.to_str().ok_or("option names must be UTF-8")?;
             if flag == "--help" || flag == "-h" {
@@ -91,6 +93,10 @@ impl Config {
                     }
                 }
                 "--in-flight" => {
+                    if in_flight_seen {
+                        return Err("--in-flight given more than once".into());
+                    }
+                    in_flight_seen = true;
                     config.in_flight.clear();
                     for part in value.split(',') {
                         let count = bounded(part, 1, 1024, flag)?;

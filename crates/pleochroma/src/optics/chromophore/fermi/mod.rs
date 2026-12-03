@@ -27,8 +27,8 @@ use super::{ChromophoreCatalogue, ColorRecipe, HostData};
 
 pub use check::{CheckReason, CrystalCheck, Verdict};
 pub use solve::{
-    DefectState, ElementState, FermiState, Reach, SpeciesShare, Split, effective_conditions,
-    shares_at, solve, split_for, undoped_ef,
+    CoDopantMove, DefectState, ElementState, FermiState, Reach, SpeciesShare, Split,
+    co_dopant_towards, effective_conditions, natural_ef, shares_at, solve, split_for, undoped_ef,
 };
 
 /// Boltzmann constant in eV/K.
@@ -199,27 +199,91 @@ impl FermiData {
         }
     }
 
-    /// Checks the block on load: levels inside the gap, one level between neighbouring charge
-    /// states, charges in steps of one, positive temperatures and pressures.
+    /// Checks the block on load: the charge ladders, and that every number the model divides by
+    /// or takes a logarithm of is finite and in its range.
+    ///
+    /// A ladder has its levels inside the gap, one level between neighbouring charge states and
+    /// charges in steps of one.
     ///
     /// # Errors
     ///
     /// Returns a message naming the first inconsistent entry.
     pub fn validate(&self, host: &str) -> Result<(), String> {
+        self.validate_conditions(host)?;
+        self.validate_ladders(host)
+    }
+
+    /// The scalar part of [`Self::validate`]: gap, temperatures, reference level, oxygen
+    /// potential, atmospheres, carriers and the limits of the crystal check.
+    fn validate_conditions(&self, host: &str) -> Result<(), String> {
         let gap = self.band_gap_ev;
-        if !(gap.is_finite() && gap > 0.0) {
+        if !positive(gap) {
             return Err(format!("{host}/fermi: band_gap_ev must be > 0"));
         }
-        for t in [self.melt_temperature_k, self.flux_temperature_k] {
-            if !(t.is_finite() && t > 0.0) {
+        if !(0.0..=gap).contains(&self.reference_ef_ev) {
+            return Err(format!(
+                "{host}/fermi: reference_ef_ev must lie inside the gap"
+            ));
+        }
+        let oxygen = &self.oxygen;
+        for t in [
+            self.melt_temperature_k,
+            self.flux_temperature_k,
+            oxygen.ref_temperature_k,
+        ] {
+            if !positive(t) {
                 return Err(format!("{host}/fermi: temperatures must be > 0 K"));
             }
         }
+        // `OxygenPotential::at` holds the potential between `min_ev` and 0, so the reference
+        // lies between them too.
+        if !(positive(oxygen.ref_po2_atm)
+            && oxygen.slope_ev_per_k.is_finite()
+            && oxygen.min_ev.is_finite()
+            && oxygen.min_ev <= oxygen.ref_ev
+            && oxygen.ref_ev <= 0.0)
+        {
+            return Err(format!(
+                "{host}/fermi: oxygen needs ref_po2_atm > 0, a finite slope and \
+                 min_ev <= ref_ev <= 0"
+            ));
+        }
         for a in &self.atmospheres {
-            if Atmosphere::from_id(&a.id).is_none() || !(a.po2_atm.is_finite() && a.po2_atm > 0.0) {
+            if Atmosphere::from_id(&a.id).is_none() || !positive(a.po2_atm) {
                 return Err(format!("{host}/fermi: atmosphere {:?} is invalid", a.id));
             }
         }
+        if !(positive(self.carriers.nc_300k_cm3) && positive(self.carriers.nv_300k_cm3)) {
+            return Err(format!(
+                "{host}/fermi: the carrier densities of states must be > 0"
+            ));
+        }
+        let check = &self.check;
+        let limits = [
+            check.vacancy_fail_ppma,
+            check.vacancy_risk_ppma,
+            check.total_dopant_risk_ppma,
+            check.radius_mismatch,
+            check.radius_min_ppma,
+            check.metal_reduction_ef_ev,
+            check.ef_tolerance_ev,
+            check.solubility_trust_k,
+        ];
+        if !(limits.iter().all(|v| v.is_finite() && *v >= 0.0)
+            && positive(check.host_radius_angstrom))
+        {
+            return Err(format!(
+                "{host}/fermi: the check limits must be finite and not negative, and \
+                 host_radius_angstrom > 0"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The species part of [`Self::validate`]: the charge ladders of the native defects and of
+    /// the elements, and each one's own numbers.
+    fn validate_ladders(&self, host: &str) -> Result<(), String> {
+        let gap = self.band_gap_ev;
         let ladder = |what: &str, charges: &[i32], levels: &[f64]| -> Result<(), String> {
             if charges.is_empty() || levels.len() + 1 != charges.len() {
                 return Err(format!(
@@ -249,6 +313,12 @@ impl FermiData {
                     n.id
                 ));
             }
+            if !(positive(n.sites_cm3) && n.anchor_ev.is_finite() && n.mu_o_factor.is_finite()) {
+                return Err(format!(
+                    "{host}/fermi/{}: sites_cm3 must be > 0, anchor_ev and mu_o_factor finite",
+                    n.id
+                ));
+            }
         }
         for e in &self.elements {
             ladder(&e.element, &e.charges, &e.levels_ev)?;
@@ -258,18 +328,18 @@ impl FermiData {
                     e.element
                 ));
             }
-            if !(e.max_ppma.is_finite() && e.max_ppma > 0.0) {
+            if !positive(e.max_ppma) {
                 return Err(format!("{host}/fermi/{}: max_ppma must be > 0", e.element));
             }
-            if e.solubility.iter().any(|[t, s]| !(*t > 0.0 && *s > 0.0)) {
-                return Err(format!(
-                    "{host}/fermi/{}: solubility points need T > 0 and a value > 0",
-                    e.element
-                ));
-            }
+            e.validate_limits(host)?;
         }
         Ok(())
     }
+}
+
+/// Whether `x` is a finite number above zero.
+const fn positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
 }
 
 /// The oxygen chemical potential `Δμ_O(T, pO2)` relative to half an O2 molecule.
@@ -303,9 +373,12 @@ impl OxygenPotential {
                 po2_atm.max(1e-300).ln(),
                 -self.ref_temperature_k * self.ref_po2_atm.max(1e-300).ln(),
             );
+        // Not `clamp`, which panics on a floor above its ceiling: the load check keeps `min_ev`
+        // at or below 0, and a block built by hand with a higher one gets 0 here.
         self.slope_ev_per_k
             .mul_add(temperature_k - self.ref_temperature_k, self.ref_ev + shift)
-            .clamp(self.min_ev, 0.0)
+            .max(self.min_ev)
+            .min(0.0)
     }
 }
 
@@ -395,6 +468,40 @@ impl FermiElementData {
     pub fn has_estimated_level(&self) -> bool {
         self.level_tiers.iter().any(|t| t == "estimated")
     }
+
+    /// The solubility points, the risk amount and the radius are numbers the check can use.
+    ///
+    /// Two solubility points at one temperature leave the slope between them undefined, so the
+    /// temperatures must differ.
+    fn validate_limits(&self, host: &str) -> Result<(), String> {
+        let element = &self.element;
+        if self
+            .solubility
+            .iter()
+            .any(|[t, s]| !(positive(*t) && positive(*s)))
+        {
+            return Err(format!(
+                "{host}/fermi/{element}: solubility points need T > 0 and a value > 0"
+            ));
+        }
+        let mut temperatures: Vec<f64> = self.solubility.iter().map(|point| point[0]).collect();
+        temperatures.sort_by(f64::total_cmp);
+        if temperatures.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(format!(
+                "{host}/fermi/{element}: solubility points need different temperatures"
+            ));
+        }
+        if [self.risk_ppma, self.radius_angstrom]
+            .into_iter()
+            .flatten()
+            .any(|v| !positive(v))
+        {
+            return Err(format!(
+                "{host}/fermi/{element}: risk_ppma and radius_angstrom must be > 0"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Free-carrier effective densities of states at 300 K (they scale with `T^1.5`).
@@ -425,6 +532,9 @@ pub struct CheckLimits {
     pub host_radius_angstrom: f64,
     /// How far a fixed Fermi level may sit from the dopants' own before a co-dopant is needed.
     pub ef_tolerance_ev: f64,
+    /// How far (K) outside an element's measured solubility temperatures the solubility rule
+    /// still says "Fails"; farther out the solubility is an extrapolation and it says "Risk".
+    pub solubility_trust_k: f64,
     /// Where the limits come from.
     #[serde(default)]
     pub source: String,
@@ -437,4 +547,21 @@ pub struct TreatmentFermi {
     pub atmosphere: Atmosphere,
     /// Temperature of the anneal in K (the charge states freeze in here).
     pub temperature_k: f64,
+}
+
+impl TreatmentFermi {
+    /// Checks the conditions on load: the temperature is a finite number above 0 K.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message that starts with `what` (the host and the treatment).
+    pub fn validate(&self, what: &str) -> Result<(), String> {
+        if positive(self.temperature_k) {
+            Ok(())
+        } else {
+            Err(format!(
+                "{what}: the growth-chemistry temperature must be > 0 K"
+            ))
+        }
+    }
 }

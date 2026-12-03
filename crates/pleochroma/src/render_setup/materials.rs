@@ -302,22 +302,25 @@ pub fn material_for_stone_oriented(
 
 thread_local! {
     /// The last design measured by [`material_for_stone_oriented`] on this thread, as
-    /// `(hash_planes, model width)`.
+    /// `(hash_planes, plane count, model width)`.
     ///
     /// Measuring enumerates every plane triple, while a comparison or sweep sizes many
     /// materials on one design in a row. The width is a pure function of the planes, so
-    /// reusing it changes no result.
-    static LAST_WIDTH: Cell<Option<(u64, Option<f64>)>> = const { Cell::new(None) };
+    /// reusing it changes no result. The plane count corroborates the hash.
+    static LAST_WIDTH: Cell<Option<(u64, usize, Option<f64>)>> = const { Cell::new(None) };
 }
 
 /// [`measure_model_width`] with a one-entry per-thread cache keyed by [`hash_planes`].
 fn measure_model_width_cached(planes: &[GpuFacetPlane]) -> Option<f64> {
     let key = hash_planes(planes);
-    if let Some((_, width)) = LAST_WIDTH.with(Cell::get).filter(|&(hash, _)| hash == key) {
+    if let Some((_, _, width)) = LAST_WIDTH
+        .with(Cell::get)
+        .filter(|&(hash, count, _)| hash == key && count == planes.len())
+    {
         return width;
     }
     let width = measure_model_width(planes);
-    LAST_WIDTH.with(|last| last.set(Some((key, width))));
+    LAST_WIDTH.with(|last| last.set(Some((key, planes.len(), width))));
     width
 }
 

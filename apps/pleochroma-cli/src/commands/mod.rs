@@ -6,6 +6,7 @@
 
 mod batch;
 mod census;
+mod explore;
 mod export;
 mod image_compare;
 mod info;
@@ -48,6 +49,7 @@ pub fn dispatch(command: &Command) -> CommandResult {
         Command::Metrics(args) => metrics::run(args),
         Command::Validate(args) => validate::run(args),
         Command::Optimize(args) => optimize::run(args),
+        Command::Explore(args) => explore::run(args),
         Command::Retarget(args) => retarget::run(args),
         Command::Sweep(args) => sweep::run(args),
         Command::SnapMeets(args) => snap_meets::run(args),
@@ -65,7 +67,8 @@ pub fn dispatch(command: &Command) -> CommandResult {
 ///
 /// `render` and `tilt-video` write their pictures themselves and report progress as they go
 /// (`terminal` says `progress` is a terminal, which rewrites one line); `census` writes one
-/// line per design it has measured; every other command is [`dispatch`].
+/// line per design it has measured; `explore` writes a line per stage of its run (unless it is
+/// quiet); every other command is [`dispatch`].
 ///
 /// # Errors
 ///
@@ -80,6 +83,7 @@ pub fn dispatch_streaming(
             render_job::run(args, progress, terminal)
         }
         Command::Census(args) => census::run_streaming(args, progress),
+        Command::Explore(args) => explore::run_streaming(args, progress),
         other => dispatch(other),
     }
 }

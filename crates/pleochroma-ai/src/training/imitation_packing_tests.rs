@@ -69,6 +69,23 @@ fn label_rows_of_an_unlabelled_batch_report_no_labels() {
 }
 
 #[test]
+fn measured_flat_slopes_and_bounded_search_misses_are_masked_like_absent_labels() {
+    let mut fx = Fixture::blank(1, MAX_TIERS);
+    fx.states[0][GLOBAL_DIM + MOBILITY_INDEX] = 1.0;
+    // One measured-flat component next to three informative ones: only the informative entries
+    // may be supervised, so "predict zero" earns no credit.
+    fx.sensitivities[0][0] = component_row([FLAT_SENS_EPS * 0.5, 0.2, 0.3, 0.4]);
+    // A bounded-search miss reads gain 0.0 ("no improving move"): it must not be supervised.
+    fx.oracle_gain[0] = 0.0;
+    let rows = label_rows(&fx.batch(), &[0], MAX_TIERS);
+    assert_eq!(rows.sens_mask[0], 0.0, "the flat slope is masked");
+    assert_eq!(rows.sens_mask[1..4], [1.0; 3]);
+    assert!(rows.sens_mask[4..N_COMPONENTS].iter().all(|&m| m == 0.0));
+    assert_eq!(rows.gain_mask, vec![0.0]);
+    assert!(rows.sample_has_labels[0]);
+}
+
+#[test]
 fn infinite_labels_are_treated_as_missing() {
     let mut fx = Fixture::blank(1, MAX_TIERS);
     fx.sensitivities[0][0] = component_row([f32::INFINITY, 1.0, f32::NEG_INFINITY, f32::NAN]);

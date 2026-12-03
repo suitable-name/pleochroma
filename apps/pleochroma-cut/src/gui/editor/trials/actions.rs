@@ -7,16 +7,16 @@
 //! back in this module's hooks cannot meet a held borrow.
 
 use super::{
-    Deps, PreviewMark, Snap, TrialOrigin, default_axis, record, refresh_with, rescore,
-    show_real_design, with_hub,
+    Deps, PreviewMark, Snap, TrialOrigin, default_axis, pattern_measure, record, refresh_with,
+    rescore, show_real_design, with_hub,
 };
 use crate::{
-    EditorModel, GuideModel, MainWindow, SweepModel, TrialsModel,
+    EditorModel, GuideModel, MainWindow, PathsModel, SweepModel, TrialsModel,
     bridge::render_thread::RenderContext,
     gui::{
         editor::{
             baseline,
-            callbacks::{HistoryMove, refresh_after_renumbering_move},
+            callbacks::{HistoryMove, baseline_clone, refresh_after_renumbering_move},
             compare::{VariantSide, open_variants_compare},
             variants,
             view::submit_design_ghost_preview,
@@ -52,6 +52,7 @@ pub(super) fn wire(ui: &MainWindow) {
     model.on_save_as_variant(unit(ui, save_as_variant));
     model.on_delete(unit(ui, delete));
     model.on_rescore(unit(ui, rescore_trials));
+    model.on_measure_pattern(unit(ui, measure_pattern));
     let weak = ui.as_weak();
     model.on_set_note(move |trial, text: SharedString| {
         if let (Some(ui), Ok(trial)) = (weak.upgrade(), u32::try_from(trial)) {
@@ -321,6 +322,15 @@ fn delete(ui: &MainWindow) {
         hub.list.remove(number);
         hub.pending.retain(|(pending, _)| *pending != number);
         hub.no_stone.remove(&number);
+        hub.measured.remove(&number);
+        if hub
+            .pattern_run
+            .as_ref()
+            .is_some_and(|run| run.number() == number)
+        {
+            // The trial is gone: its measurement stops.
+            hub.pattern_run = None;
+        }
         hub.selected = None;
         Some(hub.preview.take().is_some())
     })
@@ -349,7 +359,86 @@ fn set_note(ui: &MainWindow, number: u32, text: &str) {
     refresh_now(ui);
 }
 
-// --- re-scoring ----------------------------------------------------------------------------
+// --- re-scoring and measuring ---------------------------------------------------------------
+
+/// Whether an Optimize run, a Deep Solve, a Paths run or an Angle Sweep is using the processor; says so in a
+/// toast when it is.
+fn processor_busy(ui: &MainWindow) -> bool {
+    let editor = ui.global::<EditorModel>();
+    let busy = editor.get_optimize_running()
+        || editor.get_deep_solve_running()
+        || ui.global::<SweepModel>().get_running()
+        || ui.global::<PathsModel>().get_running();
+    if busy {
+        show_toast(
+            ui,
+            "An Optimize run, a Paths run or an Angle Sweep is using the processor. Try again when it is done.",
+            "info",
+        );
+    }
+    busy
+}
+
+/// "Measure the Pattern": traces the selected trial's rock stack (and the Baseline's, for the
+/// changes) under the Grading tray on a thread of its own. Nothing starts it but this button.
+fn measure_pattern(ui: &MainWindow) {
+    let Some(trial) = selected_trial(ui) else {
+        return;
+    };
+    let Some(deps) = deps() else {
+        return;
+    };
+    if with_hub(|hub| hub.pattern_run.is_some()).unwrap_or(false) {
+        show_toast(
+            ui,
+            "A pattern is being measured. Try again when it is done.",
+            "info",
+        );
+        return;
+    }
+    if processor_busy(ui) {
+        return;
+    }
+    let custom_materials = RenderContext::lock(&deps.render_ctx)
+        .custom_materials
+        .as_ref()
+        .clone();
+    let material = {
+        let Ok(state) = deps.state.try_borrow() else {
+            show_toast(ui, EDITOR_BUSY_TEXT, "info");
+            return;
+        };
+        // A design that names no material is traced at its own refractive index, as the
+        // re-score does.
+        let mut material = state.design.material.clone();
+        let _ = default_optimize_material_ri(&state.design, &mut material, &custom_materials);
+        material
+    };
+    let baseline = baseline_clone().map(|(_, snapshot)| pattern_measure::Subject {
+        design: snapshot.design,
+        solved: snapshot.solved,
+    });
+    let job = pattern_measure::Job {
+        number: trial.number,
+        trial: pattern_measure::Subject {
+            design: trial.design,
+            solved: trial.solved,
+        },
+        baseline,
+        material,
+        custom_materials,
+    };
+    match pattern_measure::start(job) {
+        Ok(run) => {
+            let _ = with_hub(|hub| {
+                hub.pattern_stamp = hub.current_stamp();
+                hub.pattern_run = Some(run);
+            });
+            refresh_now(ui);
+        }
+        Err(reason) => show_toast(ui, &reason, "error"),
+    }
+}
 
 /// "Re-score Trials": scores the trials of another material, or not scored, under the design's
 /// material and the Grading tray, on a thread of its own.
@@ -357,16 +446,7 @@ fn rescore_trials(ui: &MainWindow) {
     let Some(deps) = deps() else {
         return;
     };
-    let editor = ui.global::<EditorModel>();
-    if editor.get_optimize_running()
-        || editor.get_deep_solve_running()
-        || ui.global::<SweepModel>().get_running()
-    {
-        show_toast(
-            ui,
-            "An Optimize run or an Angle Sweep is using the processor. Try again when it is done.",
-            "info",
-        );
+    if processor_busy(ui) {
         return;
     }
     let custom_materials = RenderContext::lock(&deps.render_ctx)

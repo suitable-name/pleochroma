@@ -6,8 +6,13 @@ use glam::DVec3;
 use pleochroma::{geometry::stone_metrics::SolidMesh, optics::raytracer::Camera};
 
 /// The smallest raster height, in pixels, whose orientation caption may move to the
-/// bottom-right corner ([`SolidStyle::orientation_caption_bottom`]).
+/// bottom-right corner ([`SolidStyle::orientation_caption_bottom_inset`]).
 const BOTTOM_CAPTION_MIN_HEIGHT: u32 = 300;
+
+/// The default clearance of the bottom caption above the raster's bottom edge, in raster
+/// pixels per unit of text scale: the caption never sits lower than this, whatever inset
+/// [`SolidStyle::orientation_caption_bottom_inset`] asks for.
+const BOTTOM_CAPTION_LIFT: f32 = 36.0;
 
 /// Which of [`SolidRasterizer::draw_facet_edges`]'s ordered passes an edge segment
 /// belongs to -- see that method's doc comment for why ordinary facets must be
@@ -197,7 +202,7 @@ impl SolidRasterizer {
         &mut self,
         mesh: &SolidMesh,
         camera: &Camera,
-        bottom_caption: bool,
+        caption_inset: Option<u32>,
     ) {
         if self.width == 0 || self.height == 0 {
             return;
@@ -216,7 +221,8 @@ impl SolidRasterizer {
         // The caption goes bottom-left when the viewport's toolbar covers the top edge, and
         // is left out when it would not fit. Shorter rasters have no toolbar over them and
         // keep the top-left caption.
-        let bottom_caption = bottom_caption && height >= BOTTOM_CAPTION_MIN_HEIGHT;
+        let caption_inset = caption_inset.filter(|_| height >= BOTTOM_CAPTION_MIN_HEIGHT);
+        let bottom_caption = caption_inset.is_some();
         // Viewport rasters are drawn at display pixels, so the tip label, the caption and
         // the margin that keeps the caption off the rounded corner all scale with the raster.
         let text_scale = if bottom_caption {
@@ -262,9 +268,13 @@ impl SolidRasterizer {
         let (x, y) = if bottom_caption {
             // Bottom-right, lifted above the viewport's bottom row: the bottom-left corner
             // holds the gestures button and the status line, and the Cut To slider covers
-            // the bottom edge, so a caption drawn there was clipped or doubled up.
+            // the bottom edge, so a caption drawn there was clipped or doubled up. The
+            // app says how many raster pixels the controls cover (`caption_inset`, which
+            // follows the window's scale factor); the text scale does not, so the lift is
+            // whichever is larger of that and the default.
             let margin = 8.0 * scale as f32;
-            let lift = 36.0 * scale as f32;
+            let covered = caption_inset.unwrap_or(0) as f32;
+            let lift = covered.max(BOTTOM_CAPTION_LIFT * scale as f32);
             (w - margin - text_w as f32, h - lift - text_h as f32)
         } else {
             (8.0, 8.0)

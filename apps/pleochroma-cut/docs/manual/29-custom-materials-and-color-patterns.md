@@ -9,8 +9,10 @@ This chapter continues Chapter 6. Chapter 6 covers the built-in material list an
 ![The Gem Material Editor.](../../../../assets/material_editor.png)
 
 Press **New/Edit Material...** in the Stone tab (Chapter 2) to open the **Material
-Editor**. The pencil buttons in the material lists open it too, so you do not have to
-switch tabs. Its fields are:
+Editor**, which opens on the design's material. To change another material of yours, open the
+Material Reference (Chapter 6), choose it in the table (rows tagged **Mine**) or on its details
+page and press **Edit Material...**: the editor opens on that material, whichever material the
+design uses, and saving it does not change the design's material. Its fields are:
 
 | Field | Control | Notes |
 |---|---|---|
@@ -54,7 +56,7 @@ The section does not change anything about how the stone renders or how a design
 
 Wherever the program shows gem data for a custom material it marks it as yours: the Stone tab's card and the Material Reference's details page read "Entered by you" under Sources, followed by your own source text, and the table tags the material **Mine** (the **My Materials** filter lists them). A custom material with no gem data shows "No gem data yet — add it in the Material Editor" on the Stone tab's card, and the link (**Edit Material...**) opens this editor.
 
-**Starting from a built-in.** In the Material Reference, **Duplicate as Custom...** on a built-in material's details page opens this editor with that material chosen as the **Load Preset Template**, so the optics start from the built-in values.
+**Starting from a built-in.** In the Material Reference, **Duplicate as Custom...** (under the table, or on a material's details page) starts a new material from any built-in. One of the eleven materials of the **Load Preset Template** list opens the editor with that template chosen. Any other built-in opens it under the name "Custom *Name*" with its refractive index, its dispersion (F-C), its birefringence, its crystal system and optical character and, for a two-axis crystal, n-beta minus n-alpha, taken from the built-in's own data; its exact index curve and its color are not copied. **Duplicate as Custom...** on a material of yours opens the editor on all its saved values under the name "*Name* Copy".
 
 ### Dispersion Coefficients (Sellmeier and Cauchy)
 
@@ -270,14 +272,17 @@ In **Physics** mode the body color comes from absorption spectroscopy:
     Levels that are only estimates are dashed.
   - **The crystal check**: "Crystal: Passes", "At Risk" or "Fails", with the
     reasons as a short list (a limit that is passed, such as a dopant above its
-    solubility, or a native vacancy count that is too high). Hover a reason to
-    see where its limit comes from. The check judges whether the crystal would
-    grow cleanly; it never blocks an edit.
-  The co-dopants Mg, Be, Si and Ge appear in **+ Add** as "(co-dopant)" after
-  the dopants. The shares of the *Strength + Fractions* view are then shares of
+    solubility, or a native vacancy count that is too high). A solubility is
+    measured over a range of temperatures: within 200 °C of that range the
+    reason says the crystal fails, farther away it only warns and names the
+    range. Hover a reason to see where its limit comes from. The check judges
+    whether the crystal would grow cleanly; it never blocks an edit.
+  The co-dopants Mg, Be, Si and Ge appear in **+ Add** after the dopants,
+  marked as co-dopants ("Mg (Magnesium, co-dopant)"). The shares of the *Strength + Fractions* view are then shares of
   the dopant atoms (ppma of all atoms), with a **Total** slider under the view
   toggle: the shares stay and the total amount moves.
-- **Elements.** Each recipe row has a log-scale amount slider bounded by the
+- **Elements.** An element is listed by its symbol with the full name after
+  it ("Cr (Chromium)"). Each recipe row has a log-scale amount slider bounded by the
   host's maximum for that item, the amount with its unit (ppm, ppma, wt% oxide,
   mole fraction), a **Lock** toggle (the solver keeps locked amounts), a
   remove button, a tier note under the label, and a **Sources** popover
@@ -307,11 +312,51 @@ In **Physics** mode the body color comes from absorption spectroscopy:
   (biaxial hosts) beta ray, the color-change dE between the two, and, when it
   differs from the reference path, the color at this stone's size.
 - **Pick color...** opens the color picker; the picked color becomes the
-  solver's target. The solver runs on a background thread (the dialog shows
-  "Solving..." and never freezes); if you pick again the latest request wins and
+  solver's target. The solver runs on a background thread and the dialog never
+  freezes. While it runs, a line beside the button says where the search is:
+  the round (with growth chemistry), how many elements the recipes being tried
+  combine and how far that stage is, and the closest color difference found so
+  far ("Solving... round 2 · 3 elements: 37 % · closest dE 12.4"). **Stop** ends the
+  search there and shows the closest recipe it has found; the readout then
+  adds "search stopped". If you pick again instead, the latest request wins and
   the older result is dropped. The readout shows "dE x from your pick (D65)",
   with "closest reachable shown" when the pick cannot be matched within
   dE 1, in the warning color above dE 2.
+- **Search Budget**, under the pick, is how many trial recipes one search may
+  try: 40000 unless you change it, 0 for no limit, and 2000 at the least
+  otherwise. When a search stops at that number the readout adds "search
+  capped": the color shown is the closest one found so far, and a larger budget
+  lets the search go on, which takes longer. With growth chemistry and the Fermi
+  level following the dopants a pick runs up to five searches, and one more
+  with a co-dopant for a color they do not reach, each with this budget. The
+  number is kept with the program's settings, not with the
+  material, and is read each time you solve.
+- **Maximum Elements**, beside it, is the most elements the search combines
+  in one recipe: 3 unless you change it, from 1 to 8. More elements can come
+  closer to a color that three cannot reach, and a recipe gets a further
+  element only when that brings it clearly closer. Every further element
+  multiplies the trial recipes, so the later ones are reached only with a
+  larger Search Budget, and a search of many elements can take minutes. It is
+  kept with the program's settings too.
+- **Co-dopants in a pick.** With growth chemistry and the Fermi level following
+  the dopants, a color the dopants do not reach by themselves is searched once
+  more with a co-dopant (Mg, Be, Si or Ge in sapphire). A co-dopant has no
+  color of its own: it moves the Fermi level, and with it the charge states of
+  the dopants. So that search looks for the Fermi level that brings the color
+  closest and then for the co-dopant amount that holds the level there. The
+  co-dopant appears in the Elements list like any other item, counts as one of
+  the Maximum Elements, and is added only where it brings the color clearly
+  closer. A co-dopant you have locked keeps its amount.
+- **Recipes for This Pick.** Often several recipes come about as close to a
+  picked color. When the search found more than one, they are listed under the
+  pick: the search's own answer first, then up to five others, each of
+  different elements, with its dE from the pick ("Pure host" is the crystal
+  without any). A recipe is listed while its dE is within 2 of the answer's, or
+  within a tenth of the answer's for a pick far out of reach, and one that is
+  only another listed recipe with something added is left out. Click a recipe
+  to use it. That is one undo step, and the list stays until the next pick, so
+  you can go back and forth. With growth chemistry the list gathers the recipes
+  of every round and of the search with a co-dopant.
 - **Undo.** The dialog keeps its own recipe undo stack (50 entries): every
   slider release, add/remove, treatment, host change and solver result is
   undoable with **Undo**/**Redo** or Ctrl-Z / Ctrl-Y.

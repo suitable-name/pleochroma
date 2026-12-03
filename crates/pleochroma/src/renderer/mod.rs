@@ -31,11 +31,17 @@ pub mod optical_overlay;
 /// See the module's own doc comment.
 pub mod optical_overlay_spectral;
 pub mod path_cache;
+/// The rock maps of a pattern stack and the lookup of a stone point to its cell.
+///
+/// See the module's own doc comment.
+pub mod pattern_overlay;
 // CPU statistics helpers shared by the path-cache and beam tests.
 #[cfg(test)]
 pub mod test_stats;
 pub mod tonemap;
 pub mod whitted;
+
+pub use pattern_overlay::{PatternLayer, pattern_cell_at, pattern_map_rgba};
 
 // Parses and validates every WGSL shader with `naga`, so a shader error fails `cargo test`
 // on any machine. Declared outside the `gpu` gate so plain `cargo test` runs it. The files

@@ -27,7 +27,7 @@
 //! after the release, or after the last wheel tick.
 
 use super::{
-    metrics::{self, SessionMetrics, StripText, TiltEvent, TiltReport},
+    metrics::{self, MAP_SIZE, PatternReport, SessionMetrics, StripText, TiltEvent, TiltReport},
     origins::KeepGuard,
     overlay::overlay_for_frame,
     render::{
@@ -528,8 +528,10 @@ fn worker_failed_text(worker: &str) -> String {
 }
 
 /// Applies `msg` to the live session `live` (if it still belongs to it) and says
-/// what to show. The difference overlay travels with the solid pair and follows the
-/// CURRENT view, so it is kept even when a traced frame already owns the images.
+/// what to show. A solid pair newer than the one on screen is shown even while the
+/// view has moved on (an orbit drag), so the picture follows the drag. The difference
+/// overlay travels with the solid pair and describes the view on screen, so it is
+/// kept even when a traced frame of the same view already owns the images.
 fn accept_frame(live: &mut LiveSession, msg: FrameMsg) -> Option<FrameUpdate> {
     if live.id != msg.session_id {
         return None;
@@ -548,13 +550,15 @@ fn accept_frame(live: &mut LiveSession, msg: FrameMsg) -> Option<FrameUpdate> {
             after,
             overlay,
         } => {
-            update.overlay = overlay_for_frame(overlay, current, (before.width(), before.height()));
+            let size = (before.width(), before.height());
             if ready
                 .frames
                 .accept(FrameKind::Solid, msg.generation, renderer)
             {
                 update.images = Some((before, after));
             }
+            update.overlay =
+                overlay_for_frame(overlay, ready.frames.overlay_fits(msg.generation), size);
         }
         FrameEvent::TracedProgress { side } => {
             if current && renderer.is_traced() {
@@ -586,9 +590,9 @@ fn accept_frame(live: &mut LiveSession, msg: FrameMsg) -> Option<FrameUpdate> {
     Some(update)
 }
 
-/// Shows a worker report iff it belongs to the live session and still describes
-/// the current view ([`FrameBook::accept`]). The overlay image is pushed only while
-/// the overlay layout is showing.
+/// Shows a worker report iff it belongs to the live session and [`FrameBook::accept`]
+/// takes it (a solid pair newer than the one on screen, a traced pair of the current
+/// view). The overlay image is pushed only while the overlay layout is showing.
 fn deliver_frame(msg: FrameMsg) {
     let Some((handle, Some(update))) = with_live(|live| accept_frame(live, msg)) else {
         return;
@@ -783,6 +787,7 @@ pub(super) fn on_session_built(id: u64, session: CompareSession, metrics: Sessio
 }
 
 include!("host_tilt.rs");
+include!("host_pattern.rs");
 
 #[cfg(test)]
 mod tests {

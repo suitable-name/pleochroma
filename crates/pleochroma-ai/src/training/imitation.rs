@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::Instant};
 
 use super::{
-    LrSchedule, TrainError,
+    LrSchedule, TrainError, effective_learning_rate,
     burn_model::{BurnForward, COUNT_CLAMP_MAX, host_vec},
     burn_ppo::{BurnTrainer, clip_global_grad_norm},
 };
@@ -47,9 +47,16 @@ const DEFAULT_UPDATES_PER_ROUND: usize = 64;
 /// Revision of the imitation objective: robust component regression, balanced verified actions,
 /// bounded direction discrepancy and gain regression, all averaged per sample.
 ///
+/// - revision 3: the sensitivity Huber term became per-sample, like the action terms.
+/// - revision 4: failed proposals train only the abstention direction term.
+/// - revision 5: measured-flat component slopes and bounded-search-miss gains are masked out of
+///   the supervision instead of being supervised as zeros, so the loss no longer rewards
+///   zero-collapse; every optimized term now carries its zero-prediction baseline in the metrics
+///   (the diagnostic cosine has none, being a direction quality figure).
+///
 /// Reported in [`ImitationMetrics::objective_revision`]. Bump it whenever the loss changes, so
 /// losses of different objectives are not compared as if they were one.
-pub const IMITATION_OBJECTIVE_REVISION: u32 = 4;
+pub const IMITATION_OBJECTIVE_REVISION: u32 = 5;
 
 /// Hyperparameters of the imitation trainer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,6 +64,13 @@ pub const IMITATION_OBJECTIVE_REVISION: u32 = 4;
 pub struct ImitationConfig {
     /// Adam learning rate (peak value when a decaying schedule is used).
     pub learning_rate: f32,
+    /// Floor of the learning-rate decay, as a fraction of the base rate: a linear schedule
+    /// decays to `learning_rate * lr_floor` instead of zero, so the final updates of a run can
+    /// still move. Default `0.0` (decay to zero, the historical behavior). A value of `1.0`
+    /// keeps the base rate over the whole run. The trainer records it in the run-config
+    /// recovery identity; this crate does not persist `ImitationConfig`, so a caller resuming
+    /// at the [`BurnTrainer`] level must pass the same value itself.
+    pub lr_floor: f32,
     /// Learning-rate schedule over optimizer updates (the trainer's own update counter).
     pub lr_schedule: LrSchedule,
     /// Samples per mini-batch (one optimizer update each); capped at the batch size.
@@ -85,6 +99,7 @@ impl Default for ImitationConfig {
     fn default() -> Self {
         Self {
             learning_rate: 3e-4,
+            lr_floor: 0.0,
             lr_schedule: LrSchedule::Constant,
             mini_batch_size: 256,
             epochs_per_round: 2,
@@ -125,6 +140,11 @@ impl ImitationConfig {
                     "{name} must be finite and > 0 (got {value})"
                 )));
             }
+        }
+        if !(self.lr_floor.is_finite() && (0.0..=1.0).contains(&self.lr_floor)) {
+            return Err(TrainError::InvalidConfig(
+                "lr_floor must lie in [0, 1]".into(),
+            ));
         }
         for (name, value) in [
             ("cosine_coeff", self.cosine_coeff),
@@ -332,13 +352,32 @@ pub struct ImitationMetrics {
     pub rejected_action_samples: usize,
     /// Mean Huber loss of the predicted gain.
     pub gain_loss: f32,
+    /// Mean total loss the all-zero prediction would report on the same labels (pure label
+    /// statistics through the same loss functions and masks): the floor the loss cannot beat
+    /// without learning. A run whose reported terms sit at these baselines has collapsed to the
+    /// zero prediction instead of learning.
+    #[serde(default)]
+    pub zero_loss: f32,
+    /// Zero-prediction baseline of the sensitivity supervision, in `sens_mse`'s own units (the
+    /// raw per-entry MSE over the labelled entries): the remaining target scale. `loss`'s
+    /// optimized sensitivity term is the per-sample Huber, which carries the same information
+    /// but is not reported separately.
+    #[serde(default)]
+    pub zero_sens: f32,
+    /// Zero-prediction baseline of `action_loss` (the cost of abstaining on the verified moves).
+    #[serde(default)]
+    pub zero_action: f32,
+    /// Zero-prediction baseline of `gain_loss`.
+    #[serde(default)]
+    pub zero_gain: f32,
     /// Mean pre-clip global gradient L2 norm.
     pub grad_norm: f32,
-    /// Real, free tiers of the batch that carry at least one finite component label; counted once
-    /// over the whole batch, not once per epoch.
+    /// Real, free tiers of the batch that carry at least one above-flat (`> FLAT_SENS_EPS`)
+    /// component label; counted once over the whole batch, not once per epoch.
     pub labelled_tiers: usize,
-    /// Number of finite, mobile-tier labels for each objective component, in env component order.
-    /// This reports target support independently of raw MSE, so an unavailable metric is visible.
+    /// Number of above-flat (`> FLAT_SENS_EPS`), mobile-tier labels for each objective
+    /// component, in env component order. This reports target support independently of raw
+    /// MSE, so an unavailable metric is visible.
     #[serde(default)]
     pub component_support: [usize; N_COMPONENTS],
     /// Optimizer steps taken (mini-batches without any label are skipped and not counted).
@@ -402,6 +441,10 @@ struct UpdateStats {
     cosine: f32,
     action_loss: f32,
     gain_loss: f32,
+    zero_loss: f32,
+    zero_sens: f32,
+    zero_action: f32,
+    zero_gain: f32,
     grad_norm: f32,
     packing_ms: f32,
     update_ms: f32,
@@ -440,6 +483,10 @@ fn add_stats(sum: &mut UpdateStats, m: &UpdateStats) {
     sum.cosine += m.cosine;
     sum.action_loss += m.action_loss;
     sum.gain_loss += m.gain_loss;
+    sum.zero_loss += m.zero_loss;
+    sum.zero_sens += m.zero_sens;
+    sum.zero_action += m.zero_action;
+    sum.zero_gain += m.zero_gain;
     sum.grad_norm += m.grad_norm;
     sum.packing_ms += m.packing_ms;
     sum.update_ms += m.update_ms;
@@ -484,17 +531,23 @@ fn is_actionable_tier(batch: &ImitationBatch<'_>, sample: usize, k: usize) -> bo
 }
 
 /// The finite component labels of tier `k`; every entry is `None` unless the tier is `usable`
-/// (real and free) and has a row.
+/// (real and free) and has a row. A measured-flat slope (`|v| <= FLAT_SENS_EPS`) counts as
+/// missing, not as a supervised zero: it carries no direction information and only dilutes the
+/// gradient of the informative entries (see `imitation_labels`).
 fn component_labels(
     sens: &[[f32; N_COMPONENTS]],
     k: usize,
     usable: bool,
 ) -> [Option<f32>; N_COMPONENTS] {
     let row = sens.get(k).filter(|_| usable);
-    std::array::from_fn(|c| row.map(|r| r[c]).filter(|v| v.is_finite()))
+    std::array::from_fn(|c| {
+        row.map(|r| r[c])
+            .filter(|v| v.is_finite() && v.abs() > FLAT_SENS_EPS)
+    })
 }
 
-/// Real, free tiers of the whole batch with at least one finite component label.
+/// Real, free tiers of the whole batch with at least one above-flat (`> FLAT_SENS_EPS`)
+/// component label; measured-flat slopes count as missing, like everywhere else.
 fn count_labelled_tiers(batch: &ImitationBatch<'_>, indices: &[usize]) -> usize {
     indices
         .iter()
@@ -511,7 +564,9 @@ fn count_labelled_tiers(batch: &ImitationBatch<'_>, indices: &[usize]) -> usize 
         .sum()
 }
 
-/// Count finite labels by component, on real tiers the environment can move.
+/// Count above-flat labels by component, on real tiers the environment can move; the same
+/// `FLAT_SENS_EPS` filter as `component_labels`, so the support counts describe exactly the
+/// supervised set.
 fn count_component_support(batch: &ImitationBatch<'_>, indices: &[usize]) -> [usize; N_COMPONENTS] {
     let mut support = [0; N_COMPONENTS];
     for &i in indices {
@@ -519,7 +574,7 @@ fn count_component_support(batch: &ImitationBatch<'_>, indices: &[usize]) -> [us
         for k in 0..n {
             if is_actionable_tier(batch, i, k) {
                 for (component, label) in batch.sensitivities[i][k].iter().enumerate() {
-                    support[component] += usize::from(label.is_finite());
+                    support[component] += usize::from(label.is_finite() && label.abs() > FLAT_SENS_EPS);
                 }
             }
         }
@@ -546,6 +601,7 @@ mod labels;
 use labels::*;
 
 /// Label tensors of one mini-batch on the training device.
+#[derive(Clone)]
 struct LabelTensors {
     /// `[batch, max_tiers, N_COMPONENTS]`
     sens_target: Tensor<3>,
@@ -746,10 +802,11 @@ impl BurnTrainer {
         let out = self
             .model
             .forward(packed.tiers, packed.globals, packed.mask);
-        let terms = imitation_terms(out, packed.labels, config);
+        let terms = imitation_terms(out, packed.labels.clone(), config);
+        let zero = zero_baseline_terms(&packed.labels, config);
         stages.forward_loss_submit_ms = forward.elapsed().as_secs_f32() * 1000.0;
 
-        // One read-back for the five reported scalars.
+        // One read-back for the nine reported scalars.
         let readback = Instant::now();
         let figures = host_vec(Tensor::cat(
             vec![
@@ -758,17 +815,40 @@ impl BurnTrainer {
                 terms.cosine,
                 terms.action_loss,
                 terms.gain_loss,
+                zero.total,
+                zero.sens_mse,
+                zero.action_loss,
+                zero.gain_loss,
             ],
             0,
         ))?;
         stages.loss_readback_ms = readback.elapsed().as_secs_f32() * 1000.0;
-        let [loss, sens_mse, cosine, action_loss, gain_loss] = <[f32; 5]>::try_from(figures)
-            .map_err(|v| {
-                TrainError::Tensor(format!("expected 5 loss statistics, read {}", v.len()))
-            })?;
-        if ![loss, sens_mse, cosine, action_loss, gain_loss]
-            .iter()
-            .all(|v| v.is_finite())
+        let [
+            loss,
+            sens_mse,
+            cosine,
+            action_loss,
+            gain_loss,
+            zero_loss,
+            zero_sens,
+            zero_action,
+            zero_gain,
+        ] = <[f32; 9]>::try_from(figures).map_err(|v| {
+            TrainError::Tensor(format!("expected 9 loss statistics, read {}", v.len()))
+        })?;
+        if ![
+            loss,
+            sens_mse,
+            cosine,
+            action_loss,
+            gain_loss,
+            zero_loss,
+            zero_sens,
+            zero_action,
+            zero_gain,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
         {
             return Ok(MinibatchOutcome::NonFinite);
         }
@@ -781,9 +861,12 @@ impl BurnTrainer {
                 Err(TrainError::NonFinite(_)) => return Ok(MinibatchOutcome::NonFinite),
                 Err(error) => return Err(error),
             };
-        let lr = config
-            .lr_schedule
-            .learning_rate(config.learning_rate, self.updates);
+        let lr = effective_learning_rate(
+            config.learning_rate,
+            config.lr_schedule,
+            config.lr_floor,
+            self.updates,
+        );
         self.model = self
             .optimizer
             .step(f64::from(lr), self.model.clone(), grads);
@@ -795,6 +878,10 @@ impl BurnTrainer {
             cosine,
             action_loss,
             gain_loss,
+            zero_loss,
+            zero_sens,
+            zero_action,
+            zero_gain,
             grad_norm,
             stages,
             ..UpdateStats::default()
@@ -990,6 +1077,10 @@ impl BurnTrainer {
                 })
                 .count(),
             gain_loss: sum.gain_loss / denom,
+            zero_loss: sum.zero_loss / denom,
+            zero_sens: sum.zero_sens / denom,
+            zero_action: sum.zero_action / denom,
+            zero_gain: sum.zero_gain / denom,
             grad_norm: sum.grad_norm / denom,
             labelled_tiers: count_labelled_tiers(batch, &selected_indices),
             component_support: count_component_support(batch, &selected_indices),

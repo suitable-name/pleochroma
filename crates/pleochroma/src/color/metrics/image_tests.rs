@@ -469,6 +469,14 @@ fn an_anisotropic_stone_counts_both_eigenmodes_and_an_isotropic_one_does_not() {
     for p in computed {
         assert_eq!(p.scint_poses, 10);
         assert!(p.scint_returned <= 10);
+        // A pose with both modes returned counts twice in the returned modes.
+        assert!(p.scint_both <= 5 && 2 * p.scint_both <= p.scint_returned);
+    }
+    // The variance of the pose weights never passes the five-pose ceiling.
+    for i in 0..flicker.pixels.len() {
+        if let Some(v) = flicker.temporal_variance(i) {
+            assert!((0.0..=0.24 + 1e-6).contains(&v), "{v}");
+        }
     }
 }
 

@@ -82,7 +82,7 @@ it.
 
 ## Protocol version and message set
 
-`messages::PROTOCOL_VERSION: u16 = 45` (see its doc comment for the history). Three protocols share one authenticated
+`messages::PROTOCOL_VERSION: u16 = 46` (see its doc comment for the history). Three protocols share one authenticated
 connection: **render** (offload sample tracing), **tilt curves** (offload one design's
 full tilt-performance sweep), and **library** (read a design catalogue). A peer may
 serve any subset, and — for a viewer — consume all three. A fourth, the **admin**
@@ -218,6 +218,18 @@ also carries the sender's `THRESHOLD_VERSION`, which a worker with other thresho
 -> RI_RANGE     { request_id, scene: SceneState, threshold_version }
 <- <RiRangeResponse>
      Range     { request_id, n_low: Option<f64>, n_high: Option<f64>, threshold_version }
+     Cancelled { request_id }
+     Error     { code, message }
+```
+
+**Pattern score** (`messages::pattern`, `render` feature): the final scoring of one solved Design Paths
+candidate, one request and one reply like `RI_RANGE`. The scene carries the stone and its material; the
+request names the pattern model it was built for, which a worker with another model refuses.
+
+```text
+-> PATTERN_SCORE { request_id, scene: SceneState, model_version, tilt_rating_range_deg, rock, second, dark_pocket_min_poses }
+<- <PatternScoreResponse>
+     Scored    { request_id, figures, second_figures, dark_pocket_pct, region_lightness, table_up, tilt }
      Cancelled { request_id }
      Error     { code, message }
 ```

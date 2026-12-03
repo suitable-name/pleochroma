@@ -67,7 +67,9 @@ A field that cannot be used is outlined in red and named in the message under th
 form (and in a toast): `angle`, `indices`, `tool`, `theta`, `x`, `y`, `z`, `diameter`,
 `tool angle` or `name`. Retyping a field clears its outline. The inspector keeps
 your draft the same way it does for a flat tier: if you click another row while the
-form has unsaved changes, it asks whether to keep the draft or load the other row.
+form holds an unapplied change to a saved tier, the change is applied first, in one undo step,
+and the other row loads. The form asks whether to keep the draft or load the other row
+only for a new tier's draft or a change the design refuses (Chapter 4, "Losing an Unsaved Draft").
 
 ## The Concave Rows of the Tier Table
 

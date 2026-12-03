@@ -379,8 +379,19 @@ impl EpisodeSnapshot {
         (&self.source_features, &self.target_features)
     }
 
+    /// Validates the baseline and identity, then applies the saved state.
+    ///
+    /// [`EnvCore::build`] already validated the baseline and needs only the state application,
+    /// so it calls [`Self::restore_validated`] directly; the public `restore_episode` paths go
+    /// through this validating entry point.
     pub(super) fn restore(&self, core: &mut EnvCore) -> Result<(), EnvError> {
         self.validated_baseline(&core.base_design, &core.gem, &core.settings, &core.reward)?;
+        self.restore_validated(core)
+    }
+
+    /// Applies the saved state without repeating the baseline validation the caller already
+    /// performed (see [`Self::restore`]).
+    pub(super) fn restore_validated(&self, core: &mut EnvCore) -> Result<(), EnvError> {
         let current = self.current.apply(&core.base_design)?;
         core.current_design = current;
         core.base_eval = self.base_eval.clone();

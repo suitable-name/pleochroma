@@ -227,7 +227,9 @@ impl Design {
     /// ([`MeetConstraint::ScaleReference`]). A pavilion cut before it to the centerpoint only
     /// fixes the angles, so the girdle is where the size is set (`P1 Cut to centerpoint.`,
     /// `G1 Set stone size.`). A design with no such girdle tier falls back to the first
-    /// explicit-depth tier in cutting order. `None` when no tier has an explicit depth.
+    /// explicit-depth tier in cutting order. `None` when no tier has an explicit depth. A tier
+    /// cut to a center point ([`crate::design::TierTarget::CenterPoint`]) has no depth of its
+    /// own: it is never the sizing tier, whatever constraint it carries as its placeholder.
     ///
     /// No meet resolver is needed. [`flat_cutting_sections`] only ever moves a
     /// [`MeetConstraint::MeetNamed`] tier, so among the explicit-depth tiers the cutting order is
@@ -235,16 +237,21 @@ impl Design {
     /// this cheap enough for every `.asc` schedule build.
     #[must_use]
     pub fn sizing_tier(&self) -> Option<usize> {
-        let pinned =
-            |tier: &ConstraintTier| matches!(tier.constraint, MeetConstraint::ScaleReference(_));
-        self.tiers
-            .iter()
-            .position(|tier| pinned(tier) && is_girdle_angle(tier.angle_deg))
+        let pinned = |index: usize| {
+            matches!(
+                self.tiers[index].constraint,
+                MeetConstraint::ScaleReference(_)
+            ) && !matches!(
+                self.tier_target(index),
+                Some(crate::design::TierTarget::CenterPoint)
+            )
+        };
+        (0..self.tiers.len())
+            .find(|&index| pinned(index) && is_girdle_angle(self.tiers[index].angle_deg))
             .or_else(|| {
                 (0..SECTION_COUNT).find_map(|section| {
-                    self.tiers
-                        .iter()
-                        .position(|tier| pinned(tier) && section_of(tier) == section)
+                    (0..self.tiers.len())
+                        .find(|&index| pinned(index) && section_of(&self.tiers[index]) == section)
                 })
             })
     }

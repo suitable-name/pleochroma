@@ -228,10 +228,14 @@ fn relation_warnings(
     out
 }
 
-/// The recipe amounts keyed by selectable id, each clamped to `[0, conc_max]` under the recipe's
-/// treatments (`HostData::element_conc_max_split`), then scaled down together where a
-/// multi-element chromophore's elements exceed its `conc_max` (`HostData::cap_summed_amounts`).
-/// Unselectable ids and clamped amounts are reported in `warnings`.
+/// The recipe amounts keyed by selectable id, each clamped to `[0, conc_max]` and then capped
+/// together (`HostData::cap_summed_amounts`).
+///
+/// The bound is read under the split the recipe resolves with
+/// (`HostData::element_conc_max_split`): the Fermi model's for a recipe with growth chemistry,
+/// else the fixed split under the recipe's treatments. The cap scales the elements of a
+/// multi-element chromophore down together where they exceed its `conc_max`. Unselectable ids
+/// and clamped amounts are reported in `warnings`.
 pub(super) fn clamped_amounts(
     catalogue: &ChromophoreCatalogue,
     host: &HostData,
@@ -239,8 +243,6 @@ pub(super) fn clamped_amounts(
     warnings: &mut Vec<ResolveWarning>,
 ) -> BTreeMap<String, f64> {
     let selectable = catalogue.selectable_elements(&host.id);
-    let present = |id: &str| recipe.entries.iter().any(|e| e.id == id && e.amount > 0.0);
-    let split = host.treated_split(&recipe.treatments, &present);
     // One id may appear in several entries (a recipe read from a file): the entries add up to
     // one requested amount, which is clamped once.
     let mut requested: BTreeMap<String, f64> = BTreeMap::new();
@@ -251,6 +253,15 @@ pub(super) fn clamped_amounts(
         }
         *requested.entry(e.id.clone()).or_insert(0.0) += e.amount;
     }
+    // A bound depends on the split only through which species are empty. The Fermi model
+    // leaves none empty at any amount, so the requested amounts give the same bounds as the
+    // clamped ones `apply_treatments` resolves with and as the solver's search.
+    let split = if let (Some(input), Some(_)) = (&recipe.fermi, &host.fermi) {
+        super::fermi::split_for(host, &requested, input, &recipe.treatments)
+    } else {
+        let present = |id: &str| recipe.entries.iter().any(|e| e.id == id && e.amount > 0.0);
+        host.treated_split(&recipe.treatments, &present)
+    };
     let mut amounts: BTreeMap<String, f64> = BTreeMap::new();
     for (id, amount) in requested {
         let max = host.element_conc_max_split(&id, &split);
@@ -380,8 +391,9 @@ pub(super) struct Treated {
     pub(super) created: BTreeMap<String, f64>,
     /// `remove_centre` multipliers keyed by chromophore id.
     pub(super) removals: BTreeMap<String, Vec<Removal>>,
-    /// Whether the split comes from the Fermi model (charge neutrality already accounts for the
-    /// compensators, so a pair's compensator is not subtracted again).
+    /// Whether the split comes from the Fermi model. Charge neutrality already accounts for the
+    /// compensators there, so a pair's compensator is not subtracted again, and the split holds
+    /// the real share of every species, so a chromophore's `growth_chemistry_scale` applies.
     pub(super) charge_balanced: bool,
 }
 
@@ -395,7 +407,8 @@ pub(super) fn apply_treatments(
 ) -> Treated {
     if let (Some(input), Some(_)) = (&recipe.fermi, &host.fermi) {
         // Growth chemistry: the charge states come from the Fermi level; an anneal sets the
-        // conditions there instead of its fixed effects.
+        // conditions there instead of its fixed effects. `requires` guards those effects only,
+        // so it is not checked here: the conditions act on whatever the stone holds.
         for id in &recipe.treatments {
             if !host
                 .treatments
@@ -579,7 +592,14 @@ pub(super) fn effective_concentration(
                 .iter()
                 .map(|el| n_species(el, chromo.valence.as_deref()))
                 .sum();
-            total / n_own
+            // Bands fitted for another share of the element than the stones of the fit hold
+            // carry the factor between the two; it applies where the split is the real one.
+            let scale = if treated.charge_balanced {
+                chromo.growth_chemistry_scale.unwrap_or(1.0)
+            } else {
+                1.0
+            };
+            scale * total / n_own
         }
     }
 }

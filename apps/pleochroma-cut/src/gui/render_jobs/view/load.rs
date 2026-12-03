@@ -356,6 +356,8 @@ pub(super) fn apply_to_context(
     ctx.stone_width_mm = look.stone_width_mm;
     (ctx.yaw, ctx.pitch, ctx.camera_roll) = look.camera;
     ctx.camera_pan = look.camera_pan;
+    // The job's own framing, not the app's shift of the editor's picture.
+    ctx.frame_shift = 0.0;
     ctx.distance = look.distance;
     ctx.stone_pose = look.stone_pose;
     ctx.max_bounces = look.max_bounces;

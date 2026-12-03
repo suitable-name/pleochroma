@@ -5,11 +5,13 @@ configured remote, and how denoising and the TLS connection are handled across t
 handoff. For everything else see [the README](../README.md); for the
 `RemoteEndpoint` configuration itself see [settings.md](settings.md).
 
-## Protocol 45: Update the Whole Fleet Together
+## Protocol 46: Update the Whole Fleet Together
 
-The current protocol is **45**. It adds the remote-administration roles, the shader warm-up
-progress a worker reports while it prepares, and the RI range request that lets the Compute
-RI Ranges batch run on a worker; earlier versions appended the Stone Pose to the scene (44,
+The current protocol is **46**. It adds the remote-administration roles, the shader warm-up
+progress a worker reports while it prepares, the RI range request that lets the Compute
+RI Ranges batch run on a worker, and the pattern-score request that lets a worker rate the
+finalists of Design Paths (the figures by region and the tilt profile of a stone already
+solved; the search itself stays on the app's computer); earlier versions appended the Stone Pose to the scene (44,
 see below), the camera pan (43), the HDR map turn and the stone estimator (42), Tray
 Reflection (41) and Stone Shadow (40).
 Each worker computes its own map; map bytes never cross the wire. A live viewport request gets a Preview
@@ -54,7 +56,7 @@ the Stone Shadow's map itself, for the posed stone.
 Beam tracing is retired and is an optional build feature (`beam`, for example `cargo build -p
 pleochroma-worker --features beam`). Only builds with the feature send or render beam tiles.
 The wire definition (`BeamTileRequest`, `StreamEvent::BeamTiles`) is in every build, so beam
-and standard builds of protocol 45 pair at the handshake. A worker or coordinator built
+and standard builds of protocol 46 pair at the handshake. A worker or coordinator built
 without the feature answers every `BeamTileRequest` with `StreamEvent::Error` (code
 `UNSUPPORTED_REQUEST`, 5) and keeps the connection; a standard coordinator does not forward
 beam tiles. A beam build of the app treats that error like a lost worker: the tiles move to

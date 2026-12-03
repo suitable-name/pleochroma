@@ -29,6 +29,17 @@ Objective and optimizer settings in effect (plan and acceptance criteria:
   The action objective uses verified teacher demonstrations and measured rollout proposals
   from fresh zero-gain searches. Resume retains compatible observations, labels, weights
   and Adam moments. Compare deployment scores when the loss revision changes.
+- **Imitation objective revision 5 (2026-12-01): no more zero-collapse floor.** Measured-flat
+  component slopes (`|slope| <= 1e-4` points/degree) and bounded-search-miss gains
+  (`gain <= 1e-3` points) are masked out of the supervision instead of being supervised as
+  zeros, so the loss no longer rewards "predict zero" and the informative entries get the full
+  gradient. Every term now carries its zero-prediction baseline in the stats
+  (`zero_loss`, `zero_sens`, `zero_action`, `zero_gain`) and in the TTY line
+  (`loss X (zero Y)`): a run whose loss sits at the baseline has collapsed, not converged.
+- **`--lr-floor <X>`** floors the learning-rate decay at a fraction of the peak rate for both
+  algorithms (default `0` = decay to zero, the historical behavior; `0.1` keeps the late
+  updates of a run alive). It is part of the recovery identity, so a resume cannot change it
+  silently.
 - **`--weight-decay <X>`** adds L2 decay to the shared Adam optimizer (both algorithms, default
   `0` = off). It is part of the recovery identity, so a resume cannot change it silently.
 - **Bounded optical coalescing** for sparse Fast batches, from
@@ -115,8 +126,11 @@ gradient line-search candidates and, if all fail, tries at most eight additional
 attempts on two deterministically ranked tiers. This bounded search is not a global oracle.
 Only improving, evaluated actions become behavior targets; failure supplies no action label.
 The loss combines component Huber, verified squashed-action Huber (`--action-coeff`, default 1),
-verified-action cosine, and gain Huber. Statistics include `action_loss` and `action_samples`
-separately, so zero loss with no verified action labels is distinguishable from accurate fitting.
+verified-action cosine, and gain Huber. Measured-flat slopes and bounded-search-miss gains are
+masked (objective revision 5), so the component term trains only on informative entries.
+Statistics include `action_loss`, `action_samples` and the zero-prediction baselines
+`zero_loss`/`zero_sens`/`zero_action`/`zero_gain`, so a collapsed run (loss at its baseline) is
+distinguishable from accurate fitting.
 The shared observation includes the seven normalized objective coefficients and source/target
 material, lighting, geometry, task, and fidelity context. Observation widths are exported by the
 AI crate; the trainer does not duplicate their numeric dimensions.
@@ -560,7 +574,7 @@ Recovery retains saved model/optimizer/RNG/episode state. Replay and cached teac
 are retained when the environment arithmetic matches. When it changes, those labels and
 the oracle cache are cleared with an explicit warning: an action may project differently
 under the new arithmetic. Training keeps its saved iteration, configuration and optimizer;
-cross-revision bitwise replay is not promised. The current execution revision is `cuda-env-v7`.
+cross-revision bitwise replay is not promised. The current execution revision is `cuda-env-v8`.
 Validation caches and completed-case journals bind the physics
 and policy backend identities. The CLI uses separate versioned journal directories for the execution route, preserving older
 journals. Inside a route, incompatible or corrupt identities are refused rather than silently
@@ -598,6 +612,15 @@ Only after these pass, resume with the newly built CUDA CLI. Check that `environ
 progress/statistics files for comparing phase times. A quiet GPU during exact geometry work is
 possible; a CUDA label alone does not show how much work reached the accelerator. Do not infer
 speedup from kernel-launch counts or reduce worker counts without that measurement.
+
+### CUDA biaxial parity (`cuda-env-v8`)
+
+The genuinely-biaxial branch of the CUDA `wave_index` now mirrors the CPU's shifted Fresnel
+solve (`y = x - 1/n_beta^2`, coefficient differences from Sterbenz-exact index differences,
+roots paired via their product). Weakly birefringent materials previously used the naive
+`B^2 - 4C` form, which keeps only two f32 digits near a degeneracy and could bind the wrong
+eigenmode near an optic axis; they now score with the CPU indices. Replay, oracle and
+validation caches of `cuda-env-v7` are not mixed with this route.
 
 ### CUDA projection and scheduling (`cuda-env-v7`)
 
@@ -691,7 +714,8 @@ evidence about the proposal it actually executed. Accepted proposals provide pos
 Rejected proposals supply a one-sided preference for abstaining over repeating that proposal.
 Old replay rows without measured rollout evidence keep their original masks. The gain target
 continues to describe the bounded teacher search. Telemetry records the objective revision
-(`balanced-action-vector-v4` for this loss). Compare certified endpoints across revisions.
+(`balanced-action-vector-v5` for this loss) and the zero-prediction baselines of every term.
+Compare certified endpoints across revisions.
 
 Validation selects distinct connected design families before additional material
 contexts. Reports distinguish entries, families, and objective cases. Imitation

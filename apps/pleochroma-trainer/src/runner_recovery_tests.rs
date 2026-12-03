@@ -636,10 +636,12 @@ fn device_and_imitation_step_size_are_the_only_ignored_config_fields() {
     runner.cfg.imitation.learning_rate *= 0.5;
     runner.cfg.imitation.max_grad_norm *= 4.0;
     assert!(accepted(&runner.cfg));
-    let changes: [fn(&mut RunConfig); 3] = [
+    let changes: [fn(&mut RunConfig); 5] = [
         |cfg| cfg.seed += 1,
         |cfg| cfg.ppo.learning_rate *= 0.5,
         |cfg| cfg.imitation.mini_batch_size += 1,
+        |cfg| cfg.ppo.lr_floor = 0.1,
+        |cfg| cfg.imitation.lr_floor = 0.5,
     ];
     for change in changes {
         let mut changed = runner.cfg.clone();

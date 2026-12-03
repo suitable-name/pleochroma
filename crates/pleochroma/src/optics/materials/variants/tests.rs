@@ -305,8 +305,9 @@ fn a_pleochroic_variant_applied_keeps_is_pleochroic_and_its_sets() {
         );
         assert_eq!(applied.absorption, variant.absorption, "{}", variant.key);
         assert_eq!(applied.absorption_unit, variant.unit, "{}", variant.key);
-        // The o and e sets stay different, except for a colorless variant (both empty).
-        if !colorless {
+        // The o and e sets stay different, except for a colorless variant (both empty) and for
+        // Cobalt Green, whose derived Co3+ bands carry no polarisation (one set for both rays).
+        if !colorless && variant.key != "sapphire.cobalt_green" {
             assert_ne!(
                 applied.absorption.o_ray, applied.absorption.e_ray,
                 "{}: the o and e sets stay different",

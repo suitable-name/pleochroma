@@ -92,8 +92,25 @@ fn random_recipe(
     max_items: usize,
     max_frac: f64,
 ) -> Option<ColorRecipe> {
+    random_recipe_of(
+        &cat().selectable_elements(host_id),
+        host_id,
+        rng,
+        max_items,
+        max_frac,
+    )
+}
+
+/// [`random_recipe`] over the items `ids` of the host instead of all its selectable ones.
+fn random_recipe_of(
+    ids: &[String],
+    host_id: &str,
+    rng: &mut Rng,
+    max_items: usize,
+    max_frac: f64,
+) -> Option<ColorRecipe> {
     let host = cat().host(host_id)?;
-    let mut ids = cat().selectable_elements(host_id);
+    let mut ids = ids.to_vec();
     if ids.is_empty() {
         return None;
     }
@@ -381,6 +398,11 @@ fn criterion_2_pairing_regression_and_pure_host() {
 
 /// Criterion 3: 200 reproducibly seeded recipes of <= 3 items (amounts <= 0.5 c_max) in corundum,
 /// beryl, garnet and tanzanite: dE <= 1 for >= 95 %, <= 2 for 100 %, `reachable` iff dE <= 1.
+///
+/// The recipes hold the items the solver searches without growth chemistry
+/// (`fixed_split_elements`). On a host with a Fermi model the other elements color a recipe
+/// without growth chemistry too (at the undoped Fermi level), but the solver leaves them out,
+/// so a recipe of copper and silicon is none it can find again.
 #[test]
 fn criterion_3_round_trip_of_200_seeded_recipes() {
     let mut rng = Rng(0x00C0_1042_5EED);
@@ -389,7 +411,8 @@ fn criterion_3_round_trip_of_200_seeded_recipes() {
     let mut worst: Vec<String> = Vec::new();
     for host in hosts {
         for _ in 0..50 {
-            let recipe = random_recipe(host, &mut rng, 3, 0.5).expect("host has items");
+            let ids = cat().fixed_split_elements(host);
+            let recipe = random_recipe_of(&ids, host, &mut rng, 3, 0.5).expect("host has items");
             let target = colors_of(&recipe, REF_MM, Illuminant::D65).unpolarised.lab;
             let res = solve_physics(cat(), host, target, None, REF_MM_F32, &[]);
             total += 1;
@@ -973,9 +996,12 @@ fn criterion_6_built_in_sanity_at_least_6_of_8() {
 // Criterion 10
 // ---------------------------------------------------------------------------------------------
 
-/// Pinned band fixture of corundum + 0.20 wt% Cr2O3 at 5 mm, for `data_version` 6:
+/// Pinned band fixture of corundum + 0.20 wt% Cr2O3 at 5 mm, for `data_version` 7:
 /// `(centre nm, fwhm cm^-1, peak mm^-1)` per mode, sorted by centre.
-const PINNED_DATA_VERSION: u32 = 6;
+///
+/// The recipe carries no growth chemistry, so chromium is all Cr3+ under the fixed split and the
+/// bands are those of `data_version` 6.
+const PINNED_DATA_VERSION: u32 = 7;
 const PINNED_O: [(f32, f32, f32); 5] = [
     (345.0, 3687.4, 0.032_346),
     (404.36, 3286.7002, 1.02598),
@@ -1180,8 +1206,10 @@ fn criterion_12_consistency_checks() {
         c.suspect.is_some() || c.bands.iter().any(|b| b.suspect.is_some())
     };
     assert!(flagged("diamond", "GR1"), "GR1 must be flagged");
+    // The needle carries the bracket: the trapped-hole pairs of the growth chemistry
+    // ("Cr4+ (h.-Cr3+)" and "Fe4+ (h.-Fe3+)") hold the hole sign too and are not flagged.
     assert!(
-        flagged("corundum", "h\u{2022}"),
+        flagged("corundum", "[h\u{2022}"),
         "[h.-Fe3+] must be flagged"
     );
 }

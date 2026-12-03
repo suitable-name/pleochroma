@@ -2,7 +2,7 @@
 
 use super::{DEEP_SOLVE_ACTIVITY_ID, LAST_DEEP_SOLVE_DELTAS, RunProvenance};
 use crate::{
-    EditorModel, MainWindow,
+    EditorModel, MainWindow, PathsModel,
     gui::{
         editor::{
             auto_solve, deep_solve,
@@ -164,9 +164,13 @@ fn begin_deep_solve_run(
 ) {
     // Also rejects a Solve or Optimize already running. All three read the `*_running` flags
     // directly, not the derived `EditorModel.busy_action`
-    // (see `tier_actions::setup_solve_callback`).
+    // (see `tier_actions::setup_solve_callback`). A Design Paths run counts too.
     let model = ui.global::<EditorModel>();
-    if model.get_deep_solve_running() || model.get_solve_running() || model.get_optimize_running() {
+    if model.get_deep_solve_running()
+        || model.get_solve_running()
+        || model.get_optimize_running()
+        || ui.global::<PathsModel>().get_running()
+    {
         return;
     }
     let mut st = state.borrow_mut();
@@ -325,6 +329,12 @@ fn apply_deep_solve_outcome(
                 .set_deep_solve_status("Deep Solve cancelled.".into());
             ui.global::<EditorModel>()
                 .set_deep_solve_status_is_problem(false);
+        }
+        deep_solve::DeepSolveOutcome::Failed(message) => {
+            ui.global::<EditorModel>()
+                .set_deep_solve_status(format!("Deep Solve could not run: {message}").into());
+            ui.global::<EditorModel>()
+                .set_deep_solve_status_is_problem(true);
         }
         deep_solve::DeepSolveOutcome::Completed {
             solved,

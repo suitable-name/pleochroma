@@ -1,4 +1,4 @@
-# pleochroma-worker — trust model (protocol 45)
+# pleochroma-worker — trust model (protocol 46)
 
 What `serve` actually protects, what it doesn't, and what each security-relevant flag
 costs you. For the commands themselves see [the README](../README.md); for how the
@@ -9,7 +9,7 @@ makes two questions load-bearing: *who may connect*, and *what may they make thi
 machine do*. They are answered by different mechanisms and it is worth keeping them
 apart.
 
-This page describes wire protocol **45** (Pleochroma 0.12.2). Every app, the coordinator
+This page describes wire protocol **46** (Pleochroma 0.12.3). Every app, the coordinator
 and every worker must run the same version; a peer on another protocol is refused at
 the handshake. The window (the default) and `--headless` use the same code paths, so
 everything below holds for both.
@@ -306,7 +306,7 @@ receives it.
 A coordinator can announce itself as `_pleochroma._tcp` so an app can list it. The TXT
 record has two public values and no secret:
 
-- `v`: the protocol version (45);
+- `v`: the protocol version (46);
 - `ca`: 16 hex characters, the first 8 bytes of SHA-256 over the CA fingerprint.
 
 The tag lets an app skip coordinators of other owners without revealing the CA

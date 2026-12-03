@@ -177,8 +177,8 @@ fn edit_a_tier() -> Guide {
             "Set Meets to Named Facet(s) (Facets segment).",
             "Facet Names: Girdle, then press Enter.",
         ])
-        .check("the detail line under P1's indices reads meets Girdle, and the status strip says: Pavilion has no anchor: add a tier with an exact scale value.")
-        .why("Exact Scale Value states the depth outright. Named Facet(s) closes this tier against the facets you name. P1 is the only tier of the pavilion, so with its scale value gone the pavilion has nothing exact to hang its depths on, and the solver says so. That message is expected here: the next step undoes the change.")
+        .check("the detail line under P1's indices reads meets Girdle, and the status strip says: Pavilion has no anchor: set one of its tiers to Center Point, or give one a depth or a girdle thickness.")
+        .why("Exact Scale Value states the depth outright. Named Facet(s) closes this tier against the facets you name. P1 is the only tier of the pavilion, so with its scale value gone the pavilion has nothing exact to hang its depths on (no Center Point, no depth, no girdle thickness), and the solver says so. That message is expected here: the next step undoes the change.")
         .goal(
             Goal::tier(EDITED_NAME, -41.0).with_meet(MeetKind::Named),
             "P1 meeting a named facet",
@@ -208,7 +208,7 @@ fn edit_a_tier() -> Guide {
         )
         .actions([
             "Click + Add Tier to start a new tier; the form then offers Add This Tier.",
-            "If the form holds changes you have not applied when you pick another row, it asks whether to keep the draft.",
+            "If you pick another row while the form holds a change, the change is applied first. The form asks only when the design cannot take the value, or when a new tier has not been added yet.",
         ])
         .why("Every control is unlocked again."),
     )

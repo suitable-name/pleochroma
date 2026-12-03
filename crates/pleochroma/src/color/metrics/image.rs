@@ -50,8 +50,8 @@ fn validate_request(r: &OpticalImageRequest<'_>) -> Result<usize, OpticalImageEr
         return Err(OpticalImageError::ResourceLimit);
     }
     let projection = r.projection_size.unwrap_or([r.width, r.height]);
-    // The offset cameras are rebuilt from the orbit pose, so scintillation cannot run
-    // without one (and a degenerate pose cannot build a camera).
+    // The rock turns the request camera itself, but scintillation is still only asked for
+    // with a valid orbit pose (a missing or degenerate pose is refused).
     if r.want_scintillation
         && !r
             .pose

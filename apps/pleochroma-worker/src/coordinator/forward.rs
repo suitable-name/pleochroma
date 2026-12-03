@@ -1,5 +1,5 @@
-//! The two steps `serve_tilt` and `serve_ri_range` share when they forward a request whole to one
-//! idle joined worker: arming the worker socket and writing the request, and waiting for an idle
+//! The three steps `serve_tilt`, `serve_ri_range` and `serve_pattern_score` share when they forward
+//! a request whole to one idle joined worker: arming the worker socket and writing the request, and waiting for an idle
 //! worker to check out.
 
 use super::{

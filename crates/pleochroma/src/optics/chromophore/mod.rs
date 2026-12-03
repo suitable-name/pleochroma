@@ -22,7 +22,8 @@ pub use fluorescence::{
 pub use recipe::{ColorRecipe, RecipeEntry, ResolveError, ResolveWarning, ResolvedBands};
 pub use resolve::resolve;
 pub use solver::{
-    BodyColorSolution, BodyColorTarget, Cancelled, FantasySolution, MAX_EVALS, SolveRequest,
+    Alternative, BodyColorSolution, BodyColorTarget, Cancelled, DEFAULT_MAX_ITEMS, FantasySolution,
+    MAX_ALTERNATIVES, MAX_EVALS, MAX_ITEMS_LIMIT, ProgressSnapshot, SolveProgress, SolveRequest,
     SolveResult, TreatmentPolicy, solve_body_color, solve_fantasy, solve_fantasy_lab,
     solve_physics, solve_physics_with,
 };

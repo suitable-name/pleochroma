@@ -5,7 +5,7 @@
 //! an unreachable Fermi level); the others say "Risk".
 
 use super::{
-    Atmosphere, FermiData, Growth,
+    Atmosphere, CheckLimits, FermiData, FermiElementData, Growth,
     solve::{ElementState, Reach},
 };
 
@@ -34,7 +34,7 @@ impl Verdict {
 }
 
 /// One finding of the check.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckReason {
     /// Rule id (`"C1"` ... `"C9"`, plan section 5).
     pub rule: &'static str,
@@ -49,7 +49,7 @@ pub struct CheckReason {
 }
 
 /// The verdict and its reasons, worst first.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CrystalCheck {
     /// The worst verdict of the reasons (`Pass` without reasons).
     pub verdict: Verdict,
@@ -70,29 +70,102 @@ pub(super) struct CheckInput<'a> {
     pub vacancies_ppma: f64,
 }
 
-/// Solubility in ppma at `t` (K) from `[T, ppma]` points: linear in `ln` against `1/T`,
-/// extrapolated from the two nearest points (one point: that value).
-fn solubility_at(points: &[[f64; 2]], t: f64) -> Option<f64> {
+/// A solubility read from an element's `[T, ppma]` points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Solubility {
+    /// The amount the crystal holds, in ppma.
+    ppma: f64,
+    /// The lowest and the highest measured temperature, in K.
+    measured_k: (f64, f64),
+    /// How far (K) the asked temperature lies outside the measured ones; 0 between them.
+    beyond_k: f64,
+}
+
+/// Solubility at `t` (K) from `[T, ppma]` points: linear in `ln` against `1/T`.
+///
+/// Outside the measured temperatures the line through the two nearest points is continued, and
+/// `beyond_k` says how far that reaches (one point: that value at every temperature). Two
+/// points at one temperature have no line between them; the lower value is taken.
+fn solubility_at(points: &[[f64; 2]], t: f64) -> Option<Solubility> {
     let mut pts: Vec<[f64; 2]> = points.to_vec();
     pts.sort_by(|a, b| a[0].total_cmp(&b[0]));
-    match pts.as_slice() {
-        [] => None,
-        [only] => Some(only[1]),
-        _ => {
-            let i = pts
-                .windows(2)
-                .position(|w| t <= w[1][0])
-                .unwrap_or(pts.len() - 2);
-            let ([t0, s0], [t1, s1]) = (pts[i], pts[i + 1]);
+    let measured_k = (pts.first()?[0], pts.last()?[0]);
+    let beyond_k = (measured_k.0 - t).max(t - measured_k.1).max(0.0);
+    let ppma = if pts.len() == 1 {
+        pts[0][1]
+    } else {
+        let i = pts
+            .windows(2)
+            .position(|w| t <= w[1][0])
+            .unwrap_or(pts.len() - 2);
+        let ([t0, s0], [t1, s1]) = (pts[i], pts[i + 1]);
+        if t1 <= t0 {
+            s0.min(s1)
+        } else {
             let (x0, x1, x) = (1.0 / t0, 1.0 / t1, 1.0 / t);
             let slope = (s1.ln() - s0.ln()) / (x1 - x0);
-            Some(slope.mul_add(x - x0, s0.ln()).exp())
+            slope.mul_add(x - x0, s0.ln()).exp()
         }
-    }
+    };
+    Some(Solubility {
+        ppma,
+        measured_k,
+        beyond_k,
+    })
 }
 
 fn celsius(t: f64) -> f64 {
     (t - 273.15).round()
+}
+
+/// An amount in ppma as the reasons print it: one decimal below 10, none from there.
+fn amount_text(ppma: f64) -> String {
+    if ppma < 10.0 {
+        format!("{ppma:.1}")
+    } else {
+        format!("{ppma:.0}")
+    }
+}
+
+/// Rule C1: an element above its solubility at the temperature where the charge states settle.
+///
+/// "Fails" between the measured temperatures and up to `solubility_trust_k` beyond them. Farther
+/// out the solubility is an extrapolation no source backs, and the rule says "Risk".
+fn solubility_reason(
+    e: &FermiElementData,
+    lim: &CheckLimits,
+    temperature_k: f64,
+    st: &ElementState,
+) -> Option<CheckReason> {
+    let sol = solubility_at(&e.solubility, temperature_k)?;
+    let over = st.ppma > sol.ppma;
+    if !over {
+        return None;
+    }
+    let el = st.element.as_str();
+    let phase = e.second_phase.as_deref().unwrap_or("a second phase");
+    let (have, at_c, holds) = (st.ppma, celsius(temperature_k), amount_text(sol.ppma));
+    let (verdict, text) = if sol.beyond_k <= lim.solubility_trust_k {
+        (
+            Verdict::Fails,
+            format!(
+                "{el}: {have:.0} ppma is more than the crystal holds at {at_c:.0} °C (about \
+                 {holds} ppma); {phase} forms."
+            ),
+        )
+    } else {
+        (
+            Verdict::Risk,
+            format!(
+                "{el}: {have:.0} ppma may be more than the crystal holds at {at_c:.0} °C (about \
+                 {holds} ppma, extrapolated from measurements between {:.0} and {:.0} °C); \
+                 {phase} may form.",
+                celsius(sol.measured_k.0),
+                celsius(sol.measured_k.1)
+            ),
+        )
+    };
+    Some(reason("C1", verdict, Some(el), text, &e.solubility_source))
 }
 
 fn reason(
@@ -123,22 +196,7 @@ fn element_reasons(
         return out;
     };
     let el = st.element.as_str();
-    if let Some(sol) = solubility_at(&e.solubility, input.temperature_k)
-        && st.ppma > sol
-    {
-        let phase = e.second_phase.as_deref().unwrap_or("a second phase");
-        out.push(reason(
-            "C1",
-            Verdict::Fails,
-            Some(el),
-            format!(
-                "{el}: {:.0} ppma is more than the crystal holds at {:.0} °C (about {sol:.0} ppma); {phase} forms.",
-                st.ppma,
-                celsius(input.temperature_k)
-            ),
-            &e.solubility_source,
-        ));
-    }
+    out.extend(solubility_reason(e, lim, input.temperature_k, st));
     if e.risks.iter().any(|r| r == "metal_reduction")
         && (input.atmosphere == Atmosphere::Reducing || input.ef > lim.metal_reduction_ef_ev)
     {
@@ -269,5 +327,36 @@ pub(super) fn check(fermi: &FermiData, input: &CheckInput<'_>) -> CrystalCheck {
     CrystalCheck {
         verdict: reasons.iter().map(|r| r.verdict).max().unwrap_or_default(),
         reasons,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::solubility_at;
+
+    /// Magnesium's two points: 30 ppma at 1993.15 K and 70 ppma at 2153.15 K.
+    const MG: [[f64; 2]; 2] = [[1993.15, 30.0], [2153.15, 70.0]];
+
+    #[test]
+    fn the_solubility_follows_the_points_and_says_how_far_it_extrapolates() {
+        let at = |t: f64| solubility_at(&MG, t).expect("two points");
+        assert!((at(1993.15).ppma - 30.0).abs() < 1e-9);
+        assert!((at(2153.15).ppma - 70.0).abs() < 1e-9);
+        let inside = at(2063.15);
+        assert!(inside.ppma > 30.0 && inside.ppma < 70.0, "{inside:?}");
+        assert!(inside.beyond_k.abs() < 1e-12, "{inside:?}");
+        // The melt is 146.85 K above the last point, a flux at 1500 K 493.15 K below the first.
+        assert!((at(2300.0).beyond_k - 146.85).abs() < 1e-9);
+        let flux = at(1500.0);
+        assert!((flux.beyond_k - 493.15).abs() < 1e-9, "{flux:?}");
+        assert!(flux.ppma < 1.0, "{flux:?}");
+        assert!(solubility_at(&[], 2000.0).is_none());
+    }
+
+    #[test]
+    fn two_points_at_one_temperature_give_the_lower_value() {
+        let twice = [[1500.0, 10.0], [1500.0, 20.0]];
+        let sol = solubility_at(&twice, 1800.0).expect("two points");
+        assert!((sol.ppma - 10.0).abs() < 1e-12, "{sol:?}");
     }
 }

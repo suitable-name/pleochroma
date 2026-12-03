@@ -15,6 +15,7 @@ pub mod curve_path;
 pub mod custom_materials;
 pub mod dialog_color;
 pub mod dispersion_editor;
+pub mod element_names;
 pub mod offered_lighting;
 pub mod physics_solver;
 pub mod physics_state;

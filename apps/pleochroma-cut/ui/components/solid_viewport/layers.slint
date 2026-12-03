@@ -145,6 +145,26 @@ export component SolidViewportLayers inherits Rectangle {
         image-rendering: pixelated;
         image-fit: fill;
     }
+    // The rock layers (static when rocked, viewer's reflection): a second transparent image of the
+    // same size and place as the diagnostics image.
+    if !root.placeholder_only && SolidPreviewModel.path_selected && ViewportModel.has_render && ViewportModel.trace_refusal == "" && !ViewportModel.trace_stale && OpticalModel.enabled && OpticalModel.ready && OpticalModel.pattern_ready: Image {
+        width: min(root.width, root.height * OpticalModel.aspect);
+        height: self.width / OpticalModel.aspect;
+        x: (root.width - self.width) / 2;
+        y: (root.height - self.height) / 2;
+        source: OpticalModel.pattern_image;
+        image-rendering: pixelated;
+        image-fit: fill;
+    }
+    if !root.placeholder_only && SolidPreviewModel.path_selected && ViewportModel.has_render && ViewportModel.trace_refusal == "" && !ViewportModel.trace_stale && OpticalModel.enabled && OpticalModel.ready && OpticalModel.pattern_sensed && (OpticalModel.static_when_rocked || OpticalModel.viewer_reflection) && !OpticalModel.pattern_from_above: Text {
+        x: 8px;
+        y: root.height - self.height - 8px;
+        width: root.width - 16px;
+        text: "Rock layers: shown from above the girdle only.";
+        color: Theme.text-secondary;
+        font-size: 10px;
+        wrap: word-wrap;
+    }
 
     // Both Ray-Traced choices show the base color only: the footnote says so when the material has
     // a color pattern.

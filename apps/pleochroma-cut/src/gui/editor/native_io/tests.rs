@@ -294,9 +294,9 @@ fn a_current_result_passes_through_and_a_foreign_kind_is_a_failure() {
     assert!(matches!(current, Ok(ref solved) if solved.is_empty()));
     let foreign = classify_solve_result(
         false,
-        SolveOutcome::Verified(Err(
+        SolveOutcome::Verified(Err(pleochroma_cut_core::DesignSolveError::Solve(
             pleochroma::geometry::meet_solver::SolveError::Cancelled,
-        )),
+        ))),
     );
     assert!(matches!(foreign, Err(SolveFailure::Failed(_))));
 }

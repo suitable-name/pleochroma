@@ -231,9 +231,11 @@ facet, whose Lambertian bounce was replaced (section 11).
   polished dispatch is replaced by a GGX rough dielectric
   (`raytracer/surface/ground.rs::apply_ground_bounce`; Walter et al. 2007, visible normals
   of Heitz 2018). One broadband `r_unpol` from the **hero** channel (clamped
-  `[1e-4, 1 - 1e-4]`) still selects reflect or transmit for every channel and is folded into
-  `path_pdf`. A micro-normal `m` is drawn from the anisotropic visible-normal distribution
-  about the macro normal, the exact mirror or Snell law gives the direction at `m`, and the
+  `[0.02, 0.98]`, the `R_UNPOL_SELECT_MIN/MAX` of `refraction/mod.rs`; `0.98` past the
+  critical angle) still selects reflect or transmit for every channel; the probability of the
+  branch drawn (`r_sel` or `1 - r_sel`) is folded into `path_pdf`. A micro-normal `m` is
+  drawn from the anisotropic visible-normal distribution about the macro normal, the exact
+  mirror or Snell law gives the direction at `m`, and the
   throughput is `F(m)/r_sel` (or `(1 - F(m))/(1 - r_sel)`) times the masking ratio
   `G2(i, o)/G1(i)`, **divided by the tabulated directional albedo** of the whole event
   (`surface/compensation.rs`: a deterministic quadrature of `E(alpha, cos, n2/n1)` on a
@@ -255,14 +257,21 @@ facet, whose Lambertian bounce was replaced (section 11).
   index `n1`, `1 - exp(-(4 pi n1 Rq cos(theta_i)/lambda)^2)`; transmission into `n2`,
   `1 - exp(-(2 pi Rq |n1 cos(theta_i) - n2 cos(theta_t)|/lambda)^2)`, with `Rq = 0` giving
   exactly 0 and no cap. It falls as `lambda^-2`, so a poor polish hazes blue. The event
-  (`surface/dispatch.rs`): with probability `TIS_r(hero)` a micro-normal is drawn from the
-  anisotropic GGX visible-normal distribution about the macro normal, and the **unchanged**
-  polished dispatch runs at that normal (Lekner uniaxial entry, biaxial modes, TIR, exit
-  splitting and the Mueller rotation all take any normal). Afterwards the throughput is
-  corrected for the branch that happened, channel by channel: halo `TIS_t/TIS_r` for a
-  transmission, specular `(1 - TIS_t)/(1 - TIS_r)`, each at the channel's own wavelength
-  against the hero's, with the factors clamped like the other `path_pdf` factors. A halo
-  direction that ends on the wrong side of the macro surface is killed. The halo width is
+  (`surface/dispatch.rs`): with the hero's halo probability
+  `P = clamp(max(TIS_r, TIS_t), 1e-4, 1 - 1e-4)` (`halo_probability`) a micro-normal is drawn
+  from the anisotropic GGX visible-normal distribution about the macro normal, and the
+  **unchanged** polished dispatch runs at that normal (Lekner uniaxial entry, biaxial modes,
+  TIR, exit splitting and the Mueller rotation all take any normal). Afterwards
+  (`finish_facet_surface`) the throughput of every channel `c` is scaled by the true scatter
+  fraction of what happened over the probability used: `TIS(c) / P` for the halo branch and
+  `(1 - TIS(c)) / (1 - P)` for the specular branch, where `TIS` is `TIS_r` of the channel's
+  own wavelength when the event reflected and `TIS_t` when it transmitted. The halo scale also
+  carries the Smith masking `G1` of the outgoing direction; a halo direction that ends on
+  the wrong side of the macro surface carries masking 0 and is killed.
+  `path_pdf` takes the probability the channel's own technique would have drawn the branch
+  with: `clamp(max(TIS_r(c), TIS_t(c)))` for the halo, one minus that (clamped likewise) for
+  the specular branch. A transmission's share of the staged exit-split radiance is scaled by
+  the same factor. The halo width is
   `alpha = 2 Rq/l_c` (the Beckmann width for a Gaussian-correlated surface, `l_c` the
   correlation length), interpolated log-log between the four presets because the packed
   word stores `Rq` and not `l_c`. Presets: Mirror `Rq` 1 nm (`l_c` 0.20 um, `alpha`
@@ -856,6 +865,20 @@ those pixels through unfiltered, so the reflection stays noisier than the direct
 - **Frosted entry mode draw** ignores incident polarisation (section 2.3).
 - **`spectral_mis_weight` fallback** to weight 1.0 when the density sum underflows
   (section 1).
+- **The three spectral-MIS weight sites disagree on the underflow edge case.** When the
+  density sum (over all channels, or over a channel's family) is at most `1e-12`,
+  `color.rs::spectral_mis_weight` and the family weight of
+  `color.rs::integrate_channels_to_xyz_families` return 1.0, while the collected-leaf weight
+  `refraction/exit_split.rs::leaf_mis_weight` returns 0.0 (the leaf is dropped). The case is a
+  "should not happen" one (a live hero keeps its own density in every family it belongs to);
+  `leaf_mis_weight` also returns 0.0 when the hero is not in the family, which is the correct
+  value there.
+- **The closed-form uniaxial TIR branch assumes total reflection.** A channel past its own
+  critical angle skips the boundary solve and keeps its Stokes vector and `path_pdf` unchanged,
+  which takes the total reflectance as exactly 1 (`refraction/tir.rs::apply_tir_bounce`). The
+  solve returns 1 within 1e-3 there, bounded by
+  `uniaxial_fresnel/tests.rs::internal_total_reflectance_is_one_past_the_critical_angle`. The
+  hero's solve still runs, for the o-to-e relabelling probability.
 - **Chromatic termination at interior events**: a companion whose direction diverges at
   an entry event loses its radiance for the rest of the trace (only the exit event is
   split), and the mismatched fraction is re-sampled by other samples that draw that

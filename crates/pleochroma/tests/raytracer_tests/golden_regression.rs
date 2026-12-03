@@ -194,6 +194,7 @@ fn studio_environment_samples_are_pinned_to_current_values() {
 /// `evaluate_gem_optical_metrics` golden values at a face-up pose; any change to the metrics
 /// moves them. Five of the six metric fields are pinned (`doubling_arcmin` is not). Pinned
 /// bit for bit on the platform named at `studio_rig_trace_output_is_pinned_to_current_values`.
+/// Scintillation was re-pinned because its time term is a rock now, no longer a yaw.
 #[test]
 fn optical_metrics_are_pinned_to_current_values() {
     let planes = StandardGemCuts::standard_round_brilliant();
@@ -215,7 +216,7 @@ fn optical_metrics_are_pinned_to_current_values() {
     let want = [
         0x418f_4899,
         0x40b5_ed0c,
-        0x421f_d86a,
+        0x4228_67b1,
         0x4213_c2dd,
         0x4234_98d6,
     ];

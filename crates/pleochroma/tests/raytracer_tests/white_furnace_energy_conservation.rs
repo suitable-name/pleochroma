@@ -282,9 +282,14 @@ fn frosted_girdle_birefringent_white_furnace_energy_conservation_holds() {
 /// stone, which is common across a groove. The truncated fraction is the dropped intensity
 /// per traced stone sample over the eight channels that share a sample's unit throughput;
 /// that share of the environment's radiance is added to the mean, and the corrected mean must
-/// meet the bare tolerance. The counter exists in debug builds only, so a release build
-/// reports `0` and adds nothing.
+/// meet the bare tolerance. The counter exists in debug builds only, so a build without
+/// `debug_assertions` would assert the bare tolerance on the uncorrected mean, a different
+/// invariant; the test is ignored there.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug-only exit-split truncation counter to correct the mean"
+)]
 fn concave_fixture_white_furnace_energy_conservation_holds() {
     const L0: f32 = 2.5;
     const SAMPLES_PER_PIXEL: u32 = CONCAVE_SAMPLES_PER_PIXEL;

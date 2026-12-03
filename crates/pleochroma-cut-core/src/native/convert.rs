@@ -64,6 +64,9 @@ pub(super) const fn native_tier_target_from(target: TierTarget) -> NativeTierTar
         TierTarget::DepthMm(mm) => NativeTierTarget::DepthMm { mm },
         TierTarget::GirdleThicknessMm(mm) => NativeTierTarget::GirdleThicknessMm { mm },
         TierTarget::TableWidthMm(mm) => NativeTierTarget::TableWidthMm { mm },
+        TierTarget::GirdleThicknessRatio(ratio) => NativeTierTarget::GirdleThicknessRatio { ratio },
+        TierTarget::TableWidthRatio(ratio) => NativeTierTarget::TableWidthRatio { ratio },
+        TierTarget::CenterPoint => NativeTierTarget::CenterPoint,
     }
 }
 
@@ -74,6 +77,9 @@ pub(super) const fn tier_target_from_native(target: NativeTierTarget) -> TierTar
         NativeTierTarget::DepthMm { mm } => TierTarget::DepthMm(mm),
         NativeTierTarget::GirdleThicknessMm { mm } => TierTarget::GirdleThicknessMm(mm),
         NativeTierTarget::TableWidthMm { mm } => TierTarget::TableWidthMm(mm),
+        NativeTierTarget::GirdleThicknessRatio { ratio } => TierTarget::GirdleThicknessRatio(ratio),
+        NativeTierTarget::TableWidthRatio { ratio } => TierTarget::TableWidthRatio(ratio),
+        NativeTierTarget::CenterPoint => TierTarget::CenterPoint,
     }
 }
 

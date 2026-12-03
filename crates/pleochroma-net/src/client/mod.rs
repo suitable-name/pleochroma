@@ -29,8 +29,9 @@ pub use accumulate::{Accumulator, ApplyOutcome, PictureSnapshot, PreviewSnapshot
 pub use handshake::{ConnectionInfo, handshake_with_hello, test_connection, verify_render_peer};
 #[cfg(feature = "render")]
 pub use session::{
-    recv_ri_range_response, recv_tilt_curves_response, send_asset, send_asset_with_hash,
-    send_contribution, send_contribution_with_link, send_final_image_request_for_peer, send_ping,
+    recv_pattern_score_response, recv_ri_range_response, recv_tilt_curves_response, send_asset,
+    send_asset_with_hash, send_contribution, send_contribution_with_link,
+    send_final_image_request_for_peer, send_pattern_score_request, send_ping,
     send_render_request_for_peer, send_ri_range_request, send_tilt_curves_request,
 };
 pub use session::{send_cancel, send_library_request};

@@ -300,7 +300,7 @@ fn extent_matches_the_tracer_fan_measurement() {
         let (metrics, vertices) = measure_solid_with_vertices(&planes).expect("CPU measurement");
         let radius = vertices.iter().map(|v| v.length()).fold(0.0, f64::max);
         let extent = gpu
-            .measure_extent(&planes)
+            .measure_extent(&planes, &std::sync::atomic::AtomicBool::new(false))
             .expect("CUDA extent")
             .expect("bounded");
         close(extent.width, metrics.width_axis);

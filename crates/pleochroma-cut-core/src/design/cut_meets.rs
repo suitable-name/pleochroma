@@ -27,7 +27,10 @@
 //! 2. [`CutMeetAnchor::CutToCenterpoint`] when it is the first tier in cutting order whose
 //!    facets (at least three) all end in one point on the axis of the finished stone, unless it
 //!    meets the stone cut so far: the twelve mains of Cam's Portuguese meet the points tiers 3
-//!    and 4 left ("Meet 3"), and the centerpoint forms by itself;
+//!    and 4 left ("Meet 3"), and the centerpoint forms by itself; or when it is a center point
+//!    tier ([`crate::design::TierTarget::CenterPoint`]) whose block the program places (a
+//!    block with no other depth: then the second tier of that block passes through the
+//!    point the first one left, and meets it);
 //! 3. [`CutMeetAnchor::SetGirdleWidth`] when it is the first crown tier (the table excepted) in
 //!    cutting order, or the table of a design with no other flat crown tier (pavilion mains,
 //!    girdle, table), and its facets reach a girdle tier in the finished stone (or the design
@@ -130,8 +133,10 @@ pub enum CutMeetAnchor {
     /// [`Design::sizing_tier`].
     SetStoneSize,
     /// The first tier in cutting order whose facets (at least three) all end in one point on the
-    /// axis, unless it meets points already on the stone. The rule of the cutting sheet's
-    /// "Cut to centerpoint.", which is the same tier.
+    /// axis, unless it meets points already on the stone; and a center point tier
+    /// ([`crate::design::TierTarget::CenterPoint`]) whose block the program places, on the same
+    /// condition. The rule of the cutting sheet's "Cut to centerpoint.", which is the same
+    /// tier.
     CutToCenterpoint,
     /// The first crown tier in cutting order (the table excepted), or the table when the design
     /// has no other flat crown tier, when its facets reach the girdle: the cutting sheet's
@@ -582,7 +587,7 @@ impl CutWalk {
         };
         let anchors = &self.anchors;
         let fixed = anchors.sizing_tier == Some(tier)
-            || (anchors.girdle_width_tier == Some(tier) && anchors.centerpoint_tier != Some(tier));
+            || (anchors.girdle_width_tier == Some(tier) && !anchors.is_centerpoint(tier));
         if fixed {
             return (self.classify(tier, Reach::Nothing, false), no_targets());
         }
@@ -689,7 +694,7 @@ impl CutWalk {
             return CutMeet::Anchor(CutMeetAnchor::SetStoneSize);
         }
         let meets = matches!(reach, Reach::Meets(_));
-        if anchors.centerpoint_tier == Some(tier) && !meets {
+        if anchors.is_centerpoint(tier) && !meets {
             return CutMeet::Anchor(CutMeetAnchor::CutToCenterpoint);
         }
         if anchors.girdle_width_tier == Some(tier) {

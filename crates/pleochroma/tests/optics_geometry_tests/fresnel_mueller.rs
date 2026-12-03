@@ -31,7 +31,9 @@ fn fresnel_transmission_normal_incidence_m11_equals_m33() {
     let m11 = m.x_axis.x;
     let m33 = m.z_axis.z;
 
-    // Reference value for this index pair.
+    // Reference value for this index pair: the normal-incidence transmittance
+    // 4 * n1 * n2 / (n1 + n2)^2 = 9.6712 / 11.6814 = 0.8279. The bound of 1e-3 is far
+    // above the f32 arithmetic error.
     assert!(
         (m11 - 0.8279).abs() < 1e-3,
         "expected m11 ~= 0.8279, got {m11}"

@@ -2,8 +2,8 @@
 //! a row of its own, the outcome a selected candidate stands for, and the sentence that
 //! sums a run up.
 
-use super::{cancelled_note, direction_of, look_badge::LookBadge, polish_note};
-use pleochroma::color::metrics::FaceUpTone;
+use super::{OptimizeResultLine, cancelled_note, direction_of, look_badge::LookBadge, polish_note};
+use pleochroma::color::metrics::{FaceUpTone, PatternFigures};
 use pleochroma_cut_core::{
     OptimizeCandidate, OptimizeOutcome, OptimizeResult, ToneGoal, optimize::display_score,
 };
@@ -214,6 +214,140 @@ pub fn optimize_run_status(result: &OptimizeResult, elapsed_secs: Option<f32>) -
                 ""
             }
         ),
+    }
+}
+
+/// The line under the pattern rows of the Optimize result.
+pub const PATTERN_ROWS_NOTE: &str =
+    "Pattern rows are rated table up and rocked under the grading tray.";
+
+/// The label of the offer that opens Paths after a flat Optimize run.
+pub const EXPLORE_PATHS_OFFER_LABEL: &str = "Explore Paths";
+
+/// How many rounded points a pattern figure may move and still read "same".
+///
+/// A start value until the owner's calibration sessions.
+const PATTERN_ROW_SAME_BAND_POINTS: f32 = 2.0;
+
+/// The displayed score gain, in points, under which a run counts as a small gain.
+///
+/// A start value until the owner's calibration sessions.
+pub const OFFER_SMALL_GAIN_POINTS: f32 = 0.5;
+
+/// The largest angle change, in degrees, under which a run counts as changing nothing.
+///
+/// A start value until the owner's calibration sessions.
+pub const OFFER_SMALL_ANGLE_DEG: f64 = 1.0;
+
+/// One pattern row: the figure rounded to whole points, the signed change and a verdict.
+///
+/// `None` when a figure is not a number, so a row is left out rather than printed as noise.
+fn pattern_row(
+    label: &str,
+    before: f32,
+    after: f32,
+    higher_is_better: bool,
+) -> Option<OptimizeResultLine> {
+    if !before.is_finite() || !after.is_finite() {
+        return None;
+    }
+    let before = before.round();
+    let after = after.round();
+    let delta = after - before;
+    let direction = if delta.abs() <= PATTERN_ROW_SAME_BAND_POINTS {
+        0
+    } else if (delta > 0.0) == higher_is_better {
+        1
+    } else {
+        -1
+    };
+    let verdict = match direction {
+        1 => "better",
+        -1 => "worse",
+        _ => "same",
+    };
+    Some(OptimizeResultLine {
+        label: label.to_string(),
+        before: format!("{before:.0}"),
+        after: format!("{after:.0} ({delta:+.0}, {verdict})"),
+        direction,
+    })
+}
+
+/// The pattern rows under the result table: Contrast, the viewer's reflection, the static area
+/// and the light mix of the center, each before and after.
+///
+/// `figures` is the pattern figures of the starting stone and of the shown candidate, rated
+/// table up and rocked under the grading tray; `None` gives no rows. `contrast` is the face's
+/// Contrast (0 to 100) of the same two stones, and the Contrast row is left out without it.
+#[must_use]
+pub fn pattern_result_rows(
+    figures: Option<(&PatternFigures, &PatternFigures)>,
+    contrast: Option<(f32, f32)>,
+) -> Vec<OptimizeResultLine> {
+    let Some((before, after)) = figures else {
+        return Vec::new();
+    };
+    [
+        contrast.map(|(was, now)| ("Contrast", was, now, true)),
+        Some((
+            "Viewer's reflection (center)",
+            before.center.observer_pct,
+            after.center.observer_pct,
+            false,
+        )),
+        Some((
+            "Static area (center)",
+            before.center.static_pct,
+            after.center.static_pct,
+            false,
+        )),
+        Some((
+            "Light mix (center)",
+            before.center.zone_evenness * 100.0,
+            after.center.zone_evenness * 100.0,
+            true,
+        )),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|(label, was, now, higher_is_better)| {
+        pattern_row(label, was, now, higher_is_better)
+    })
+    .collect()
+}
+
+/// The sentence of the "Explore Paths" offer after a run that changed nothing or little, or
+/// `None` when the run found a real gain (and for a cancelled run, which is not finished).
+///
+/// The offer leads to the Paths mode, which tries the structural changes Optimize cannot make.
+#[must_use]
+pub fn explore_paths_offer(result: &OptimizeResult) -> Option<String> {
+    if result.outcome.cancelled {
+        return None;
+    }
+    let Some(best) = result.candidates.first() else {
+        return Some("Optimize found no better angles.".to_string());
+    };
+    let gain = display_score(best.score) - display_score(result.outcome.before_score);
+    let largest_deg = best
+        .changes
+        .iter()
+        .map(|change| (change.to_deg - change.from_deg).abs())
+        .fold(0.0_f64, f64::max);
+    if largest_deg < OFFER_SMALL_ANGLE_DEG {
+        Some(format!(
+            "Optimize found no better angles: the best candidate changes no tier by more than \
+             {:.1}°.",
+            largest_deg.max(0.1)
+        ))
+    } else if gain < OFFER_SMALL_GAIN_POINTS {
+        Some(format!(
+            "Optimize found only a small gain: {:.2} points.",
+            gain.max(0.0)
+        ))
+    } else {
+        None
     }
 }
 
@@ -542,6 +676,117 @@ mod tests {
             "Found 2 candidates in 42 evaluations, 12.3 s. The best changes 2 tiers and keeps \
              the design's look."
         );
+    }
+
+    fn figures(observer: f32, static_pct: f32, evenness: f32) -> PatternFigures {
+        let mut figures = PatternFigures::default();
+        figures.center.observer_pct = observer;
+        figures.center.static_pct = static_pct;
+        figures.center.zone_evenness = evenness;
+        figures
+    }
+
+    #[test]
+    fn without_figures_there_are_no_pattern_rows() {
+        assert_eq!(
+            pattern_result_rows(None, Some((41.0, 37.0))),
+            [] as [OptimizeResultLine; 0]
+        );
+    }
+
+    #[test]
+    fn the_pattern_rows_compare_before_and_after_with_a_verdict() {
+        let before = figures(27.0, 11.0, 0.42);
+        let after = figures(31.0, 19.0, 0.40);
+        let rows = pattern_result_rows(Some((&before, &after)), Some((41.0, 37.0)));
+        let labels: Vec<&str> = rows.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Contrast",
+                "Viewer's reflection (center)",
+                "Static area (center)",
+                "Light mix (center)"
+            ]
+        );
+        assert_eq!(rows[0].before, "41");
+        assert_eq!(rows[0].after, "37 (-4, worse)");
+        assert_eq!(rows[0].direction, -1);
+        assert_eq!(rows[1].after, "31 (+4, worse)");
+        assert_eq!(rows[1].direction, -1);
+        assert_eq!(rows[2].after, "19 (+8, worse)");
+        assert_eq!(rows[3].before, "42");
+        assert_eq!(rows[3].after, "40 (-2, same)");
+        assert_eq!(rows[3].direction, 0);
+    }
+
+    #[test]
+    fn a_fall_in_the_reflection_and_the_static_area_reads_better() {
+        let before = figures(27.0, 20.0, 0.42);
+        let after = figures(10.0, 5.0, 0.60);
+        let rows = pattern_result_rows(Some((&before, &after)), None);
+        assert_eq!(rows.len(), 3, "no Contrast row without a Contrast");
+        assert!(rows.iter().all(|row| row.direction == 1), "{rows:?}");
+        assert_eq!(rows[2].after, "60 (+18, better)");
+    }
+
+    #[test]
+    fn a_figure_that_is_not_a_number_leaves_its_row_out() {
+        let before = figures(27.0, 11.0, 0.42);
+        let after = figures(31.0, f32::NAN, 0.40);
+        let rows = pattern_result_rows(Some((&before, &after)), Some((f32::NAN, 37.0)));
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label, "Viewer's reflection (center)");
+        assert_eq!(rows[1].label, "Light mix (center)");
+    }
+
+    #[test]
+    fn a_run_without_candidates_offers_paths() {
+        let mut result = sample_result();
+        result.candidates.clear();
+        result.outcome.changes.clear();
+        assert_eq!(
+            explore_paths_offer(&result).as_deref(),
+            Some("Optimize found no better angles.")
+        );
+    }
+
+    #[test]
+    fn a_run_that_moved_no_tier_by_a_degree_offers_paths() {
+        let mut result = sample_result();
+        result.candidates.truncate(1);
+        result.candidates[0].changes = vec![change(3, -40.0, -40.05)];
+        assert_eq!(
+            explore_paths_offer(&result).as_deref(),
+            Some(
+                "Optimize found no better angles: the best candidate changes no tier by more \
+                 than 0.1°."
+            )
+        );
+    }
+
+    #[test]
+    fn a_run_with_a_small_gain_offers_paths_and_a_real_gain_does_not() {
+        let mut result = sample_result();
+        // Loss 20 to 19.8: a gain of 0.2 points, with angle changes over a degree.
+        result.candidates[0].score = 19.8;
+        result.candidates[0].changes = vec![change(3, -40.0, -43.0)];
+        let text = explore_paths_offer(&result).expect("a small gain is offered");
+        assert!(
+            text.starts_with("Optimize found only a small gain"),
+            "{text}"
+        );
+        // Loss 20 to 15: five points.
+        result.candidates[0].score = 15.0;
+        assert_eq!(explore_paths_offer(&result), None);
+    }
+
+    #[test]
+    fn a_cancelled_run_offers_nothing() {
+        let mut result = sample_result();
+        result.candidates.clear();
+        result.outcome.cancelled = true;
+        assert_eq!(explore_paths_offer(&result), None);
     }
 
     #[test]

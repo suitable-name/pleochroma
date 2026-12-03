@@ -4,8 +4,11 @@
 //! manufacturability gate, girdle gate, then the objective at the configured fidelity
 //! (`Fast`: one pose; `Full`: the 724-pose tilt sweep), plus building the observation.
 //! The fixture is the concave test design (`Design::concave_fixture`, a closed stone with
-//! four movable tiers). The environment is `reset` before each timed step so every sample
-//! starts from the same state.
+//! four movable tiers). Each Divan sample builds and resets a fresh environment, so its
+//! first measured iteration starts from the reset state; later iterations of the same sample
+//! step the state the previous iteration left (greedy acceptance converges, then every
+//! candidate is refused — the full solve/mesh/objective still runs, so the timing stays
+//! representative of the per-step cost).
 //!
 //! Run from `crates/pleochroma-ai` with `cargo bench --bench env_step`.
 

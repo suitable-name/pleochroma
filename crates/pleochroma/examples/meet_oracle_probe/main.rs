@@ -98,18 +98,39 @@ fn main() {
     println!("{} unique designs.", unique_rows.len());
 
     let start = std::time::Instant::now();
-    let chunk_len = unique_rows.len().div_ceil(thread_count()).max(1);
-    let chunks: Vec<&[AscRow]> = unique_rows.chunks(chunk_len).collect();
-    let mut results: Vec<DesignResult> = Vec::with_capacity(unique_rows.len());
+    // Workers take rows interleaved (worker `w` analyzes rows `w`, `w + threads`, ...), as the
+    // sibling `meet_solver_validation` does, so a run of heavy designs does not leave one thread
+    // busy while the others idle. Results are re-slotted by row index, so their order is the
+    // order of `unique_rows`.
+    let total = unique_rows.len();
+    let threads = thread_count();
+    let rows = &unique_rows;
+    let mut slots: Vec<Option<DesignResult>> = Vec::with_capacity(total);
+    slots.resize_with(total, || None);
     std::thread::scope(|s| {
-        let handles: Vec<_> = chunks
-            .into_iter()
-            .map(|chunk| s.spawn(move || chunk.iter().map(analyze_one).collect::<Vec<_>>()))
+        let handles: Vec<_> = (0..threads)
+            .map(|w| {
+                s.spawn(move || {
+                    let mut mine: Vec<(usize, DesignResult)> = Vec::new();
+                    let mut idx = w;
+                    while idx < total {
+                        mine.push((idx, analyze_one(&rows[idx])));
+                        idx += threads;
+                    }
+                    mine
+                })
+            })
             .collect();
         for h in handles {
-            results.extend(h.join().expect("worker thread panicked"));
+            for (idx, result) in h.join().expect("worker thread panicked") {
+                slots[idx] = Some(result);
+            }
         }
     });
+    let results: Vec<DesignResult> = slots
+        .into_iter()
+        .map(|slot| slot.expect("every design slot filled"))
+        .collect();
     println!("Analyzed in {:.2?}.", start.elapsed());
 
     let parsed = results.iter().filter(|d| d.parsed).count();

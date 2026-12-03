@@ -38,13 +38,18 @@ use std::{
 type Client = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
 fn unique_dir(label: &str) -> PathBuf {
+    // The count keeps the folders of one process apart. The tests start together and every
+    // fixture asks with the same label, and two of them have read the same nanosecond: both
+    // then wrote their certificates into one folder.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "pleochroma-worker-admin-test-{label}-{}-{}",
+        "pleochroma-worker-admin-test-{label}-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos()
+            .as_nanos(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&dir).unwrap();
     dir

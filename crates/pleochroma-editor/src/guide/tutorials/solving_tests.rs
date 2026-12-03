@@ -17,6 +17,7 @@
 
 mod compare;
 mod optimize;
+mod paths;
 mod solve;
 mod tuning;
 
@@ -39,7 +40,7 @@ const RICH: usize = 5;
 
 /// Every solving tutorial, in the order the browser lists them. A new lesson must be added here
 /// and given a walk in the submodule of its file.
-const IDS: [&str; 19] = [
+const IDS: [&str; 20] = [
     "solving-solve",
     "solving-auto-solve",
     "solving-status",
@@ -59,6 +60,7 @@ const IDS: [&str; 19] = [
     "optimizing-sweep-two-tiers",
     "solving-trials",
     "optimizing-tune-by-hand",
+    "optimizing-explore-paths",
 ];
 
 /// How many of [`IDS`] are listed under Solving. The later lessons fall under Improving a Design,
@@ -69,7 +71,7 @@ const SOLVING_COUNT: usize = 7;
 const HISTORY_START: usize = 12;
 
 /// The position in [`IDS`] where the lessons under Improving a Design again start: the two-tier
-/// sweep, trials and tuning, registered after the comparing lessons.
+/// sweep, trials, tuning and Design Paths, registered after the comparing lessons.
 const TUNING_START: usize = 16;
 
 /// The editor as a learner has it: the session, the UI events reported during the current step,

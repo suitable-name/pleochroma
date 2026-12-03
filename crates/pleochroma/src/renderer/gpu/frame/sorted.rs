@@ -484,6 +484,10 @@ impl GpuFrameRenderer {
     /// Grows the pool to at least `slots` slots, in steps of [`POOL_GROWTH_SLOTS`] up to `cap`,
     /// and makes the small buffers with it.
     fn ensure_sorted_buffers(&mut self, slots: usize, cap: usize) {
+        debug_assert!(
+            slots <= cap,
+            "the chunk's slots come from the same limits as the cap, with fewer tuples"
+        );
         if self
             .sorted
             .buffers

@@ -25,7 +25,7 @@ fn every_highlight_target_is_mapped_in_stage_derivation() {
                 assert_eq!(stage.view, StageView::Tiers);
                 assert_eq!(stage.inspector_tab, Some(0));
             }
-            "optimize_tab" | "tune_accept_button" => {
+            "optimize_tab" | "tune_accept_button" | "paths_mode" | "paths_explore_button" => {
                 assert_eq!(stage.view, StageView::Tiers);
                 assert_eq!(stage.inspector_tab, Some(2));
             }
@@ -64,6 +64,7 @@ fn every_highlight_target_is_mapped_in_stage_derivation() {
             | "slice_pill"
             | "crystal_axis_toggle"
             | "tiers_tab"
+            | "paths_gallery"
             | "new_design_dialog" => {
                 assert_eq!(stage.view, StageView::Tiers);
             }

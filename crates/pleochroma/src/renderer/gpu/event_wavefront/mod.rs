@@ -22,8 +22,8 @@ mod tests;
 mod tool_tests;
 
 pub use accumulate::{
-    BYTES_PER_RAY, CHUNK_BUDGET_BYTES, EventWavefrontRenderer, TARGET_CHUNK_MS, chunk_pixels_for,
-    next_chunk_pixels,
+    BYTES_PER_RAY, CHUNK_BUDGET_BYTES, EventWavefrontRenderer, MIN_CHUNK_TUPLES, TARGET_CHUNK_MS,
+    chunk_pixels_for, next_chunk_pixels,
 };
 pub use kernels::{EwKernel, KERNEL_SET_HASH, needed_arms, needed_kernels};
 pub use pipelines::EwPipelines;

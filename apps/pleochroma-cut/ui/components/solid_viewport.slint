@@ -175,6 +175,14 @@ export component SolidViewportView inherits Rectangle {
         root.resize_pulse += 1;
     }
 
+    // The overlays' covers, mirrored like the view mode below: a banner or the figures card that
+    // comes or goes frames the stone again through the debounced `viewport_resized()`
+    // (`gui::render::fit_view::reframe_for_viewport`).
+    property <length> seen_top_cover: SolidPreviewModel.frame_top_cover;
+    property <length> seen_bottom_cover: SolidPreviewModel.frame_bottom_cover;
+    changed seen_top_cover => { root.resize_pulse += 1; }
+    changed seen_bottom_cover => { root.resize_pulse += 1; }
+
     // A global's property cannot get a `changed` handler outside its own file, so the view
     // mode is mirrored here. A mode switch clears both hover texts: each names facets of the
     // old mode's own facet space.

@@ -130,8 +130,10 @@ export struct IndexChipItem {
 // `mast` is derived by `Design::solve` and shown read-only. The user authors the constraint:
 // `constraint_kind` (0 = meet an unspecified vertex / `MeetConstraint::MeetExisting`,
 // 1 = meet named facets / `MeetConstraint::MeetNamed`, 2 = an exact scale value /
-// `MeetConstraint::ScaleReference`) plus `constraint_text` (comma-separated facet names for
-// kind 1, the value for kind 2, unused for kind 0). `strategy` labels how the solved mast was
+// `MeetConstraint::ScaleReference`, 3 = a depth in mm, 4 = a girdle thickness, 5 = a table width,
+// 6 = the center point) plus `constraint_text` (comma-separated facet names for
+// kind 1, the value for kinds 2 to 5, unused for kinds 0 and 6; for a share the number without
+// its `%`, see `constraint_share`). `strategy` labels how the solved mast was
 // obtained, shown per tier since a derived value and an estimate differ in confidence.
 export struct EditorTierItem {
     index: int,
@@ -147,6 +149,9 @@ export struct EditorTierItem {
     indices_full: string,
     constraint_kind: int,
     constraint_text: string,
+    // `true` for a girdle (4) or table (5) value that is a percent of the stone's width rather
+    // than millimeters; `constraint_text` then holds the number without the `%`.
+    constraint_share: bool,
     mast: string,
     // The mast in millimetres, `""` without a girdle diameter to anchor the scale. Shown in the
     // MAST cell's tooltip, since the cell is narrow and mm is what a cutter dials into a gauge.

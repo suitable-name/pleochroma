@@ -59,6 +59,26 @@ export component DesignOverlays inherits Rectangle {
     // the card would lie over the slider, so it is not mounted (a short view of the narrow stack).
     property <length> edit_figures_y: root.top_height + 8px + banners.room + root.hint_room;
     property <bool> edit_figures_fit: root.bottom_inset == 0px || root.height - 64px - root.edit_figures_y >= 36px;
+    property <bool> edit_figures_on: SolidPreviewModel.view_mode != 3 && !root.view_only && root.edit_figures_fit;
+    // The height of the editor's figures card while it is mounted (the card reports it).
+    property <length> figures_height: 0px;
+
+    // What the overlays cover of the picture, for the framing of the stone (`SolidPreviewModel.frame_top_cover`
+    // and `frame_bottom_cover`, read by `gui::render::fit_view`): at the top the toolbar rows, the banners,
+    // the hint line and the figures card with its 8px gap; at the bottom the Cut To scrubber's room and the
+    // bottom row (the mouse button, the status line and the render's pill: 48px).
+    // The hint line's room is always counted, shown or not: the line comes and goes with a hover
+    // (a handle, the crystal axis) and with Pick mode, and the stone must not move under the pointer.
+    property <length> top_cover: root.top_height + 8px + banners.room + 46px + (root.edit_figures_on ? root.figures_height + 8px : 0px);
+    property <length> bottom_cover: root.bottom_inset + 48px;
+    // A global's property is written from `changed` handlers and on mount, as the size is
+    // (`SolidViewportView`).
+    changed top_cover => { SolidPreviewModel.frame_top_cover = root.top_cover; }
+    changed bottom_cover => { SolidPreviewModel.frame_bottom_cover = root.bottom_cover; }
+    init => {
+        SolidPreviewModel.frame_top_cover = root.top_cover;
+        SolidPreviewModel.frame_bottom_cover = root.bottom_cover;
+    }
 
     // The angle/depth/index drag handles of the selected facet, above the images
     // (`ManipulateModel`, pushed by `gui::editor::manipulate`). In the Diagram view the overlay
@@ -109,9 +129,10 @@ export component DesignOverlays inherits Rectangle {
 
     // The figures: against the Baseline for the editor's design, the face-up figures for any other
     // picture. Not in the Diagram, which draws no stone to read them against.
-    if SolidPreviewModel.view_mode != 3 && !root.view_only && root.edit_figures_fit: EditFigures {
+    if root.edit_figures_on: EditFigures {
         x: 12px;
         y: root.edit_figures_y;
+        card_height <=> root.figures_height;
         narrow: root.width < 900px;
         // Down to the bottom row (the Cut slider, the status line): the card folds when its
         // open height does not fit, as in the short view of the narrow stack.

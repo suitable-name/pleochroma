@@ -125,7 +125,8 @@ pub(crate) struct BraggTrack {
     /// The event.
     pub(crate) event: BraggEvent,
     /// Per channel, the product of the null-collision ratios before the event (all ones for the
-    /// hero). A reflection's own ratio is not included.
+    /// hero). On a `Reflect` the reflection's own ratio `sigma_k / sigma_hero` is included, so a
+    /// caller multiplies this array in exactly once.
     pub(crate) null_weight: [f32; NUM_CHANNELS],
 }
 

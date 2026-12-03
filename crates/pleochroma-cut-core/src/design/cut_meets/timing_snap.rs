@@ -168,7 +168,7 @@ fn staged_meet(profile: &mut Profile, walk: &CutWalk, position: usize) -> (CutMe
     let fixed = walk.order.get(position).is_some_and(|&tier| {
         let anchors = &walk.anchors;
         anchors.sizing_tier == Some(tier)
-            || (anchors.girdle_width_tier == Some(tier) && anchors.centerpoint_tier != Some(tier))
+            || (anchors.girdle_width_tier == Some(tier) && !anchors.is_centerpoint(tier))
     });
     if !fixed {
         let _ = timed(profile, Stage::Solids, || black_box(walk.targets(position)));

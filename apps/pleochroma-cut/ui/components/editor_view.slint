@@ -287,7 +287,11 @@ export component EditorView inherits Rectangle {
             // `on_selected_tier_changed` (`solid_picking.rs`, which also clears a stale
             // multi-select group) would not run. Poke both here. A callback call is
             // synchronous, so doing it unconditionally does not double-fire anything.
+            // The table reports only the cutter's own moves (row click, keyboard, row menu):
+            // the mark lets the inspector apply a pending change first; the `changed` handler
+            // above (a later pass) or the direct call below consumes it.
             tier_selected(idx) => {
+                inspector.mark_user_move();
                 if idx == EditorModel.selected_tier_index {
                     EditorModel.selected_tier_changed(idx);
                     inspector.load_tier_into_form(idx);

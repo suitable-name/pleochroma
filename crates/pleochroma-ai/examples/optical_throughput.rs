@@ -89,7 +89,7 @@ fn header(config: &Config, sink: &mut Sink) -> Result<(), String> {
         "optical_percentage_order": ["windowing", "extinction", "tilt_brilliance"],
         "lch_order": ["lightness", "chroma", "hue_degrees"],
         "timed_fixture": "standard_round_brilliant/sapphire",
-        "timing_scope": "owned preparation, queue admission, all completions, comparison and polling; excludes fixture/service initialization",
+        "timing_scope": "owned preparation, queue admission, all completions, comparison, polling, heartbeat JSONL event writes and the poll back-off sleeps; excludes fixture/service initialization",
         "poll_backoff_microseconds": 50,
         "comparison": {
             "reference": "first scalar result on this CUDA service; not CPU parity certification",

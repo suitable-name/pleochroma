@@ -40,6 +40,12 @@
 //! `tablet_developer`) unlock the Developer page (`--developer`), write the preview's sample logs
 //! (`--developer-sample-logs`) and open More sub-page 6 or 7 (`--more-page`); `phone_render_preparing`
 //! freezes the render at "Building shaders 3 of 18" (`--hold-preparing 3/18`) and waits a fixed time.
+//!
+//! The preview is a real window (winit with the femtovg renderer). On Linux without a display
+//! (`DISPLAY`, `WAYLAND_DISPLAY` and `WAYLAND_SOCKET` all unset, as on a server) the harness
+//! starts a virtual X display of its own (`Xvfb`, on the first free number from `:99`), opens
+//! every preview on it and stops it at the end. Without `Xvfb` installed the run stops at once
+//! and says so (Gentoo: `x11-base/xorg-server` with the `xvfb` USE flag).
 
 use std::{
     fmt::Write as _,
@@ -383,6 +389,94 @@ struct Config {
     scale: String,
     timeout: Duration,
     library: Option<PathBuf>,
+    /// The virtual X display the previews open on (`:99`), when the run had none of its own.
+    display: Option<String>,
+}
+
+/// A virtual X display for a computer without one: the preview opens a real window.
+#[cfg(target_os = "linux")]
+mod virtual_display {
+    use std::{
+        path::Path,
+        process::{Child, Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    /// The screen of the virtual display, larger than the largest shot (the tablet at scale 2
+    /// is 2560 x 1600 pixels).
+    const SCREEN: &str = "3840x2400x24";
+    /// The display numbers tried, as `xvfb-run -a` does.
+    const NUMBERS: std::ops::Range<u32> = 99..120;
+    /// How long `Xvfb` may take to open its socket.
+    const START: Duration = Duration::from_secs(10);
+
+    /// A running `Xvfb`, stopped when dropped.
+    pub struct Xvfb {
+        child: Child,
+        /// The display name for `DISPLAY` (`:99`).
+        pub display: String,
+    }
+
+    impl Drop for Xvfb {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// Whether the run has a display of its own to open windows on.
+    pub fn has_display() -> bool {
+        ["DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+    }
+
+    /// Starts `Xvfb` on the first free display number of [`NUMBERS`] and waits for its socket.
+    pub fn start() -> Result<Xvfb, String> {
+        for number in NUMBERS {
+            let socket = format!("/tmp/.X11-unix/X{number}");
+            if Path::new(&socket).exists() || Path::new(&format!("/tmp/.X{number}-lock")).exists() {
+                continue;
+            }
+            let display = format!(":{number}");
+            let mut child = Command::new("Xvfb")
+                .args([display.as_str(), "-screen", "0", SCREEN, "-nolisten", "tcp"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|error| {
+                    format!(
+                        "Xvfb cannot be started ({error}); install it (Gentoo: \
+                         x11-base/xorg-server with the xvfb USE flag) or run with a display"
+                    )
+                })?;
+            let started = Instant::now();
+            loop {
+                if Path::new(&socket).exists() {
+                    return Ok(Xvfb { child, display });
+                }
+                // Another server took the number meanwhile: the next one is tried.
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+                if started.elapsed() > START {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "Xvfb did not open the display {display} within {} s",
+                        START.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        Err(format!(
+            "no free X display between :{} and :{}",
+            NUMBERS.start,
+            NUMBERS.end - 1
+        ))
+    }
 }
 
 /// The outcome of one shot, for the report.
@@ -414,12 +508,36 @@ fn main() -> ExitCode {
         .and_then(|text| text.parse::<u64>().ok())
         .filter(|seconds| *seconds > 0)
         .unwrap_or(40);
+    // Lives to the end of `main`: dropping it stops the virtual display.
+    #[cfg(target_os = "linux")]
+    let xvfb = if virtual_display::has_display() {
+        None
+    } else {
+        match virtual_display::start() {
+            Ok(xvfb) => {
+                println!(
+                    "ui-screens-mobile: no display; the previews open on Xvfb {}",
+                    xvfb.display
+                );
+                Some(xvfb)
+            }
+            Err(reason) => {
+                eprintln!("ui-screens-mobile: no display to open the preview on: {reason}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let display = xvfb.as_ref().map(|xvfb| xvfb.display.clone());
+    #[cfg(not(target_os = "linux"))]
+    let display = None;
     let config = Config {
         out,
         scratch,
         scale: std::env::var("PLEOCHROMA_SCREENS_SCALE").unwrap_or_else(|_| "2".to_owned()),
         timeout: Duration::from_secs(seconds),
         library: std::env::var_os("PLEOCHROMA_HARNESS_LIBRARY").map(PathBuf::from),
+        display,
     };
     if let Err(error) = fs::create_dir_all(&config.scratch) {
         eprintln!(
@@ -500,6 +618,9 @@ fn take(shot: &Shot, config: &Config) -> Result<(u32, u32), String> {
         .stderr(Stdio::from(stderr));
     if std::env::var_os("SLINT_SCALE_FACTOR").is_none() {
         command.env("SLINT_SCALE_FACTOR", &config.scale);
+    }
+    if let Some(display) = &config.display {
+        command.env("DISPLAY", display);
     }
     let outcome = run_with_timeout(&mut command, timeout);
     let _ = fs::remove_dir_all(&data);

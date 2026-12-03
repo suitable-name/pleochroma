@@ -28,7 +28,11 @@ const CONFIG_IDENTITY_REVISION: u32 = 1;
 
 /// Configuration fields listed after revision 1, each with the value that reproduces the
 /// behaviour of runs saved before it was listed.
-pub(super) const ADDED_CONFIG_FIELDS: &[(&str, &str)] = &[("ppo.weight_decay", "0.0")];
+pub(super) const ADDED_CONFIG_FIELDS: &[(&str, &str)] = &[
+    ("ppo.weight_decay", "0.0"),
+    ("ppo.lr_floor", "0.0"),
+    ("imitation.lr_floor", "0.0"),
+];
 
 /// Corpus fields listed after revision 1 (see [`ADDED_CONFIG_FIELDS`]).
 pub(super) const ADDED_CORPUS_FIELDS: &[(&str, &str)] = &[];
@@ -110,9 +114,10 @@ fn schedule(value: LrSchedule) -> String {
 type Field = (&'static str, String);
 
 /// Every PPO setting (PPO runs are resumed with their own step size).
-fn ppo_fields(ppo: &PpoConfig) -> [Field; 12] {
+fn ppo_fields(ppo: &PpoConfig) -> [Field; 13] {
     let PpoConfig {
         learning_rate,
+        lr_floor,
         lr_schedule,
         gamma,
         gae_lambda,
@@ -127,6 +132,7 @@ fn ppo_fields(ppo: &PpoConfig) -> [Field; 12] {
     } = ppo;
     [
         ("ppo.learning_rate", float(learning_rate)),
+        ("ppo.lr_floor", float(lr_floor)),
         ("ppo.lr_schedule", schedule(*lr_schedule)),
         ("ppo.gamma", float(gamma)),
         ("ppo.gae_lambda", float(gae_lambda)),
@@ -143,9 +149,10 @@ fn ppo_fields(ppo: &PpoConfig) -> [Field; 12] {
 
 /// The imitation settings except the learning rate and the gradient-norm cap, which a resume
 /// may override explicitly.
-fn imitation_fields(imitation: &ImitationConfig) -> [Field; 7] {
+fn imitation_fields(imitation: &ImitationConfig) -> [Field; 8] {
     let ImitationConfig {
         learning_rate: _,
+        lr_floor,
         lr_schedule,
         mini_batch_size,
         epochs_per_round,
@@ -156,6 +163,7 @@ fn imitation_fields(imitation: &ImitationConfig) -> [Field; 7] {
         gain_coeff,
     } = imitation;
     [
+        ("imitation.lr_floor", float(lr_floor)),
         ("imitation.lr_schedule", schedule(*lr_schedule)),
         ("imitation.mini_batch_size", mini_batch_size.to_string()),
         ("imitation.epochs_per_round", epochs_per_round.to_string()),

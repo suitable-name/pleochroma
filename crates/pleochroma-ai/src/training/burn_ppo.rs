@@ -67,7 +67,7 @@ use std::time::Instant;
 
 pub(crate) use super::burn_model::{host_scalar, host_vec};
 use super::{
-    PpoConfig, TrainError, TrainingMetrics,
+    PpoConfig, TrainError, TrainingMetrics, effective_learning_rate,
     burn_model::{BurnSetAttention, COUNT_CLAMP_MAX},
     burn_model_host::{PackDims, pack_states},
 };
@@ -648,10 +648,12 @@ impl BurnTrainer {
         let grads = GradientsParams::from_grads(total_loss.backward(), &self.model);
         let (grads, grad_norm) =
             clip_global_grad_norm(grads, &self.model, self.config.max_grad_norm)?;
-        let lr = self
-            .config
-            .lr_schedule
-            .learning_rate(self.config.learning_rate, self.updates);
+        let lr = effective_learning_rate(
+            self.config.learning_rate,
+            self.config.lr_schedule,
+            self.config.lr_floor,
+            self.updates,
+        );
         self.model = self
             .optimizer
             .step(f64::from(lr), self.model.clone(), grads);

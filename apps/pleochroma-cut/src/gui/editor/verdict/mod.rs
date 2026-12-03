@@ -30,8 +30,12 @@
 //! counted them. When the next verdict counts more, [`finish`] raises the notice ("This cut away
 //! P2: ...") in the problem banner's slot. The baseline is frozen while a handle drag runs, so the
 //! notice appears once, when the drag ends. It is dropped when the document is replaced (the
-//! design epoch changes), so the first verdict of a document only sets it. [`mark_stale`], the
-//! notice's cross and the problem banner hide the notice.
+//! design epoch changes), so the first verdict of a document only sets it.
+//!
+//! A design gets more than one verdict: its solve asks for one, and so does the frame of the
+//! picture that follows the solve. A verdict that repeats the one before (the same design, the
+//! same facets gone) leaves the notice as it is ([`notice_change`]). [`mark_stale`], the notice's
+//! cross, a verdict on a changed design that counts nothing new, and the problem banner hide it.
 
 mod apply;
 mod present;
@@ -39,7 +43,7 @@ mod present;
 mod tests;
 mod work;
 
-pub(in crate::gui::editor) use work::apply_small_tilt;
+pub(in crate::gui::editor) use work::{apply_sense, apply_small_tilt};
 
 use self::work::{Job, Outcome};
 use super::state::EditorState;
@@ -85,6 +89,10 @@ struct Services {
     /// The editor's design epoch: bumped whenever the open document is replaced (New, Open,
     /// Load Selected). Reading it needs no borrow of the editor state.
     design_epoch: Arc<AtomicU64>,
+    /// The editor's generation: bumped by every edit, undo, redo and replacement, so two
+    /// requests at the same value are about the same design. Shared like the epoch, and read
+    /// without a borrow of the editor state.
+    generation: Arc<AtomicU64>,
 }
 
 /// What the cutter hid with the cross of the design viewport's problem banner.
@@ -143,6 +151,11 @@ struct Slot {
     /// The facets that vanish as the last verdict of the open document counted them; `None`
     /// until the document's first verdict lands.
     vanish_baseline: Option<VanishSnapshot>,
+    /// The editor's generation the baseline was counted at. A verdict at the same generation
+    /// that counts the same facets repeats the one before ([`notice_change`]).
+    vanish_generation: u64,
+    /// The editor's generation the latest request was made at.
+    generation: u64,
     /// The design epoch the latest request and the baseline belong to.
     epoch: u64,
 }
@@ -175,6 +188,7 @@ pub(super) fn setup_verdict(
             preview_state: Arc::clone(preview_state),
             solid_last_solved: Arc::clone(solid_last_solved),
             design_epoch: Arc::clone(&state.borrow().design_epoch),
+            generation: Arc::clone(&state.borrow().generation),
         }));
     });
     let ui_weak = ui.as_weak();
@@ -248,12 +262,14 @@ pub(super) fn on_solved(ui: &MainWindow, design: &Design, solved: Option<&[Solve
         // What was hidden was hidden for the document before.
         show_problem_banner(ui);
     }
+    let generation = services.generation.load(Ordering::Relaxed);
     let serial = SLOT.with(|cell| {
         let mut slot = cell.borrow_mut();
         slot.serial += 1;
         slot.current = false;
         slot.tiers.clone_from(&design.tiers);
         slot.n_d = n_d;
+        slot.generation = generation;
         slot.serial
     });
     present::set_stale(ui, true);
@@ -361,7 +377,7 @@ fn finish(ui: &MainWindow, serial: u64, had_solution: bool, outcome: Option<Outc
             *why = text;
         }
     }
-    let verdict = evaluate(&inputs);
+    let verdict = present::locked_by_guide(ui, evaluate(&inputs));
     let banner_hidden = SLOT.with(|cell| {
         let mut slot = cell.borrow_mut();
         slot.hidden = hidden_after(slot.hidden, first_problem(&verdict));
@@ -378,20 +394,75 @@ fn finish(ui: &MainWindow, serial: u64, had_solution: bool, outcome: Option<Outc
     }
 }
 
-/// Compares `vanished`, the facets of the verdict that just landed, with the baseline: raises
-/// the notice when more facets vanish, hides it otherwise.
+/// What the verdict that just landed does to the vanished-facet notice.
+#[derive(Debug, PartialEq, Eq)]
+enum NoticeChange {
+    /// Nothing: the verdict repeats the one before. A notice that shows still says what the last
+    /// edit did, and one the cutter closed stays closed.
+    Keep,
+    /// Shows these words: more facets are gone than the verdict before counted.
+    Raise(VanishNotice),
+    /// Hides it: the design changed and nothing more is gone, a drag is still running, or the
+    /// verdict is the document's first.
+    Hide,
+}
+
+/// Compares `vanished`, the facets of the verdict that just landed, with the baseline and
+/// raises, keeps or hides the notice ([`notice_change`]).
 fn track_vanished(ui: &MainWindow, vanished: VanishSnapshot) {
     let dragging = ui.global::<ManipulateModel>().get_dragging();
     let live_epoch = services().map(|services| services.design_epoch.load(Ordering::Relaxed));
-    let notice = SLOT.with(|cell| {
-        let mut slot = cell.borrow_mut();
+    let change = SLOT.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let slot = &mut *guard;
         // A result for a document that has been replaced since its request counts for nothing.
         if live_epoch != Some(slot.epoch) {
-            return None;
+            return NoticeChange::Hide;
         }
-        advance_baseline(&mut slot.vanish_baseline, vanished, dragging)
+        notice_change(
+            &mut slot.vanish_baseline,
+            &mut slot.vanish_generation,
+            vanished,
+            slot.generation,
+            dragging,
+        )
     });
-    present::set_vanish_notice(ui, notice.as_ref());
+    match change {
+        NoticeChange::Keep => {}
+        NoticeChange::Raise(notice) => present::set_vanish_notice(ui, Some(&notice)),
+        NoticeChange::Hide => present::set_vanish_notice(ui, None),
+    }
+}
+
+/// What a verdict that counts `after` at the editor's `generation` does to the notice.
+///
+/// A design gets more than one verdict. Every solve asks for one, and so does the frame of the
+/// picture that follows the solve ([`on_solved`]). Requests closer together than
+/// [`REQUEST_DEBOUNCE`] share a worker, but a frame that takes longer (a large design, a busy
+/// machine, the full replan after a frame that ran out of time) brings a second verdict on the
+/// same design. It counts the same facets, and a verdict that counted nothing new used to hide
+/// the notice: the cutter saw it appear and go a moment later. So a verdict that repeats the one
+/// before, at the same generation with the same facets gone, changes nothing.
+///
+/// `counted_at` is the generation the baseline was counted at, and it moves with the baseline.
+/// A verdict at another generation is no repeat even when the same facets are gone (an edit
+/// that left them as they were): the notice would then speak of an edit that is no longer the
+/// last one, and its Undo would take back something else.
+fn notice_change(
+    baseline: &mut Option<VanishSnapshot>,
+    counted_at: &mut u64,
+    after: VanishSnapshot,
+    generation: u64,
+    dragging: bool,
+) -> NoticeChange {
+    if !dragging && *counted_at == generation && baseline.as_ref() == Some(&after) {
+        return NoticeChange::Keep;
+    }
+    let raised = advance_baseline(baseline, after, dragging);
+    if !dragging {
+        *counted_at = generation;
+    }
+    raised.map_or(NoticeChange::Hide, NoticeChange::Raise)
 }
 
 /// Moves `baseline` to `after` and says what vanished on the way.

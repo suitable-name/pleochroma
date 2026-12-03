@@ -59,7 +59,6 @@ pub fn total_degeneracy(normals: &[Vec<DVec3>], masts: &[f64]) -> f64 {
                     inc += 1;
                 }
             }
-            let _ = t;
         }
         if inc > 3 {
             d += (inc - 3) as f64;
@@ -73,8 +72,8 @@ pub fn total_degeneracy(normals: &[Vec<DVec3>], masts: &[f64]) -> f64 {
 pub fn rank4(rows: &mut [[f64; 4]]) -> usize {
     let mut rank = 0usize;
     for col in 0..4 {
-        let Some(pivot) = (rank..rows.len())
-            .max_by(|&a, &b| rows[a][col].abs().partial_cmp(&rows[b][col].abs()).unwrap())
+        let Some(pivot) =
+            (rank..rows.len()).max_by(|&a, &b| rows[a][col].abs().total_cmp(&rows[b][col].abs()))
         else {
             break;
         };
@@ -99,9 +98,12 @@ pub fn rank4(rows: &mut [[f64; 4]]) -> usize {
 
 /// Least squares via regularized normal equations; returns `None` for an empty system.
 ///
-/// The diagonal regularisation (`1e-10 * scale`) exceeds the pivot test (`1e-14 * scale`), so a
+/// The diagonal regularisation is `1e-10 * scale`, where `scale` is the largest diagonal entry of
+/// the normal matrix (at least `1e-12`). The pivot test rejects a pivot below
+/// `1e-14 * max(scale, 1)`. For `scale > 1e-4` the regularisation exceeds that bound, so a
 /// rank-deficient system still solves, to its minimum-norm solution, and shows up as error in the
-/// result rather than as `None`.
+/// result rather than as `None`. For a smaller `scale` the bound is the absolute `1e-14` and a
+/// rank-deficient system can return `None`.
 pub fn solve_normal_equations(rows: &[Vec<f64>], rhs: &[f64], k: usize) -> Option<Vec<f64>> {
     if rows.is_empty() || k == 0 {
         return None;

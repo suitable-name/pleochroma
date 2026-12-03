@@ -67,7 +67,9 @@
 //! holds the resulting angle. A file in which any tier has an `angle_relation` is
 //! `version = 3` ([`DESIGN_VERSION_RELATIONS`]); a file whose `[preform]` shape is a plane
 //! set is `version = 4` ([`DESIGN_VERSION_PLANES`]); a file with a `meet_pick` is
-//! `version = 5` ([`DESIGN_VERSION_MEET_PICKS`]); every other file keeps its version.
+//! `version = 5` ([`DESIGN_VERSION_MEET_PICKS`]); a file in which a tier's `target` is a
+//! `girdle_thickness_ratio`, a `table_width_ratio` or a `center_point` is `version = 6`
+//! ([`DESIGN_VERSION_TARGET_KINDS`]); every other file keeps its version.
 //!
 //! # Metadata and attachments: what is stored, what is recomputed
 //!
@@ -202,8 +204,8 @@ use super::{
     effects_tables::{InclusionEffectsTable, StructureEffectsTable},
 };
 use crate::native::{
-    ConcaveTierTable, HistoryTable, MaterialTable, NativePreformShape, PreformTable, SourceTable,
-    TierTable,
+    ConcaveTierTable, HistoryTable, MaterialTable, NativePreformShape, NativeTierTarget,
+    PreformTable, SourceTable, TierTable,
 };
 
 /// The value of the `format` header key.
@@ -257,6 +259,15 @@ pub const DESIGN_VERSION_PLANES: u32 = 4;
 /// shallowest rule and showing a different stone. A version 5 file may also hold concave
 /// tiers, relations and a plane-set preform.
 pub const DESIGN_VERSION_MEET_PICKS: u32 = 5;
+
+/// The schema version of a file in which at least one tier carries a `target` of kind
+/// `girdle_thickness_ratio`, `table_width_ratio` or `center_point`.
+///
+/// Written only when such a target exists. An older build refuses a version 6 file with
+/// `UnsupportedVersion` rather than failing on an unknown target kind or dropping the target
+/// and showing a different stone. A version 6 file may also hold concave tiers, relations, a
+/// plane-set preform and meet picks.
+pub const DESIGN_VERSION_TARGET_KINDS: u32 = 6;
 
 /// The first concave-tier frame convention; this build reads it and writes it back for a
 /// design that was stored with it.
@@ -456,8 +467,9 @@ pub struct DesignFile {
     /// file with concave tiers (see [`DesignFile::with_concave_tiers`]),
     /// [`DESIGN_VERSION_RELATIONS`] for a file in which a tier has an `angle_relation`,
     /// [`DESIGN_VERSION_PLANES`] for a file whose preform is a plane set, or
-    /// [`DESIGN_VERSION_MEET_PICKS`] for a file in which a tier has a `meet_pick`
-    /// (see [`DesignFile::needed_version`]). The writer refuses a value below
+    /// [`DESIGN_VERSION_MEET_PICKS`] for a file in which a tier has a `meet_pick`, or
+    /// [`DESIGN_VERSION_TARGET_KINDS`] for a file in which a tier's target is a share of the
+    /// width or a center point (see [`DesignFile::needed_version`]). The writer refuses a value below
     /// [`DesignFile::needed_version`], so a field changed after construction needs this
     /// updated too.
     #[serde(default = "default_version")]
@@ -546,15 +558,28 @@ impl DesignFile {
         file
     }
 
-    /// The lowest version that can hold this document: [`DESIGN_VERSION_MEET_PICKS`] when
-    /// any tier has a `meet_pick`, else [`DESIGN_VERSION_PLANES`] when
+    /// The lowest version that can hold this document: [`DESIGN_VERSION_TARGET_KINDS`] when
+    /// any tier's target is a share of the width or a center point, else
+    /// [`DESIGN_VERSION_MEET_PICKS`] when any tier has a `meet_pick`, else
+    /// [`DESIGN_VERSION_PLANES`] when
     /// the preform is a plane set, else [`DESIGN_VERSION_RELATIONS`] when any tier has
     /// an `angle_relation`, else [`DESIGN_VERSION_CONCAVE`] when there are concave
     /// tiers, else [`DESIGN_VERSION`]. A planar document without relations and with a
     /// block or cylinder preform is therefore always version 1.
     #[must_use]
     pub fn needed_version(&self) -> u32 {
-        if self.tiers.iter().any(|tier| !tier.meet_pick.is_empty()) {
+        if self.tiers.iter().any(|tier| {
+            matches!(
+                tier.target,
+                Some(
+                    NativeTierTarget::GirdleThicknessRatio { .. }
+                        | NativeTierTarget::TableWidthRatio { .. }
+                        | NativeTierTarget::CenterPoint
+                )
+            )
+        }) {
+            DESIGN_VERSION_TARGET_KINDS
+        } else if self.tiers.iter().any(|tier| !tier.meet_pick.is_empty()) {
             DESIGN_VERSION_MEET_PICKS
         } else if matches!(self.preform.shape, NativePreformShape::Planes { .. }) {
             DESIGN_VERSION_PLANES

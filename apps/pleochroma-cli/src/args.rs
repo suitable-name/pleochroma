@@ -25,6 +25,7 @@
 //! turns several design files into one command each.
 
 mod batch;
+mod explore;
 mod image_compare;
 mod materials;
 mod parsers;
@@ -36,6 +37,8 @@ mod tests_batch;
 #[cfg(test)]
 #[cfg(all(feature = "beam", beam_tests))]
 mod tests_beam;
+#[cfg(test)]
+mod tests_explore;
 #[cfg(test)]
 mod tests_image_compare;
 #[cfg(test)]
@@ -53,6 +56,7 @@ mod tests_snap_meets;
 mod types;
 mod values;
 
+use explore::parse_explore;
 use image_compare::parse_image_compare;
 use materials::parse_materials;
 use parsers::{
@@ -67,14 +71,15 @@ pub use types::AdaptiveArgs;
 #[cfg(feature = "beam")]
 pub use types::BeamArgs;
 pub use types::{
-    Anneal, Batch, CensusArgs, Command, ExportArgs, ExportFormat, Exposure, ImageCompareArgs,
-    InfoArgs, JobCommandKind, MarkdownTable, MaterialArg, MaterialColumn, MaterialFilter,
-    MaterialScale, MaterialsArgs, MaterialsFormat, MetricsArgs, Mode, OptimizeArgs, RenderJobArgs,
-    ReportFormat, ReportStyle, RetargetArgs, SapphireArgs, SnapLimit, SnapMeetsArgs, SolveArgs,
-    SweepArgs, Topic, ValidateArgs, lighting_name, preset_name,
+    Anneal, Batch, CensusArgs, Command, ExploreArgs, ExportArgs, ExportFormat, Exposure,
+    ImageCompareArgs, InfoArgs, JobCommandKind, MarkdownTable, MaterialArg, MaterialColumn,
+    MaterialFilter, MaterialScale, MaterialsArgs, MaterialsFormat, MetricsArgs, Mode, OptimizeArgs,
+    RenderJobArgs, ReportFormat, ReportStyle, RetargetArgs, SapphireArgs, SnapLimit, SnapMeetsArgs,
+    SolveArgs, SweepArgs, Topic, ValidateArgs, budget_word, family_word, lighting_name,
+    preset_name,
 };
 #[cfg(test)]
-pub use types::{CensusBuiltins, CensusOutput, PathCacheArgs};
+pub use types::{CensusBuiltins, CensusOutput, FAMILY_NAMES, PathCacheArgs};
 
 /// Parses `argv` (without the program name).
 ///
@@ -103,6 +108,7 @@ pub fn parse(argv: &[String]) -> Result<Command, String> {
         "metrics" => parse_metrics(rest),
         "validate" => parse_validate(rest),
         "optimize" => parse_optimize(rest),
+        "explore" => parse_explore(rest),
         "retarget" => parse_retarget(rest),
         "sweep" => parse_sweep(rest),
         "snap-meets" => parse_snap_meets(rest),
@@ -114,8 +120,8 @@ pub fn parse(argv: &[String]) -> Result<Command, String> {
         "sapphire" => parse_sapphire(rest),
         other => Err(format!(
             "unknown command {other:?} (expected info, materials, solve, metrics, validate, \
-             optimize, retarget, sweep, snap-meets, export, census, render, tilt-video, \
-             image-compare or sapphire; see --help)"
+             optimize, explore, retarget, sweep, snap-meets, export, census, render, \
+             tilt-video, image-compare or sapphire; see --help)"
         )),
     }
 }

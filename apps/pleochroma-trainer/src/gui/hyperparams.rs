@@ -3,6 +3,12 @@
 //! The GUI trains with the default imitation algorithm, so the form has six fields. The worker's
 //! command still carries the PPO clip and GAE lambda (validated there); the form passes the
 //! values the worker reported last, which an imitation run ignores.
+//!
+//! The form does not set `lr_floor`: a GUI-started run trains with the historical default
+//! `0.0` (decay to zero). A CLI-set floor survives GUI hyperparameter edits untouched, because
+//! the worker applies form fields to the live config atomically and validates the result; to
+//! expose the floor in the form, add one field to [`HyperInput`] plus the matching Slint
+//! binding and extend [`TrainerCommand::SetHyperparams`] the same way `learning_rate` flows.
 
 use crate::trainer_worker::{TrainerCommand, runner::MAX_WORKERS};
 

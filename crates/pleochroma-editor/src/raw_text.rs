@@ -271,7 +271,7 @@ pub fn omitted_items(design: &Design) -> Vec<String> {
     if !design.tier_targets.is_empty() {
         items.push(format!(
             "{} (only the cut depths they give are written)",
-            counted(design.tier_targets.len(), "depth or width target")
+            counted(design.tier_targets.len(), "target")
         ));
     }
     if !design.tier_relations.is_empty() {

@@ -296,6 +296,12 @@ fn handle_diagram_facet_click(
     // overlay, so the hover and the multi-select survive it.
     select_clicked_facet(preview_state, facet_id);
     if let Some(tier_row) = tier_row {
+        // The cutter's own pick: the Tier form applies a pending change first.
+        // Only when the row changes: a pick of the selected tier raises no selection move.
+        let editor = ui.global::<EditorModel>();
+        if usize::try_from(editor.get_selected_tier_index()).ok() != Some(tier_row) {
+            editor.set_user_pick_serial(editor.get_user_pick_serial().wrapping_add(1));
+        }
         ui.global::<EditorModel>()
             .set_selected_tier_index(i32::try_from(tier_row).expect("tier row index fits in i32"));
         // A tutorial step may wait for a facet of a tier to be picked.

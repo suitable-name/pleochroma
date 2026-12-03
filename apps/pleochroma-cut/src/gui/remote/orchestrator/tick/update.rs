@@ -558,7 +558,7 @@ pub(super) fn redraw_from_epoch(
             ctx.pitch,
             ctx.distance,
             ctx.camera_roll,
-            ctx.camera_pan,
+            ctx.view_pan(),
             ctx.active_planes.clone(),
             ctx.active_tools.clone(),
             ctx.denoise_enabled && ctx.engine.denoises(),

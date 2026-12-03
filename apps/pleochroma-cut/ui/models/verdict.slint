@@ -66,8 +66,20 @@ export global VerdictModel {
     // step and says what it did in a toast.
     callback fix_reason(int);
 
-    // The colour for a level (the badge, the dots in the popover).
+    // The colour of a note (a reason at level 0: the crystal-axis note and the pattern note),
+    // the app's colour for information. A note is not a thing to check, so it is never emerald
+    // (which reads "good"), amber or ruby. The weakness rows of Paths use it too.
+    out property <color> note_color: Theme.accent-cyan;
+
+    // The colour for a level (the badge, the dots in the popover). Unchanged: a design with
+    // only notes is still Good and its badge stays emerald.
     public pure function level_color(code: int) -> color {
         return code >= 2 ? Theme.accent-ruby : (code == 1 ? Theme.accent-amber : Theme.accent-emerald);
+    }
+
+    // The colour of the dot of one reason in the popover: `note_color` for a note (level 0, the
+    // only reasons that are Good), else `level_color`.
+    public pure function reason_color(code: int) -> color {
+        return code <= 0 ? note_color : level_color(code);
     }
 }

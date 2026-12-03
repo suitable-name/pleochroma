@@ -36,7 +36,9 @@
 use divan::black_box;
 use glam::{DVec3, Vec3};
 use pleochroma::geometry::{
-    stone_metrics::{TOOL_SEGMENTS, build_solid_mesh_geom, tessellate_tool, tool_bounds},
+    stone_metrics::{
+        SolidStatus, TOOL_SEGMENTS, build_solid_mesh_geom, tessellate_tool, tool_bounds,
+    },
     tool::{ToolPrimitive, ToolSweep},
 };
 
@@ -89,6 +91,14 @@ fn same_size_balls() -> Vec<ToolPrimitive> {
 /// Carves the slab with `tools`; the timed work is the whole mesh build.
 fn carve(bencher: divan::Bencher, tools: &[ToolPrimitive]) {
     let planes = slab();
+    // One untimed build checks the workload's output: the carved slab is a closed mesh.
+    match build_solid_mesh_geom(&planes, tools) {
+        SolidStatus::Closed(mesh) => assert!(
+            !mesh.positions.is_empty() && mesh.positions.iter().all(|p| p.is_finite()),
+            "the carved mesh is empty or has a non-finite vertex"
+        ),
+        other => panic!("the carved slab is not a closed solid: {other:?}"),
+    }
     bencher.bench_local(|| black_box(build_solid_mesh_geom(black_box(&planes), black_box(tools))));
 }
 

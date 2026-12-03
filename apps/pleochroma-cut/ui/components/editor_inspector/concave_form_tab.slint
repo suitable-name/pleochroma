@@ -119,6 +119,8 @@ export component ConcaveFormTab inherits VerticalLayout {
     // The concave tier's table position, or -1 for an "Add" draft.
     in property <int> loaded_tier_index: -1;
     in property <bool> show_dirty_warning: false;
+    // The notice is up because the design refused the saved tier's change.
+    in property <bool> dirty_warning_refused: false;
     in property <bool> show_external_change: false;
     in property <int> pending_load_index: -1;
     // What the form still lacks, for the note under the fields (empty when nothing).
@@ -205,7 +207,10 @@ export component ConcaveFormTab inherits VerticalLayout {
             padding: 6px;
             spacing: 4px;
             WarningLine {
-                text: "You have unsaved changes to "
+                text: root.dirty_warning_refused
+                    ? "Your change to Tier #" + (root.loaded_tier_index + 1)
+                        + " cannot be applied (see the marked field). The table's selection has moved on, but this form still shows your draft."
+                    : "You have unsaved changes to "
                     + (root.loaded_tier_index < 0 ? "the new tier draft" : "Tier #" + (root.loaded_tier_index + 1))
                     + ". The table's selection has moved on, but this form still shows your draft.";
             }

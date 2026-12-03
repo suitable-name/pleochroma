@@ -595,6 +595,54 @@ fn orientation_marker_draws_a_crown_pavilion_label_and_can_be_turned_off() {
     );
 }
 
+/// A bottom caption with an inset of N raster pixels is drawn wholly above `height - N`:
+/// the bottom N rows hold no marker pixel, and the caption does appear just above them.
+#[test]
+fn bottom_caption_inset_keeps_the_caption_out_of_the_covered_rows() {
+    const SIZE: u32 = 400;
+    const INSET: u32 = 100;
+    let mesh = unit_box_mesh();
+    let camera = Camera::new(0.0, 0.6, 5.0, 42.0);
+
+    let mut bare = SolidRasterizer::new(SIZE, SIZE);
+    bare.render(
+        &mesh,
+        &camera,
+        &SolidStyle {
+            show_orientation_marker: false,
+            ..SolidStyle::viewport()
+        },
+    );
+    let mut inset = SolidRasterizer::new(SIZE, SIZE);
+    inset.render(
+        &mesh,
+        &camera,
+        &SolidStyle {
+            orientation_caption_bottom_inset: Some(INSET),
+            ..SolidStyle::viewport()
+        },
+    );
+
+    // The marker's own pixels: everything that differs from the same render without it.
+    let row_bytes = SIZE as usize * 4;
+    let marker_in_rows = |rows: std::ops::Range<u32>| {
+        rows.filter(|&row| {
+            let start = row as usize * row_bytes;
+            inset.color[start..start + row_bytes] != bare.color[start..start + row_bytes]
+        })
+        .count()
+    };
+    assert_eq!(
+        marker_in_rows(SIZE - INSET..SIZE),
+        0,
+        "no caption pixel may land in the bottom {INSET} rows"
+    );
+    assert!(
+        marker_in_rows(SIZE - INSET - 24..SIZE - INSET) > 0,
+        "the caption must be drawn, just above the covered rows"
+    );
+}
+
 /// The standard round brilliant as `build_solid_mesh` input: converts
 /// `GpuFacetPlane`'s `n . x + d <= 0` planes to the `n . x <= m` pairs.
 ///

@@ -111,12 +111,14 @@ step() {
 }
 
 # The warnings of a cargo log: every line that starts one, without cargo's per-crate totals, its
-# "build failed" line and its note that the vendored Android patch is unused in a non-Android build
-# (`[patch.crates-io]`, not a code warning). Clippy exits 0 on warnings (the workspace lints are
-# `warn`).
+# "build failed" line and two notes that are no warnings of the code: that the vendored Android
+# patch is unused in a non-Android build (`[patch.crates-io]`), and the line of the build script
+# of Slint's Android backend that ANDROID_BUILD_TOOLS_VERSION is not set and which version it
+# takes (it is about the machine's environment; the owner left it out on 2026-12-01). Clippy
+# exits 0 on warnings (the workspace lints are `warn`).
 warning_count() {
     grep -E '^warning|: warning:' "$1" \
-        | grep -cvE '^warning: (`[^`]+` \(.+\) generated [0-9]+ warnings?|build failed|patch `[^`]+` was not used in the crate graph)'
+        | grep -cvE '^warning: (`[^`]+` \(.+\) generated [0-9]+ warnings?|build failed|patch `[^`]+` was not used in the crate graph|i-slint-backend-android-activity@[^ ]+ ANDROID_BUILD_TOOLS_VERSION environment variable is not set)'
 }
 
 clippy_step() {

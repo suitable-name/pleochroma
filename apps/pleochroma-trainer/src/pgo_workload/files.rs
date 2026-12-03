@@ -51,6 +51,21 @@ pub(super) fn leaf(name: &str) -> bool {
         && Path::new(name).components().count() == 1
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaf_accepts_plain_names_and_refuses_paths_and_specials() {
+        for name in ["generation-1", "resume.json", "run.latest.json"] {
+            assert!(leaf(name), "{name} must be a leaf");
+        }
+        for name in ["", ".", "..", "a/b", "a\\b", "C:file", "dir/file.json"] {
+            assert!(!leaf(name), "{name} must be refused");
+        }
+    }
+}
+
 pub(super) fn copy_flat(source: &Path, destination: &Path) -> Result<()> {
     regular_directory(source)?;
     fs::create_dir(destination)?;

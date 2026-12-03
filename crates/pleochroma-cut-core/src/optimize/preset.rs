@@ -2,7 +2,55 @@
 //!
 //! Each preset is just an [`ObjectiveWeights`]; the optimizer sees nothing but the weights.
 
-use super::objective::{ObjectiveWeights, ToneGoal};
+use super::{
+    objective::{ObjectiveWeights, ToneGoal},
+    options::{PatternGoal, PatternTerm},
+};
+use pleochroma::color::metrics::PatternRequest;
+
+/// The label of the "Lively" aim, which the Optimize tab lists after the presets.
+///
+/// "Lively" is not an [`ObjectivePreset`]: it is the Balanced weights plus a pattern term, so
+/// Retarget, the command line and the other places that list the presets are left as they were.
+pub const LIVELY_LABEL: &str = "Lively";
+
+/// The sentence under the Aim For tiles while "Lively" is picked.
+pub const LIVELY_DESCRIPTION: &str = "Lively: Balanced, plus a pattern term: keeps the center from going flat or mirroring the viewer.";
+
+/// The hint of the "Lively" tile.
+pub const LIVELY_HINT: &str = "Keeps the center from going flat or mirroring the viewer. Slower: each try also rocks the stone.";
+
+/// The weight of the pattern term of the "Lively" aim, in objective points per unit of severity.
+///
+/// A start value until the owner's calibration sessions.
+pub const LIVELY_PATTERN_WEIGHT_START: f32 = 10.0;
+
+/// The weights of the "Lively" aim: the Balanced weights.
+#[must_use]
+pub const fn lively_weights() -> ObjectiveWeights {
+    ObjectivePreset::Balanced.weights()
+}
+
+/// The pattern term that carries `weight` of the "Lively" goal, screened with
+/// [`PatternRequest::screening`].
+///
+/// `None` when the weight is not positive and finite, so a Custom row left at 0 is
+/// `pattern_term: None` and changes nothing.
+#[must_use]
+pub const fn lively_pattern_term(weight: f32) -> Option<PatternTerm> {
+    let term = PatternTerm {
+        goal: PatternGoal::Lively,
+        weight,
+        request: PatternRequest::screening(),
+    };
+    if term.is_active() { Some(term) } else { None }
+}
+
+/// The pattern term of the "Lively" tile: [`LIVELY_PATTERN_WEIGHT_START`] of the "Lively" goal.
+#[must_use]
+pub const fn lively_tile_term() -> Option<PatternTerm> {
+    lively_pattern_term(LIVELY_PATTERN_WEIGHT_START)
+}
 
 /// A named way to weigh the optical measurements, the yield and the face-up tone against
 /// each other.

@@ -203,7 +203,21 @@ pub const CUDA_LABEL: &str = "GPU (CUDA)";
 /// Backend label of the CPU trainer.
 pub const CPU_LABEL: &str = "CPU (Flex SIMD)";
 /// Environment arithmetic of every run without native CUDA environments (CPU and WGPU).
-const CPU_ENVIRONMENT_MATH: &str = "cpu-env-v1";
+pub const CPU_ENVIRONMENT_MATH: &str = "cpu-env-v1";
+/// Environment arithmetic of the WGPU route; same CPU math, different device route.
+pub const WGPU_ENVIRONMENT_MATH: &str = "wgpu-cpu-env-v1";
+
+/// The environment-arithmetic route namespace of a backend label: CUDA runs use the native
+/// math revision, everything else the shared CPU arithmetic (WGPU keeps its own namespace so
+/// a physics or policy route change cannot mix completed cases into an older journal).
+#[must_use]
+pub fn environment_route(backend: &str) -> &'static str {
+    match backend {
+        CUDA_LABEL => pleochroma_ai::env::CUDA_ENVIRONMENT_MATH,
+        GPU_LABEL => WGPU_ENVIRONMENT_MATH,
+        _ => CPU_ENVIRONMENT_MATH,
+    }
+}
 
 /// Reward history length kept for the bar chart.
 const REWARD_HISTORY_LEN: usize = 60;

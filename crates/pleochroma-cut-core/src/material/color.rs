@@ -15,8 +15,8 @@ use pleochroma::{
     optics::{
         absorption::{AbsorptionBand, AbsorptionTensor, legacy_rgb_bands},
         chromophore::{
-            Cancelled, ChromophoreCatalogue, ColorRecipe, FermiInput, ResolvedBands, SolveRequest,
-            SolveResult, resolve_fluorescence, solve_fantasy_lab, solve_physics_with,
+            Cancelled, ChromophoreCatalogue, ColorRecipe, FermiInput, ResolvedBands, SolveProgress,
+            SolveRequest, SolveResult, resolve_fluorescence, solve_fantasy_lab, solve_physics_with,
         },
         fluorescence::Fluorescence,
         materials::variants::MAX_VARIANT_BANDS,
@@ -105,26 +105,45 @@ pub fn nearest_legacy_rgb(target_lab: [f64; 3]) -> [f32; 3] {
     solve_fantasy_lab(target_lab, &never).map_or([0.0; 3], |solution| solution.peaks)
 }
 
-/// Solves `host_id` for `target_lab` (D65) on the calling thread.
+/// What a color pick is solved with, beside the host, the target and the path.
+#[derive(Debug, Clone, Copy)]
+pub struct PickSearch<'a> {
+    /// Entries the search keeps as they are: the id and the amount in the item's unit.
+    pub locked: &'a [(String, f64)],
+    /// The growth chemistry of the recipe being solved (a host with a Fermi model); the solver
+    /// then settles the amounts and the Fermi level together. `None` keeps the fixed valence
+    /// split.
+    pub fermi: Option<FermiInput>,
+    /// The evaluations one search may spend before it is cut short (`MAX_EVALS` of the solver is
+    /// the usual budget); `usize::MAX` is no limit.
+    pub max_evals: usize,
+    /// The most items one candidate of the search combines (`DEFAULT_MAX_ITEMS` of the solver
+    /// is the usual three; it takes one to eight).
+    pub max_items: usize,
+    /// Where the solve reports how far it is, and where its caller can end it with the closest
+    /// recipe found so far (`SolveProgress::stop`); `None` for a solve nobody watches.
+    pub progress: Option<&'a SolveProgress>,
+}
+
+/// Solves `host_id` for `target_lab` (D65) on the calling thread, with what `search` gives it.
 ///
-/// `fermi` is the growth chemistry of the recipe being solved (a host with a Fermi model); the
-/// solver then settles the amounts and the Fermi level together. `None` keeps the fixed valence
-/// split.
-///
-/// Returns `None` (never a truncated result) when `cancel` is set.
+/// Returns `None` (never a truncated result) when `cancel` is set. A solve that was stopped
+/// through `search.progress` returns the closest recipe it had found.
 #[must_use]
 pub fn solve_cancellable(
     catalogue: &ChromophoreCatalogue,
     host_id: &str,
     target_lab: [f64; 3],
     reference_path_mm: f32,
-    locked: &[(String, f64)],
+    search: PickSearch<'_>,
     cancel: &AtomicBool,
-    fermi: Option<FermiInput>,
 ) -> Option<SolveResult> {
     let request = SolveRequest {
-        locked,
-        fermi,
+        locked: search.locked,
+        fermi: search.fermi,
+        max_evals: search.max_evals,
+        max_items: search.max_items,
+        progress: search.progress,
         ..SolveRequest::new(host_id, target_lab, reference_path_mm)
     };
     solve_physics_with(catalogue, &request, cancel).ok()

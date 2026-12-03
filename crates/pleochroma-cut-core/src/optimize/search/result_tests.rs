@@ -75,6 +75,7 @@ impl Scene {
             space: &self.space,
             guard: None,
             shape_target: None,
+            pattern_term: None,
             preform_volume: preform_volume(&self.design),
             look_gate: None,
             look_badges: None,

@@ -21,8 +21,9 @@ use pleochroma::{
     color::body_color::{BodyColor, BodyColors, Illuminant, body_colors, delta_e_2000},
     optics::{
         chromophore::{
-            ChromophoreCatalogue, ChromophoreData, ColorRecipe, GlowStrength, HostData,
-            ResolvedBands, SolveResult, TreatmentData, UV365_NM, UV395_NM, UvGlow,
+            ChromophoreCatalogue, ChromophoreData, ColorRecipe, DEFAULT_MAX_ITEMS, GlowStrength,
+            HostData, MAX_EVALS, ProgressSnapshot, ResolvedBands, SolveProgress, SolveResult,
+            TreatmentData, UV365_NM, UV395_NM, UvGlow,
             fermi::{
                 self, Atmosphere, FermiData, FermiInput, FermiMode, FermiState, Growth, Verdict,
             },
@@ -35,7 +36,10 @@ use pleochroma_cut_core::material::{
     ActiveColor, ColorMode, RecipeHistory, built_in_specific_gravity,
 };
 
-use super::crystal_optics::{crystal_system_to_index, optical_character_to_index};
+use super::{
+    crystal_optics::{crystal_system_to_index, optical_character_to_index},
+    element_names::{add_label, item_label},
+};
 
 /// Reference path (mm) when no design with a size is open.
 pub const DEFAULT_PATH_MM: f32 = 5.0;
@@ -275,6 +279,38 @@ fn share_units(host: &HostData, recipe: &ColorRecipe) -> Vec<(String, f64)> {
             )
         })
         .collect()
+}
+
+/// Splits `rest` among items in proportion to `weights`, none above its cap.
+///
+/// An item that would pass its cap stays there, and the others share what is left in their
+/// proportions. An item of weight 0 gets nothing. What no item can take is left out (the sum
+/// is then the sum of the caps of the weighted items).
+fn fill_rest(weights: &[f64], caps: &[f64], rest: f64) -> Vec<f64> {
+    debug_assert_eq!(weights.len(), caps.len(), "one cap for every weight");
+    let mut filled = vec![0.0; weights.len()];
+    let mut open: Vec<usize> = (0..weights.len()).filter(|&i| weights[i] > 0.0).collect();
+    let mut rest = rest.max(0.0);
+    while !open.is_empty() {
+        let weight: f64 = open.iter().map(|&i| weights[i]).sum();
+        let full: Vec<usize> = open
+            .iter()
+            .copied()
+            .filter(|&i| rest * weights[i] / weight >= caps[i])
+            .collect();
+        if full.is_empty() {
+            for &i in &open {
+                filled[i] = rest * weights[i] / weight;
+            }
+            break;
+        }
+        for &i in &full {
+            filled[i] = caps[i];
+            rest = (rest - caps[i]).max(0.0);
+        }
+        open.retain(|i| !full.contains(i));
+    }
+    filled
 }
 
 /// The elements the add list offers: for a host with a Fermi model, all of them with growth
@@ -709,8 +745,14 @@ pub struct SolveJob {
     pub locked: Vec<(String, f64)>,
     /// The growth chemistry the solved recipe gets (`None`: the fixed valence split).
     pub fermi: Option<FermiInput>,
+    /// The evaluations one search may spend: the Search Budget (`usize::MAX` is no limit).
+    pub max_evals: usize,
+    /// The most elements one recipe of the search combines: the Maximum Elements setting.
+    pub max_items: usize,
     /// Set when a newer job superseded this one.
     pub cancel: Arc<AtomicBool>,
+    /// Where the solve reports how far it is, and where Stop reaches it.
+    pub progress: Arc<SolveProgress>,
 }
 
 /// The picked color.
@@ -727,10 +769,16 @@ pub struct Target {
 pub struct SolveSummary {
     /// Whether the search hit its evaluation cap.
     pub capped: bool,
+    /// Whether the user stopped the search: the recipe is the closest it had found.
+    pub stopped: bool,
 }
 
 /// The dialog's physics state.
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent flags of the dialog: view mode, solve in flight, stop asked, fantasy pick"
+)]
 pub struct PhysicsState {
     /// Both color payloads and the active one.
     pub mode: ColorMode,
@@ -750,9 +798,22 @@ pub struct PhysicsState {
     pub history: RecipeHistory,
     /// The open design's girdle diameter (mm); `0.0` when none.
     pub stone_width_mm: f32,
+    /// The evaluations one search of a pick may spend: the app's Search Budget, which the
+    /// dialog sets (`crate::color_search`); `usize::MAX` is no limit.
+    pub search_evals: usize,
+    /// The most elements one recipe of a pick combines: the app's Maximum Elements, which the
+    /// dialog sets (`crate::color_search`).
+    pub search_max_items: usize,
     /// Latest solver generation; results of older generations are dropped.
     pub generation: u64,
     cancel: Option<Arc<AtomicBool>>,
+    /// The progress of the solve in flight, shared with its job.
+    progress: Option<Arc<SolveProgress>>,
+    /// The user asked the solve in flight to stop with the closest recipe so far.
+    stop_asked: bool,
+    /// The recipes of the last solve as the editor applies them: its answer first, then the
+    /// other recipes that came about as close. Empty until a solve ends and once the next begins.
+    found: Vec<ColorRecipe>,
     solving_kind: Option<SolveKind>,
     fantasy_picked: bool,
     drag_origin: Option<ColorRecipe>,
@@ -802,8 +863,13 @@ impl PhysicsState {
             solving: false,
             history: RecipeHistory::new(),
             stone_width_mm,
+            search_evals: MAX_EVALS,
+            search_max_items: DEFAULT_MAX_ITEMS,
             generation: previous_generation + 1,
             cancel: None,
+            progress: None,
+            stop_asked: false,
+            found: Vec::new(),
             solving_kind: None,
             fantasy_picked: false,
             drag_origin: None,
@@ -942,6 +1008,7 @@ impl PhysicsState {
         self.locked.clear();
         self.target = None;
         self.summary = None;
+        self.found.clear();
         if self.host_id != host_id || self.recipe().is_some_and(|r| r.host != host_id) {
             self.push_history();
             self.host_id = host_id.to_string();
@@ -1019,7 +1086,14 @@ impl PhysicsState {
     }
 
     /// Sets the share of `id` in the fractions view: the others keep their proportions and fill
-    /// the rest, so the total "typical-normalised" amount stays put.
+    /// the rest, so the total amount (in share units) stays put.
+    ///
+    /// No item passes its largest amount. One of the others that reaches it stays there and the
+    /// rest of them take what is left ([`fill_rest`]). The share of `id` stops where it reaches
+    /// its own largest amount, or where the others can take no more. Without those stops the
+    /// item at its largest amount fell short of its share while the others still moved, and the
+    /// total changed with the drag: with growth chemistry the shares count atoms, so an element
+    /// of a small range (Be, Ti) next to one of a large range (Cr) met its bound at once.
     pub fn set_fraction(&mut self, id: &str, fraction: f64, catalogue: &ChromophoreCatalogue) {
         let Some(host) = catalogue.host(&self.host_id) else {
             return;
@@ -1030,41 +1104,59 @@ impl PhysicsState {
         let growth = recipe.fermi.is_some() && host.fermi.is_some();
         let units = share_units(host, recipe);
         let total: f64 = units.iter().map(|(_, u)| u).sum();
+        let Some(own) = units.iter().position(|(k, _)| k == id) else {
+            return;
+        };
         if total <= 0.0 || units.len() < 2 {
             return;
         }
-        let f = fraction.clamp(0.0, 1.0);
-        let others: f64 = units.iter().filter(|(k, _)| k != id).map(|(_, u)| u).sum();
-        let new_units: Vec<(String, f64)> = units
+        // One split (one neutrality solve with growth chemistry) serves every bound.
+        let split = fermi::recipe_split(host, recipe);
+        let sizes: Vec<f64> = units
             .iter()
-            .map(|(k, u)| {
-                if k == id {
-                    (k.clone(), f * total)
+            .map(|(k, _)| share_unit_size(host, k, growth))
+            .collect();
+        let maxima: Vec<f64> = units
+            .iter()
+            .map(|(k, _)| host.element_conc_max_split(k, &split))
+            .collect();
+        let caps: Vec<f64> = maxima
+            .iter()
+            .zip(&sizes)
+            .map(|(max, size)| max / size)
+            .collect();
+        // The others keep their proportions; where they hold nothing they take equal parts.
+        let others: f64 = units.iter().filter(|(k, _)| k != id).map(|(_, u)| u).sum();
+        let weights: Vec<f64> = (0..units.len())
+            .map(|i| {
+                if i == own {
+                    0.0
                 } else if others > 0.0 {
-                    (k.clone(), u / others * (1.0 - f) * total)
+                    units[i].1
                 } else {
-                    (k.clone(), (1.0 - f) * total / (units.len() - 1) as f64)
+                    1.0
                 }
             })
             .collect();
-        self.begin_drag();
-        let host_id = self.host_id.clone();
-        let Some(host) = catalogue.host(&host_id) else {
-            return;
-        };
-        let caps: Vec<(String, f64, f64)> = new_units
-            .iter()
-            .map(|(k, u)| {
-                (
-                    k.clone(),
-                    u * share_unit_size(host, k, growth),
-                    self.max_for(k, catalogue),
-                )
-            })
+        // What the others can hold together, and so the smallest share left to `id`.
+        let room: f64 = (0..units.len())
+            .filter(|&i| weights[i] > 0.0)
+            .map(|i| caps[i])
+            .sum();
+        // The item's own largest amount wins where the two stops cannot both hold.
+        let share = fraction
+            .clamp(0.0, 1.0)
+            .max(1.0 - room / total)
+            .min(caps[own] / total);
+        let mut filled = fill_rest(&weights, &caps, (1.0 - share) * total);
+        filled[own] = share * total;
+        let amounts: Vec<(String, f64)> = (0..units.len())
+            .map(|i| (units[i].0.clone(), (filled[i] * sizes[i]).min(maxima[i])))
             .collect();
+        self.begin_drag();
         let recipe = self.recipe_mut(catalogue);
-        for (k, amount, max) in caps {
-            recipe.set_amount(&k, amount.min(max));
+        for (k, amount) in amounts {
+            recipe.set_amount(&k, amount);
         }
         refresh(recipe, catalogue);
         self.after_edit(id, catalogue);
@@ -1395,6 +1487,8 @@ impl PhysicsState {
         if let Some(token) = self.cancel.take() {
             token.store(true, Ordering::SeqCst);
         }
+        self.progress = None;
+        self.stop_asked = false;
         self.generation += 1;
         self.solving = false;
         self.solving_kind = None;
@@ -1404,6 +1498,9 @@ impl PhysicsState {
         self.cancel_solves();
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Some(Arc::clone(&cancel));
+        let progress = Arc::new(SolveProgress::new());
+        self.progress = Some(Arc::clone(&progress));
+        self.found.clear();
         self.solving = true;
         self.solving_kind = Some(kind);
         if let Some(srgb) = srgb {
@@ -1423,7 +1520,10 @@ impl PhysicsState {
             reference_path_mm: self.reference_path_mm(),
             locked,
             fermi: self.recipe().and_then(|r| r.fermi),
+            max_evals: self.search_evals,
+            max_items: self.search_max_items,
             cancel,
+            progress,
         }
     }
 
@@ -1448,10 +1548,32 @@ impl PhysicsState {
         self.solving = false;
         self.solving_kind = None;
         self.cancel = None;
+        self.progress = None;
+        let stopped = std::mem::take(&mut self.stop_asked);
         let keep_path = self.reference_path_mm();
         let mut recipe = result.recipe;
         recipe.reference_path_mm = keep_path;
         refresh(&mut recipe, catalogue);
+        // The recipes of this solve as they would be applied: the answer, then the others.
+        self.found = std::iter::once(recipe.clone())
+            .chain(result.alternatives.into_iter().map(|other| {
+                let mut other = other.recipe;
+                other.reference_path_mm = keep_path;
+                refresh(&mut other, catalogue);
+                other
+            }))
+            .collect();
+        self.install(recipe, catalogue);
+        self.summary = Some(SolveSummary {
+            capped: result.capped,
+            stopped,
+        });
+        true
+    }
+
+    /// Makes `recipe` the recipe: the old one goes on the undo stack, and a mix of end members
+    /// proposes its optics.
+    fn install(&mut self, recipe: ColorRecipe, catalogue: &ChromophoreCatalogue) {
         self.push_history();
         self.host_id.clone_from(&recipe.host);
         // A solved end-member mix re-prefills RI/SG (garnet); other hosts keep what the
@@ -1461,10 +1583,57 @@ impl PhysicsState {
             .filter(|h| !h.end_members.is_empty())
             .map(|h| host_prefill(h, Some(&recipe)));
         self.mode.last_recipe = Some(recipe);
-        self.summary = Some(SolveSummary {
-            capped: result.capped,
-        });
+    }
+
+    /// Makes recipe `index` of the last solve's list the recipe, as one undo step.
+    ///
+    /// `false` when the list has no such recipe, or it is the recipe already.
+    pub fn choose_found(&mut self, index: usize, catalogue: &ChromophoreCatalogue) -> bool {
+        let Some(mut recipe) = self.found.get(index).cloned() else {
+            return false;
+        };
+        if self
+            .recipe()
+            .is_some_and(|current| same_items(current, &recipe))
+        {
+            return false;
+        }
+        recipe.reference_path_mm = self.reference_path_mm();
+        refresh(&mut recipe, catalogue);
+        self.drag_origin = None;
+        self.install(recipe, catalogue);
         true
+    }
+
+    /// Asks the solve in flight to end with the closest recipe it has found (the Stop button).
+    /// Its result arrives like any other. `false` when no solve is running.
+    pub fn stop_solve(&mut self) -> bool {
+        let Some(progress) = self.progress.as_ref().filter(|_| self.solving) else {
+            return false;
+        };
+        progress.stop();
+        self.stop_asked = true;
+        true
+    }
+
+    /// Whether there is a solve in flight that has not been asked to stop.
+    #[must_use]
+    pub const fn can_stop(&self) -> bool {
+        self.solving && self.progress.is_some() && !self.stop_asked
+    }
+
+    /// The progress line of the solve in flight ([`progress_line`]); empty when none runs.
+    #[must_use]
+    pub fn progress_text(&self) -> String {
+        let Some(progress) = self.progress.as_ref().filter(|_| self.solving) else {
+            return String::new();
+        };
+        let lead = if self.solving_kind == Some(SolveKind::InitialFromFantasy) {
+            "Fitting your current fantasy color into this host\u{2026}"
+        } else {
+            "Solving\u{2026}"
+        };
+        progress_line(lead, &progress.snapshot(), self.stop_asked)
     }
 
     // ---- save / dirty ----
@@ -1552,6 +1721,8 @@ impl PhysicsState {
             reference_path_mm: self.reference_path_mm(),
             path_hint: path_hint(self.stone_width_mm),
             solving: self.solving,
+            progress_text: self.progress_text(),
+            can_stop: self.can_stop(),
             can_undo: self.history.can_undo(),
             can_redo: self.history.can_redo(),
             ..PhysicsView::default()
@@ -1566,6 +1737,7 @@ impl PhysicsState {
             .as_ref()
             .map(|data| growth_view(catalogue, host, data, recipe));
         self.fill_colors(&mut view, recipe);
+        self.fill_found(&mut view, catalogue, recipe);
         fill_glow(&mut view, catalogue, recipe);
         if self.solving_kind == Some(SolveKind::InitialFromFantasy) {
             view.note_text =
@@ -1608,7 +1780,7 @@ impl PhysicsState {
                 id: e.id.clone(),
                 label: catalogue
                     .end_member(&e.id)
-                    .map_or_else(|| e.id.clone(), |m| m.name.clone()),
+                    .map_or_else(|| item_label(&e.id), |m| m.name.clone()),
                 amount_text: format_amount(shown, &unit),
                 unit: unit_label(&unit),
                 slider: amount_to_pos(e.amount, max),
@@ -1630,7 +1802,7 @@ impl PhysicsState {
             .map(|e| e.id.as_str())
             .collect();
         for t in valid_treatments(catalogue, host, recipe, &present) {
-            let hint = recipe.fermi.and(treatment_hint(t));
+            let hint = recipe.fermi.and_then(|_| treatment_hint(t));
             view.treatments.push(TreatmentView {
                 id: t.id.clone(),
                 name: t.name.clone(),
@@ -1640,8 +1812,9 @@ impl PhysicsState {
         }
     }
 
-    /// The add list: every offered id not in the recipe, impossible ones greyed; a co-dopant of
-    /// the Fermi model is labeled so and listed after the dopants.
+    /// The add list: every offered id not in the recipe, impossible ones greyed; an element shows
+    /// its full name after the symbol, and a co-dopant of the Fermi model is labeled so and listed
+    /// after the dopants.
     fn fill_options(
         view: &mut PhysicsView,
         catalogue: &ChromophoreCatalogue,
@@ -1661,18 +1834,14 @@ impl PhysicsState {
                 continue;
             }
             let reason = impossible_reason_in(host, recipe, &id, split);
-            let name = catalogue
-                .end_member(&id)
-                .map_or_else(|| id.clone(), |m| m.name.clone());
             let co = co_dopant(&id);
+            let label = catalogue
+                .end_member(&id)
+                .map_or_else(|| add_label(&id, co), |m| m.name.clone());
             options.push((
                 co,
                 AddOptionView {
-                    label: if co {
-                        format!("{name} (co-dopant)")
-                    } else {
-                        name
-                    },
+                    label,
                     id,
                     enabled: reason.is_none(),
                     reason: reason.unwrap_or_default(),
@@ -1681,6 +1850,29 @@ impl PhysicsState {
         }
         options.sort_by_key(|(co, _)| *co);
         view.add_options.extend(options.into_iter().map(|(_, o)| o));
+    }
+
+    /// The recipes of the last solve, when it found more than one: what each holds, how far it
+    /// is from the pick at the recipe's path, and which of them is the recipe.
+    fn fill_found(
+        &self,
+        view: &mut PhysicsView,
+        catalogue: &ChromophoreCatalogue,
+        recipe: &ColorRecipe,
+    ) {
+        let Some(target) = self.target.filter(|_| self.found.len() > 1) else {
+            return;
+        };
+        let path = f64::from(recipe.reference_path_mm);
+        for found in &self.found {
+            let tensor = found.resolved_bands.to_tensor();
+            let lab = body_colors(&tensor, path, Illuminant::D65).unpolarised.lab;
+            view.found.push(FoundView {
+                label: recipe_label(catalogue, found),
+                delta_text: format!("\u{394}E {:.1}", delta_e_2000(target.lab, lab)),
+                current: same_items(found, recipe),
+            });
+        }
     }
 
     /// The swatches (from the stored bands) and the readout against the picked color.
@@ -1721,8 +1913,14 @@ impl PhysicsState {
             } else {
                 format!("\u{394}E {de:.1} from your pick (D65) \u{b7} closest reachable shown")
             };
-            if self.summary.is_some_and(|s| s.capped) {
-                view.match_text.push_str(" \u{b7} search capped");
+            match self.summary {
+                Some(summary) if summary.stopped => {
+                    view.match_text.push_str(" \u{b7} search stopped");
+                }
+                Some(summary) if summary.capped => {
+                    view.match_text.push_str(" \u{b7} search capped");
+                }
+                _ => {}
             }
         }
     }
@@ -2051,6 +2249,77 @@ pub struct GlowSwatch {
     pub text: String,
 }
 
+/// Whether two recipes hold the same items in the same amounts, under the same treatments and
+/// growth chemistry and at the same strength. The path and the stored bands are not compared.
+fn same_items(a: &ColorRecipe, b: &ColorRecipe) -> bool {
+    a.host == b.host
+        && a.entries == b.entries
+        && a.treatments == b.treatments
+        && a.fermi == b.fermi
+        && a.strength == b.strength
+}
+
+/// What a recipe holds, for a list of recipes: its items with a plus between them
+/// ("Cr (Chromium) + Fe (Iron)"), and "Pure host" for one without any.
+fn recipe_label(catalogue: &ChromophoreCatalogue, recipe: &ColorRecipe) -> String {
+    let items: Vec<String> = recipe
+        .entries
+        .iter()
+        .filter(|e| e.amount > 0.0)
+        .map(|e| {
+            catalogue
+                .end_member(&e.id)
+                .map_or_else(|| item_label(&e.id), |m| m.name.clone())
+        })
+        .collect();
+    if items.is_empty() {
+        "Pure host".to_string()
+    } else {
+        items.join(" + ")
+    }
+}
+
+/// The progress line of a running solve, opened by `lead`.
+///
+/// It names the search the solve is in, how far the stage of that search is, and the closest
+/// color found so far, with a middle dot between the parts ("Solving... round 2, 3 elements:
+/// 37 %, closest dE 12.4"). Once the user has asked for the closest recipe so far (`stop_asked`)
+/// the line says only that.
+#[must_use]
+pub fn progress_line(lead: &str, seen: &ProgressSnapshot, stop_asked: bool) -> String {
+    if stop_asked {
+        return "Stopping\u{2026} the closest recipe so far follows.".to_string();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if seen.with_co_dopant {
+        parts.push("with a co-dopant".to_string());
+    } else if seen.search > 1 {
+        parts.push(format!("round {}", seen.search));
+    }
+    if seen.stage_items > 0 {
+        let unit = if seen.stage_items == 1 {
+            "element"
+        } else {
+            "elements"
+        };
+        let mut stage = format!("{} {unit}", seen.stage_items);
+        if let Some(percent) =
+            (100 * seen.stage_done.min(seen.stage_total)).checked_div(seen.stage_total)
+        {
+            let _ = write!(stage, ": {percent} %");
+        }
+        parts.push(stage);
+    }
+    if let Some(closest) = seen.closest_delta_e {
+        parts.push(format!("closest \u{394}E {closest:.1}"));
+    }
+    if parts.is_empty() {
+        lead.to_string()
+    } else {
+        format!("{lead} {}", parts.join(" \u{b7} "))
+    }
+}
+
 /// One recipe row.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RowView {
@@ -2079,6 +2348,17 @@ pub struct RowView {
     pub tier: String,
     /// Sources popover text.
     pub sources: String,
+}
+
+/// One recipe of the last solve, in the list to choose from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundView {
+    /// What it holds ("Cr (Chromium) + Fe (Iron)").
+    pub label: String,
+    /// Its distance from the picked color ("dE 12.4", with the Greek delta).
+    pub delta_text: String,
+    /// It is the recipe in use.
+    pub current: bool,
 }
 
 /// One "+ Add" entry.
@@ -2170,6 +2450,10 @@ pub struct PhysicsView {
     pub match_warn: bool,
     /// A solve is running.
     pub solving: bool,
+    /// Where the running solve is ("Solving... round 2 ..."); empty when none runs.
+    pub progress_text: String,
+    /// The running solve can be stopped with the closest recipe so far.
+    pub can_stop: bool,
     /// Short note.
     pub note_text: String,
     /// Undo available.
@@ -2178,6 +2462,8 @@ pub struct PhysicsView {
     pub can_redo: bool,
     /// The host fixes crystal system and optical character.
     pub optics_locked: bool,
+    /// The recipes of the last solve, its answer first; empty unless it found more than one.
+    pub found: Vec<FoundView>,
 }
 
 #[cfg(test)]

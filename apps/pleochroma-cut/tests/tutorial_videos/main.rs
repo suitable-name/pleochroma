@@ -38,6 +38,9 @@
 //!   words. A remote that does not accept a connection within three seconds is not used and the
 //!   run stays local. The Render Jobs lessons (`output-render-jobs`, `output-render-jobs-queue`)
 //!   show where a job renders and always stay local.
+//! - `PLEOCHROMA_VIDEOS_SERIES`: makes the design videos instead of the tutorial videos (see
+//!   "Design videos" below). Its value is the table of episodes, or `1` for the workspace's
+//!   `designs/series.toml`.
 //! - `UIPROBE_JOBS=serial`: one tutorial at a time; `UIPROBE_FFMPEG`: the ffmpeg executable.
 //!
 //! Per tutorial, in its browser section's folder `<ss>-<section>/` (for example
@@ -60,6 +63,37 @@
 //!
 //! Look: the software renderer draws with the system fonts and draws no window frame, so a video
 //! shows the window content only. The window is 1920 x 1080 logical pixels at scale 2.0.
+//!
+//! # Design videos
+//!
+//! With `PLEOCHROMA_VIDEOS_SERIES` set, the run films the vertical design videos: one scenario
+//! per episode of the table (`series:<slug>`, `series_table`), each the app's own "Build this
+//! design" lesson for one design file, carried out by the same filmed routes as a tutorial.
+//!
+//! ```text
+//! cargo tutorial-series                                          (every episode)
+//! cargo tutorial-series "Pentalume Sapphire"                     (by title or design file)
+//! cargo tutorial-series pentalume                                (slugs that contain this)
+//! PLEOCHROMA_VIDEOS_SERIES=1 cargo tutorial-videos -- pentalume  (the same without the alias)
+//! PLEOCHROMA_VIDEOS_SERIES=my/table.toml cargo tutorial-videos   (another table)
+//! ```
+//!
+//! `cargo tutorial-series` is `cargo tutorial-videos -- --series`: the argument `--series`
+//! stands for `PLEOCHROMA_VIDEOS_SERIES=1`. An argument that names an episode by its title or its
+//! design file's name, without case and punctuation (`"Pentalume Sapphire"`,
+//! `pentalume_sapphire`), joins the episode's scenario name, so it selects the episode like a
+//! part of its slug does. The alias ends after `--`, so everything written after it goes to the
+//! harness: a cargo option such as `--features gpu` needs the long form.
+//!
+//! The application is not laid out for a vertical window: it is filmed in the same 1920 x 1080
+//! window, and the vertical video (1080 x 1920) is that picture seen through a canvas whose
+//! camera shows the whole window, follows the cursor, comes closer while text is typed and shows
+//! the stone after every tier (`series_plan`). The lesson's text is not read out; each step's
+//! caption stands in a bar on the canvas. Per episode, in `<out>/series/`: `<slug>.mp4` (the
+//! vertical video), `<slug>.landscape.mp4` (the recording it is rendered from, at the capture's
+//! size) and the files of the second ffmpeg pass (`series_render`). The captions need an ffmpeg
+//! with the `ass` filter (libass); without it the video has none and the run says so. Debug
+//! mode works as for a tutorial and films nothing.
 
 mod compare_capture;
 mod config;
@@ -84,6 +118,12 @@ mod routes;
 mod script_lookup;
 mod scripts;
 mod section_folders;
+mod series;
+mod series_captions;
+mod series_plan;
+mod series_render;
+mod series_table;
+mod series_track;
 mod stage;
 mod startup;
 #[path = "../ui_harness/support/mod.rs"]
@@ -116,7 +156,21 @@ fn main() -> ExitCode {
     if let Some(note) = &config.remote_note {
         println!("tutorial-videos: {note}");
     }
+    let jobs: Vec<Job> = match &config.series {
+        // The design videos take the place of the tutorials for this run.
+        Some(Ok(episodes)) => episodes.iter().cloned().map(Job::Design).collect(),
+        Some(Err(reason)) => {
+            eprintln!("tutorial-videos: the design videos: {reason}");
+            return ExitCode::FAILURE;
+        }
+        None => GuideCatalog::new()
+            .all()
+            .iter()
+            .map(|guide| Job::Tutorial(guide.id.clone()))
+            .collect(),
+    };
     if !config.debug
+        && config.series.is_none()
         && let Err(error) = numbering::write_playlist(&config.out_dir)
     {
         eprintln!("tutorial-videos: playlist.md not written: {error}");
@@ -139,15 +193,18 @@ fn main() -> ExitCode {
         .report_dir(uiprobe::target_dir!().join("tutorial-videos"))
         .formats([Format::Markdown]);
 
+    // The arguments the harness selects scenarios by (a part of the name, letter for letter).
+    // Every worker process gets the same ones, so it names the scenarios the same way.
+    let wanted: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|argument| argument.to_string_lossy().into_owned())
+        .filter(|argument| !argument.starts_with('-'))
+        .collect();
     let app: SharedApp = Rc::new(RefCell::new(HarnessApp::empty()));
     let mut harness = harness;
-    let ids: Vec<String> = GuideCatalog::new()
-        .all()
-        .iter()
-        .map(|guide| guide.id.clone())
-        .collect();
-    for id in ids {
-        harness = register(harness, &app, &config, id);
+    for job in jobs {
+        let name = job.name(&wanted);
+        harness = register(harness, &app, &config, name, job);
     }
     let teardown_app = Rc::clone(&app);
     harness
@@ -158,12 +215,58 @@ fn main() -> ExitCode {
         .run()
 }
 
-/// Registers one tutorial as a scenario.
-fn register(harness: Harness, app: &SharedApp, config: &Rc<Config>, id: String) -> Harness {
+/// What one scenario films.
+enum Job {
+    /// A built-in tutorial, by its id.
+    Tutorial(String),
+    /// A design video.
+    Design(series::Episode),
+}
+
+impl Job {
+    /// The scenario's name: what the arguments after `--` select by. A design video's name also
+    /// holds the argument that names it by its title or design file (`"Pentalume Sapphire"`),
+    /// see `series_table::scenario_name_for`.
+    fn name(&self, wanted: &[String]) -> String {
+        match self {
+            Self::Tutorial(id) => format!("video:{id}"),
+            Self::Design(episode) => series_table::scenario_name_for(
+                &episode.slug,
+                &[episode.title.as_str(), episode.design_name.as_str()],
+                wanted,
+            ),
+        }
+    }
+
+    /// What the report, the debug log and the failure pictures file the scenario under.
+    fn id(&self) -> &str {
+        match self {
+            Self::Tutorial(id) => id,
+            Self::Design(episode) => &episode.id,
+        }
+    }
+
+    /// Films it.
+    fn film(&self, ctx: &mut Ctx<'_>, config: &Config) -> Result<(), String> {
+        match self {
+            Self::Tutorial(id) => director::film(ctx, config, id),
+            Self::Design(episode) => director::episode::film_episode(ctx, config, episode),
+        }
+    }
+}
+
+/// Registers one tutorial or one design video as the scenario `name`.
+fn register(
+    harness: Harness,
+    app: &SharedApp,
+    config: &Rc<Config>,
+    name: String,
+    job: Job,
+) -> Harness {
     let app = Rc::clone(app);
     let config = Rc::clone(config);
-    let name = format!("video:{id}");
     harness.scenario(name, move |cx| {
+        let id = job.id();
         let mut guard = app.borrow_mut();
         let _ = take_panics();
         // The toast readers serve the crate's own end-of-scenario `check_health`.
@@ -182,24 +285,24 @@ fn register(harness: Harness, app: &SharedApp, config: &Rc<Config>, id: String) 
             app: &mut guard,
             profile,
             report,
-            seed: config.seed_for(&id),
+            seed: config.seed_for(id),
         };
-        let outcome = director::film(&mut ctx, &config, &id);
+        let outcome = job.film(&mut ctx, &config);
         // A refused configuration or failed launch can return before a window exists.
         // Keep that original finding instead of panicking while collecting diagnostics.
         if ctx.app.is_open() {
             if outcome.is_err()
-                && let Err(reason) = failure_capture::save_failure(ctx.app.ui(), &config, &id)
+                && let Err(reason) = failure_capture::save_failure(ctx.app.ui(), &config, id)
             {
                 eprintln!("tutorial-videos: {id}: {reason}");
             }
-            ctx.check_health(&id);
+            ctx.check_health(id);
         }
         if config.debug {
             debug_log::finish(
                 ctx.app.is_open().then(|| ctx.app.ui()),
                 &config,
-                &id,
+                id,
                 &outcome,
             );
         }

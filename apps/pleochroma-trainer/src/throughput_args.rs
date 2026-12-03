@@ -92,6 +92,7 @@ impl Args {
         cfg.classical_budget = None;
         cfg.imitation = ImitationConfig {
             learning_rate: 3e-4,
+            lr_floor: 0.0,
             // A 300-iteration horizon, independent of the diagnostic length.
             lr_schedule: if self.updates_per_round == 0 {
                 linear_schedule_for(300, cfg.label_capacity, self.mini_batch, 2)

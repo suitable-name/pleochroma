@@ -118,6 +118,11 @@ pub(super) fn scoring_identity(
             identity = format!("{identity}|lookbase:{given:?}");
         }
     }
+    // Last, and only for an active term, so a run without one reads exactly as it did before
+    // the term existed.
+    if let Some(term) = options.active_pattern_term() {
+        identity = format!("{identity}|pattern:{}", term.identity());
+    }
     identity
 }
 impl OptimizationProvenance {

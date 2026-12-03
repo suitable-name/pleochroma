@@ -4,7 +4,7 @@
 
 use super::{OPTIMIZE_ACTIVITY_ID, RunProvenance, optimize_outcome::handle_optimize_outcome};
 use crate::{
-    EditorModel, MainWindow, OptimizeChangeRow, OptimizeModel, OptimizeResultRow,
+    EditorModel, MainWindow, OptimizeChangeRow, OptimizeModel, OptimizeResultRow, PathsModel,
     bridge::render_thread::RenderContext,
     gui::{
         editor::{
@@ -183,6 +183,33 @@ fn mark_run_started(ui: &MainWindow, st: &EditorState, defaulted_ri: Option<f64>
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
+/// Registers the run in the status strip and remembers its id; the id is `None` without a registry.
+///
+/// As in `super::deep_solve_run::begin_deep_solve_run`: the activity comes from
+/// `auto_solve::activity()`, and `cancel` goes through `state`, since `handle` does not exist yet
+/// when this runs.
+fn register_optimize_activity(state: &Rc<RefCell<EditorState>>) -> Option<u64> {
+    let activity = auto_solve::activity();
+    let activity_id = activity.as_ref().map(|a| {
+        a.start(
+            "optimize",
+            "Optimize",
+            Some({
+                let state = Rc::clone(state);
+                Box::new(move || {
+                    if let Some(handle) = state.borrow().optimize.as_ref() {
+                        handle.cancel();
+                    }
+                })
+            }),
+        )
+    });
+    if activity_id.is_some() {
+        OPTIMIZE_ACTIVITY_ID.with(|cell| *cell.borrow_mut() = activity_id);
+    }
+    activity_id
+}
+
 /// Starts one Optimize run from the Optimize tab: reads the tab, marks the panel busy,
 /// registers the status-strip activity and spawns the off-thread search. The run's
 /// outcome goes to [`handle_optimize_outcome`]; `run_epoch` is explained on
@@ -195,9 +222,14 @@ fn begin_tier_optimize_run(
     boxes: WeightBoxes<'_>,
 ) {
     // Also guards against Solve or Deep Solve already running -- see
-    // `super::deep_solve_run::setup_deep_solve_callback`'s doc comment for why.
+    // `super::deep_solve_run::setup_deep_solve_callback`'s doc comment for why. A Design Paths
+    // run (or its "Look at This Design") counts too: two long jobs never run together.
     let model = ui.global::<EditorModel>();
-    if model.get_optimize_running() || model.get_solve_running() || model.get_deep_solve_running() {
+    if model.get_optimize_running()
+        || model.get_solve_running()
+        || model.get_deep_solve_running()
+        || ui.global::<PathsModel>().get_running()
+    {
         return;
     }
     let mut st = state.borrow_mut();
@@ -246,27 +278,7 @@ fn begin_tier_optimize_run(
     // The live render waits for the run; every way the run finishes lets go of it again.
     render_hold::begin(ui, render_ctx, HoldReason::Optimize);
 
-    // As in `super::deep_solve_run::begin_deep_solve_run`: the activity comes from
-    // `auto_solve::activity()`, and `cancel` goes through `state`, since `handle` does not
-    // exist yet at this point.
-    let activity = auto_solve::activity();
-    let activity_id = activity.as_ref().map(|a| {
-        a.start(
-            "optimize",
-            "Optimize",
-            Some({
-                let state = Rc::clone(state);
-                Box::new(move || {
-                    if let Some(handle) = state.borrow().optimize.as_ref() {
-                        handle.cancel();
-                    }
-                })
-            }),
-        )
-    });
-    if activity_id.is_some() {
-        OPTIMIZE_ACTIVITY_ID.with(|cell| *cell.borrow_mut() = activity_id);
-    }
+    let activity_id = register_optimize_activity(state);
 
     let started = Instant::now();
     let render_ctx_done = Arc::clone(render_ctx);

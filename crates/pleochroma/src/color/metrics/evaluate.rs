@@ -81,7 +81,7 @@ fn build_grid_eval_setup<'p>(
     let (cam_forward, cam_right, cam_up) = camera_view_basis(cam_yaw, cam_pitch);
     let stone = prepared.stone();
     // Only the d-line classification reads the per-axis path of a returned ray (the Fire
-    // companions share this arena and ignore it); the temporal sub-poses keep the plain one.
+    // companions trace this arena without its frame); the temporal sub-poses keep the plain one.
     let aperture_stone = if with_principal {
         prepared.stone_with_principal()
     } else {

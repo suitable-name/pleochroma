@@ -54,7 +54,7 @@ pub use sweep::{FacetingMachine, ScratchBasis, SweepPreset, SweepRange};
 pub(crate) use edge::EdgeBand;
 pub(crate) use ground::apply_ground_bounce;
 
-use crate::optics::raytracer::sampling::hash_u32;
+use crate::optics::raytracer::sampling::discrete_draw;
 
 /// The draw that decides whether a polished event takes the halo branch.
 pub(crate) const SURFACE_HALO_STREAM: u32 = 0x85EB_CA6B;
@@ -72,7 +72,7 @@ pub(crate) const SURFACE_SWEEP_STREAM: u32 = 0xA136_AAAD;
 /// A `[0, 1]` draw from `rng_seed`'s stream `stream` at `bounce`, in the form every per-bounce
 /// draw of the tracer uses.
 pub(crate) fn unit_draw(rng_seed: u32, bounce: u32, stream: u32) -> f32 {
-    (hash_u32(rng_seed ^ hash_u32(bounce ^ stream)) as f32) / 4_294_967_295.0
+    (discrete_draw(rng_seed, bounce, stream) as f32) / 4_294_967_295.0
 }
 
 /// The surface inputs of one trace: the facet surfaces parallel to the planes, the faceting

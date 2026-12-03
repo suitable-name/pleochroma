@@ -1,7 +1,8 @@
 //! Hand-written rows for callbacks that the generated tables have no row for.
 //!
 //! The Baseline strip's three buttons, the Frosted tick box and the facet chips' frost button,
-//! the Optical Diagnostics overlay's `invalidate`, `refresh` and `hover`, Stop After This Job,
+//! the Optical Diagnostics overlay's `invalidate`, `refresh`, `hover` and `look_at_design`, Stop After
+//! This Job,
 //! the Thumbnail Backdrop pills and the Performance graph's `cancel_hover`.
 //!
 //! Every row is a CHECKED row (`rows_checked.rs` style): it calls the callback in a state where it
@@ -204,6 +205,22 @@ fn optical_hover(ui: &MainWindow) -> Result<(), String> {
     }
 }
 
+/// Look at This Design: the button's press marks the look as started at once (`pattern_looking`);
+/// the trace itself starts on the overlay's next tick, which only runs while Optical Diagnostics
+/// shows a map, so here the marker is the whole effect. It is put down again afterwards.
+fn optical_look_at_design(ui: &MainWindow) -> Result<(), String> {
+    let optical = ui.global::<OpticalModel>();
+    optical.set_pattern_looking(false);
+    optical.invoke_look_at_design();
+    let looking = optical.get_pattern_looking();
+    optical.set_pattern_looking(false);
+    if looking {
+        Ok(())
+    } else {
+        Err("Look at This Design did not mark the look as started".to_owned())
+    }
+}
+
 /// The Performance graph's pointer leaving the curve: the hover picture is dropped.
 fn tilt_cancel_hover(ui: &MainWindow) -> Result<(), String> {
     let tilt = ui.global::<TiltModel>();
@@ -226,6 +243,7 @@ const GAPS_EDITOR_CHECKED: &[Row] = checked_rows!(Editor, false;
     OpticalModel.invalidate => optical_invalidate;
     OpticalModel.refresh => optical_refresh;
     OpticalModel.hover => optical_hover;
+    OpticalModel.look_at_design => optical_look_at_design;
     TiltModel.cancel_hover => tilt_cancel_hover;
 );
 

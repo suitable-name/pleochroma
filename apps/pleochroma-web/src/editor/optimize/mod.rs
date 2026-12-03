@@ -295,9 +295,7 @@ fn finish_run(
             missing_anchor,
         }) => {
             let status = if missing_anchor {
-                format!(
-                    "Optimize failed: {message} -- add an Exact scale value tier there and Solve first."
-                )
+                format!("Optimize failed: {message} -- give that block an anchor and Solve first.")
             } else if message.ends_with('.') {
                 message
             } else {

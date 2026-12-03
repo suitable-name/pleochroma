@@ -44,6 +44,41 @@ export component OpticalPanel inherits Rectangle {
                         CheckBox { text: "Scintillation"; accessible-label: "Scintillation layer"; checked <=> OpticalModel.scintillation; }
                     }
                 }
+                // The two rock layers. Their states are rated table up under the grading tray, so
+                // they need a look at this design first. Without one, a button takes the place of
+                // the toggles; a design edit switches the layers off and brings the button back.
+                if OpticalModel.pattern_sensed : VerticalLayout {
+                    spacing: 4px;
+                    CheckBox { text: "Static When Rocked (Hatched)"; accessible-label: "Static when rocked layer"; checked <=> OpticalModel.static_when_rocked; }
+                    CheckBox { text: "Viewer's Reflection"; accessible-label: "Viewer's reflection layer"; checked <=> OpticalModel.viewer_reflection; }
+                }
+                if !OpticalModel.pattern_sensed : HorizontalLayout {
+                    alignment: start;
+                    Button {
+                        text: OpticalModel.pattern_looking ? "Looking…" : "Look at This Design";
+                        enabled: OpticalModel.enabled && !OpticalModel.pattern_looking;
+                        clicked => { OpticalModel.look_at_design(); }
+                    }
+                }
+                // Under the two layer rows: the caption, which the from-above note replaces while
+                // the camera is below the girdle plane. Before a look, the line under the button.
+                if OpticalModel.pattern_sensed && OpticalModel.pattern_from_above : WrappedNote {
+                    text: "Rated table up under the grading tray, rocked by up to 6°. Not this view's light.";
+                    color: Theme.text-secondary;
+                    font-size: 13px;
+                }
+                if OpticalModel.pattern_sensed && !OpticalModel.pattern_from_above : WrappedNote {
+                    text: "Shown from above the girdle only.";
+                    color: Theme.accent-amber;
+                    font-size: 13px;
+                }
+                if !OpticalModel.pattern_sensed : WrappedNote {
+                    text: OpticalModel.pattern_note != "" ? OpticalModel.pattern_note
+                        : OpticalModel.enabled ? "Takes a few seconds. Rated under the grading tray."
+                        : "Enable Optical Diagnostics to look at this design.";
+                    color: Theme.text-secondary;
+                    font-size: 13px;
+                }
                 HorizontalLayout {
                     spacing: 8px;
                     Text { text: "Opacity"; color: Theme.text-primary; vertical-alignment: center; }
@@ -54,7 +89,9 @@ export component OpticalPanel inherits Rectangle {
                 CheckBox { text: "Diagnostic Map on Neutral Stone"; checked <=> OpticalModel.map_mode; }
                 WrappedNote { text: OpticalModel.status; color: Theme.text-primary; font-size: 13px; }
                 WrappedNote { text: "Legend: cyan / windowing (light that leaves through the pavilion; the render shows the backdrop there); magenta X extinction; green dots returned; gold stipple dispersion potential (0-0.1 weighted degrees)."; color: Theme.text-primary; font-size: 13px; }
-                if OpticalModel.scintillation : WrappedNote { text: "Scintillation: flicker across ±3° yaw and local contrast; map domain."; color: Theme.text-primary; font-size: 13px; }
+                if OpticalModel.scintillation : WrappedNote { text: "Scintillation: flicker over a rock of ±3° in two tilt directions and local contrast; map domain."; color: Theme.text-primary; font-size: 13px; }
+                if OpticalModel.static_when_rocked : WrappedNote { text: "Magenta hatching: static when rocked (the same lit or dark state in every pose of the rock)."; color: Theme.text-primary; font-size: 13px; }
+                if OpticalModel.viewer_reflection : WrappedNote { text: "Cyan fill: viewer's reflection (the stone shows the viewer's own reflection there, table up)."; color: Theme.text-primary; font-size: 13px; }
                 WrappedNote { text: OpticalModel.summary; color: Theme.text-primary; font-size: 13px; }
                 WrappedNote { text: "Visible-area shares differ from the HUD disc/aperture ray fan. Fire is separate from the three count fractions."; color: Theme.text-secondary; font-size: 13px; }
                 WrappedNote { text: OpticalModel.limitations; color: Theme.text-secondary; font-size: 13px; }

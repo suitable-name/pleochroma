@@ -10,6 +10,7 @@ import { CompactButton } from "../compact_controls.slint";
 import { AdvancedNote } from "../advanced_note.slint";
 import { KitIcon, KitIcons } from "../kit/icons.slint";
 import { TierMenuSurface, TierMenuItem, TierMenuCaption, TierMenuSeparator } from "tier_menu_parts.slint";
+import { TierBuilderPanel } from "../tier_builder_popover.slint";
 
 // A small text field of the toolbar with a tooltip and a screen-reader label. Read its text
 // through the id (`step_name.text`).
@@ -66,6 +67,16 @@ component AddTierSplit inherits Rectangle {
 
     property <bool> body_enabled: GuideModel.allows_tier_form();
     property <bool> quick_enabled: GuideModel.allows_tier_table();
+    // A command run from the palette asks for its window (`EditorModel.builder_request_*`).
+    property <int> builder_request: EditorModel.builder_request_count;
+    changed builder_request => {
+        if EditorModel.builder_request_kind == 1 {
+            culet_popup.show();
+        }
+        if EditorModel.builder_request_kind == 2 {
+            break_popup.show();
+        }
+    }
 
     height: 28px;
     width: 126px;
@@ -142,7 +153,7 @@ component AddTierSplit inherits Rectangle {
         border-color: Theme.text-on-accent;
         accessible-role: AccessibleRole.button;
         accessible-label: "More Ways to Add a Tier";
-        accessible-description: "Tier, Concave Tier, Table, Girdle, Culet and the Girdle Facet Preset.";
+        accessible-description: "Tier, Concave Tier, Table, Girdle, Culet, the Girdle Facet Preset, Add Culet Facets and Add Break Facets.";
         accessible-action-default => { add_menu.show(); }
         chevron_focus := FocusScope {
             key-pressed(event) => {
@@ -171,7 +182,7 @@ component AddTierSplit inherits Rectangle {
         x: 0px;
         y: root.height + 4px;
         width: 220px;
-        height: 8px + 28px + 28px + 9px + 22px + 3 * 28px + 9px + 28px;
+        height: 8px + 28px + 28px + 9px + 22px + 3 * 28px + 9px + 28px + 9px + 22px + 2 * 28px;
         close-policy: close-on-click-outside;
         TierMenuSurface {
             width: parent.width;
@@ -225,7 +236,66 @@ component AddTierSplit inherits Rectangle {
                     enabled: root.body_enabled;
                     activated => { root.add_girdle_preset(); add_menu.close(); }
                 }
+                TierMenuSeparator { }
+                // Not the Quick Add "Culet" above, which is one flat facet: these cut new facets to a
+                // meet point of the stone as it is cut, with the same builders and the same gate as
+                // Explore Paths. Each opens a window with the choices and shows a ghost on the stone.
+                TierMenuCaption { text: "TO A MEET POINT"; }
+                TierMenuItem {
+                    text: "Add Culet Facets\u{2026}";
+                    label: "Add Culet Facets";
+                    hint: root.body_enabled ? "New facets near the culet, cut to a meet point of the stone as it\nis cut. Opens a window with the index set, the angle and the\nmeet point, and shows the result as a ghost on the stone." : GuideModel.locked_hint;
+                    enabled: root.body_enabled;
+                    activated => {
+                        EditorModel.builder_open(1, -1);
+                        add_menu.close();
+                        culet_popup.show();
+                    }
+                }
+                TierMenuItem {
+                    text: "Add Break Facets\u{2026}";
+                    label: "Add Break Facets";
+                    hint: root.body_enabled ? "New facets between the girdle and the main facets, cut to a meet\npoint on the girdle line. Opens a window with the side, the index set,\nthe angle and the meet point, and shows the result as a ghost." : GuideModel.locked_hint;
+                    enabled: root.body_enabled;
+                    activated => {
+                        EditorModel.builder_open(2, -1);
+                        add_menu.close();
+                        break_popup.show();
+                    }
+                }
             }
+        }
+    }
+
+    // The windows of Add Culet Facets and Add Break Facets. They stay open when the stone is clicked,
+    // because the ghost of the result shows on it; Cancel, Add, Escape in the angle field, or opening
+    // another command closes them (`TierBuilderPanel.closed`).
+    culet_popup := PopupWindow {
+        x: 0px;
+        y: root.height + 4px;
+        width: 360px;
+        height: culet_panel.height;
+        close-policy: no-auto-close;
+        culet_panel := TierBuilderPanel {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            kind: 1;
+            closed => { culet_popup.close(); }
+        }
+    }
+    break_popup := PopupWindow {
+        x: 0px;
+        y: root.height + 4px;
+        width: 360px;
+        height: break_panel.height;
+        close-policy: no-auto-close;
+        break_panel := TierBuilderPanel {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            kind: 2;
+            closed => { break_popup.close(); }
         }
     }
 }
@@ -400,16 +470,29 @@ export component TierTableToolbar inherits VerticalLayout {
     HorizontalLayout {
         spacing: 6px;
         AddTierSplit {
+            // The cutter's own start of a new tier: the Tier form applies a pending change first
+            // (`EditorModel.user_pick_serial`; nothing to say when no selection moves).
             add => {
+                if EditorModel.selected_tier_index != -1 {
+                    EditorModel.user_pick_serial += 1;
+                }
                 EditorModel.selected_tier_index = -1;
                 EditorModel.show_tier_form();
             }
-            add_concave => { EditorModel.add_concave_tier(); }
+            add_concave => {
+                if EditorModel.selected_tier_index != -1 {
+                    EditorModel.user_pick_serial += 1;
+                }
+                EditorModel.add_concave_tier();
+            }
             add_table => { EditorModel.save_tier(-1, "0", 2, "0.32", "Table", ""); }
             add_girdle => { EditorModel.save_tier(-1, "90", 2, "1", "Girdle", ""); }
             add_culet => { EditorModel.save_tier(-1, "-0", 2, "0.88", "Culet", ""); }
             add_girdle_preset => {
                 EditorModel.girdle_preset_pending = true;
+                if EditorModel.selected_tier_index != -1 {
+                    EditorModel.user_pick_serial += 1;
+                }
                 EditorModel.selected_tier_index = -1;
                 EditorModel.show_tier_form();
             }

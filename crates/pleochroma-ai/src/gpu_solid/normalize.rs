@@ -118,7 +118,9 @@ pub(super) fn dedup_origin_indices(
     out
 }
 
-pub(super) fn pow2_scale_norm(scale: f64) -> f64 {
+/// Power-of-two scale rounding shared by the solid normalization and the geometry arrangement
+/// proof, whose scaling must stay bit-identical to the solid path (see `gpu_geometry::cuda`).
+pub(crate) fn pow2_scale_norm(scale: f64) -> f64 {
     const MANTISSA: u64 = (1 << 52) - 1;
     /// 2^64, lifts a subnormal into the normal range.
     const SUBNORMAL_LIFT: f64 = 18_446_744_073_709_551_616.0;

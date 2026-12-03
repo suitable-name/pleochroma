@@ -172,7 +172,7 @@ pub fn render_request(
     // The app-owned outlines (slice tier, drag followers) are read NOW, not taken from
     // the request: a `Planned` request rebuilds the style without them and the gate
     // drops a superseded overlay update -- see `Outlines`.
-    let style = memory.with_outlines(style);
+    let style = memory.with_caption_inset(memory.with_outlines(style));
     // View modes: 0 Solid, 1 Path-Traced, 2 Solid + Path-Traced (adds edges),
     // 3 Diagram (adds the diagram layer), 4 Ray-Traced, 5 Solid + Ray-Traced.
     // Modes 0, 1 and 4 draw the same solid raster: the caller composes the traced image

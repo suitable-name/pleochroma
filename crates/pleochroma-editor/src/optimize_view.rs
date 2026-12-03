@@ -28,18 +28,21 @@ pub use look_badge::{
 };
 pub use plan::{
     CUSTOM_PRESET_INDEX, DEFAULT_BUDGET, DEFAULT_CANDIDATES, DEFAULT_GIRDLE_FRACTION,
-    DEFAULT_STARTS, MAX_CANDIDATES, MAX_STARTS, RunForm, RunPlan, build_run_plan,
-    default_vary_anchored, estimate_run_seconds, estimate_text, fill_anchor_hinges,
-    format_duration, measure_anchor_hinges, measured_ms_per_evaluation, optimize_availability,
-    parse_budget, parse_seed, parse_starts, prepare_anchor_hinges, preset_description,
-    preset_labels, weights_for_preset,
+    DEFAULT_STARTS, LIVELY_PRESET_INDEX, MAX_CANDIDATES, MAX_STARTS, RunForm, RunPlan,
+    build_run_plan, default_vary_anchored, estimate_pattern_run_seconds, estimate_pattern_text,
+    estimate_run_seconds, estimate_text, fill_anchor_hinges, format_duration,
+    measure_anchor_hinges, measured_ms_per_evaluation, optimize_availability, parse_budget,
+    parse_seed, parse_starts, position_without_lively, prepare_anchor_hinges, preset_description,
+    preset_index_without_lively, preset_labels, preset_labels_without_lively, weights_for_preset,
 };
 pub use ranges::{
     DEFAULT_RANGE_DEG, MIN_RANGE_ANGLE_DEG, RangeInput, RangeRow, default_range,
     format_range_value, parse_range, range_bounds, range_rows, range_summary,
 };
 pub use ranking::{
-    CandidateLine, baseline_line, candidate_lines, candidate_outcome, optimize_run_status,
+    CandidateLine, EXPLORE_PATHS_OFFER_LABEL, OFFER_SMALL_ANGLE_DEG, OFFER_SMALL_GAIN_POINTS,
+    PATTERN_ROWS_NOTE, baseline_line, candidate_lines, candidate_outcome, explore_paths_offer,
+    optimize_run_status, pattern_result_rows,
 };
 
 use crate::loading::{NumberExprError, eval_number};

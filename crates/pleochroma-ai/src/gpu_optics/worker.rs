@@ -161,9 +161,8 @@ impl Worker {
             return Err(OpticalError::Cancelled);
         }
         let sender = self.sender.as_ref().ok_or_else(|| self.disconnected())?;
-        if let Some(candidate) = work.request.as_mut() {
-            candidate.admitted = Instant::now();
-        }
+        // `admitted` is stamped once at `prepare`; re-stamping here would exclude the
+        // backpressure time of every re-queue from the queue-wait telemetry.
         self.counters.queued.fetch_add(1, Ordering::Relaxed);
         match super::submission::try_admit(sender, &mut work.request) {
             Ok(true) => Ok(true),

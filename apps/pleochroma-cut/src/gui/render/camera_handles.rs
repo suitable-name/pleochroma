@@ -4,7 +4,7 @@ use crate::{
     MainWindow,
     bridge::render_thread::RenderContext,
     gui::{
-        render::camera_lighting::{orbit_distance_bounds, resubmit_at_current_pose, wrap_pitch},
+        render::camera_lighting::{resubmit_at_current_pose, wrap_pitch},
         solid_preview::preview_state::SolidPreviewState,
     },
     settings::SettingsPersister,
@@ -117,7 +117,7 @@ pub fn light_pose() -> Option<(f32, f32)> {
 }
 
 /// Sets the camera pose (yaw and pitch in radians). A `None` distance keeps the current one.
-/// Any distance is clamped to the orbit bounds of the mesh's bounding radius.
+/// Any distance is clamped to the wheel's zoom range ([`super::fit_view::live_zoom_bounds`]).
 pub fn set_camera_pose(yaw: f32, pitch: f32, distance: Option<f32>) -> bool {
     CAMERA.with(|cell| {
         let guard = cell.borrow();
@@ -143,7 +143,7 @@ pub fn set_camera_pose(yaw: f32, pitch: f32, distance: Option<f32>) -> bool {
         let radius = *mesh_bounding_radius
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let (min, max) = orbit_distance_bounds(radius);
+        let (min, max) = super::fit_view::live_zoom_bounds(&ui, &render_ctx, radius);
         let pitch = wrap_pitch(pitch);
 
         let mut ctx = RenderContext::lock(&render_ctx);
@@ -174,10 +174,9 @@ pub fn fit_distance_now() -> Option<f32> {
         let ui = handles.ui.upgrade()?;
         let render_ctx = handles.render_ctx.upgrade()?;
         let mesh_bounding_radius = handles.mesh_bounding_radius.upgrade()?;
-        Some(crate::gui::render::fit_view::fit_distance(
-            &ui,
-            &render_ctx,
-            &mesh_bounding_radius,
-        ))
+        Some(
+            crate::gui::render::fit_view::fit_distance(&ui, &render_ctx, &mesh_bounding_radius)
+                .distance,
+        )
     })
 }

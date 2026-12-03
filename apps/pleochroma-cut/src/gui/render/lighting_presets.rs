@@ -379,8 +379,8 @@ fn setup_apply_lighting_preset_callback(
             let fitted = (preset.built_in && values.camera_distance.is_some()).then(|| {
                 super::fit_view::fit_distance(&ui, &render_ctx_apply, &mesh_bounding_radius_apply)
             });
-            if fitted.is_some() {
-                values.camera_distance = fitted;
+            if let Some(framing) = fitted {
+                values.camera_distance = Some(framing.distance);
             }
 
             // A product-shot lighting lays the stone out like the Product Shot button: the pose
@@ -398,24 +398,26 @@ fn setup_apply_lighting_preset_callback(
             // `gui::camera_lighting::setup_environment_map_callbacks`.
             let env_map_result = preset.env_map_path.as_deref().map(load_env_map);
 
+            // The zoom clamp of the live orbit camera (the wheel's), sized to the current mesh's
+            // bounding radius (the live `Arc<Mutex<f64>>` shared with `gui::camera_lighting`), so
+            // the saved distance frames the loaded design. Computed before the lock below.
+            let radius = *mesh_bounding_radius_apply
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (min_distance, max_distance) =
+                super::fit_view::live_zoom_bounds(&ui, &render_ctx_apply, radius);
+
             let applied_pose = {
                 let mut ctx = RenderContext::lock(&render_ctx_apply);
                 if matches!(env_map_result, Some(Err(_))) {
                     keep_current_turn(&mut values, &ctx);
                 }
                 apply_values_to_context(&mut ctx, &values, lighting_preset);
-                // The zoom clamp of the live orbit camera, sized to the current mesh's
-                // bounding radius (the live `Arc<Mutex<f64>>` shared with
-                // `gui::camera_lighting`), so the saved distance frames the loaded design.
-                let radius = *mesh_bounding_radius_apply
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let (min_distance, max_distance) =
-                    super::camera_lighting::orbit_distance_bounds(radius);
-                if let Some(distance) = fitted {
+                if let Some(framing) = fitted {
                     // Fit's own distance is not clamped to the far end (see
                     // `fit_view::fit_distance`).
-                    ctx.distance = distance;
+                    ctx.distance = framing.distance;
+                    ctx.frame_shift = framing.shift;
                 } else if let Some(distance) = values.camera_distance {
                     ctx.distance = distance.clamp(min_distance, max_distance);
                 }
@@ -456,8 +458,8 @@ fn setup_apply_lighting_preset_callback(
             // stays saved) instead of being restored over this choice later.
             super::design_lighting::normal_lighting_chosen();
             // The app placed this camera, so the next design load frames its stone again.
-            if let Some(distance) = fitted {
-                super::fit_view::note_auto_framed(distance);
+            if let Some(framing) = fitted {
+                super::fit_view::note_auto_framed(framing.distance);
             }
 
             push_lighting_values_to_controls(&ui, &values, lighting_preset);

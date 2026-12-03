@@ -95,6 +95,7 @@ fn plan_for(
         weight_tilt_brilliance: "",
         yield_weight: 0.0,
         tone: 0.0,
+        weight_lively: 0.0,
         vary_anchored,
         keep_girdle: true,
         keep_look: args.keep_look,

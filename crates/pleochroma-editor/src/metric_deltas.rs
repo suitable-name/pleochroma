@@ -27,11 +27,11 @@
 //! calls into `pleochroma::color::metrics`; they hold no state and no thread, so the
 //! desktop runs them on its own worker threads.
 
-use crate::sweep::TiltAverages;
+use crate::{explore_view::figures::NOISE_PATTERN_POINTS, sweep::TiltAverages};
 use pleochroma::{
     color::metrics::{
-        AsetAreaShares, AxisProfile, FinishedStone, GemOpticalMetrics, SweepProgress,
-        TILT_ANGLES_DEG, evaluate_all_axes_profiles_stepped_finished_threaded,
+        AsetAreaShares, AxisProfile, FinishedStone, GemOpticalMetrics, PatternFigures,
+        SweepProgress, TILT_ANGLES_DEG, evaluate_all_axes_profiles_stepped_finished_threaded,
         evaluate_gem_optical_metrics_finished,
     },
     geometry::{GpuFacetPlane, StoneGeometry},
@@ -817,6 +817,140 @@ pub fn metric_rows(
     after: &OpticalFigures,
     tilt: Option<(&TiltAverages, &TiltAverages)>,
 ) -> Vec<MetricRow> {
+    metric_rows_with_pattern(before, after, None, tilt)
+}
+
+/// How many rows [`pattern_rows`] gives.
+pub const PATTERN_ROW_COUNT: usize = 3;
+
+/// The label of the center's viewer's reflection row.
+pub const PATTERN_REFLECTION_LABEL: &str = "Viewer's reflection (center)";
+
+/// The label of the center's static area row.
+pub const PATTERN_STATIC_LABEL: &str = "Static area (center)";
+
+/// The label of the center's light mix row.
+pub const PATTERN_LIGHT_MIX_LABEL: &str = "Light mix (center)";
+
+/// A reflection share under this many percent reads "leaves the center" in the sentence.
+///
+/// A start value until the owner's calibration sessions.
+const REFLECTION_GONE_PCT: f32 = 5.0;
+
+/// The three pattern rows of the center, rated table up and rocked under the grading tray:
+/// the viewer's reflection, the static area and the light mix.
+///
+/// The change reads "same" inside the pattern noise band of the explore view.
+#[must_use]
+pub fn pattern_rows(before: &PatternFigures, after: &PatternFigures) -> Vec<MetricRow> {
+    let (was, now) = (&before.center, &after.center);
+    vec![
+        pattern_row(
+            PATTERN_REFLECTION_LABEL,
+            (was.observer_pct, now.observer_pct),
+            false,
+            " %",
+        ),
+        pattern_row(
+            PATTERN_STATIC_LABEL,
+            (was.static_pct, now.static_pct),
+            false,
+            " %",
+        ),
+        pattern_row(
+            PATTERN_LIGHT_MIX_LABEL,
+            (was.zone_evenness * 100.0, now.zone_evenness * 100.0),
+            true,
+            "",
+        ),
+    ]
+}
+
+/// One pattern row: whole numbers, the signed change in points and its tone.
+fn pattern_row(
+    label: &'static str,
+    (before, after): (f32, f32),
+    higher_is_better: bool,
+    unit: &str,
+) -> MetricRow {
+    if !before.is_finite() || !after.is_finite() {
+        return MetricRow {
+            label,
+            before: NOT_AVAILABLE.to_owned(),
+            after: NOT_AVAILABLE.to_owned(),
+            change: NOT_AVAILABLE.to_owned(),
+            tone: Tone::Same,
+        };
+    }
+    let difference = after - before;
+    let tone = if f64::from(difference).abs() <= NOISE_PATTERN_POINTS {
+        Tone::Same
+    } else if (difference > 0.0) == higher_is_better {
+        Tone::Better
+    } else {
+        Tone::Worse
+    };
+    MetricRow {
+        label,
+        before: format!("{before:.0}{unit}"),
+        after: format!("{after:.0}{unit}"),
+        change: format!("{}{unit}", signed(difference, 0)),
+        tone,
+    }
+}
+
+/// The sentence over the map pair, from the three pattern figures that moved.
+///
+/// "The viewer's reflection leaves the center; the center turns calmer when rocked." Without a
+/// change beyond the noise band: "The pattern of the center is about the same."
+#[must_use]
+pub fn pattern_sentence(before: &PatternFigures, after: &PatternFigures) -> String {
+    let (was, now) = (&before.center, &after.center);
+    let moved = |was: f32, now: f32| f64::from(now - was).abs() > NOISE_PATTERN_POINTS;
+    let mut parts: Vec<&str> = Vec::new();
+    if moved(was.observer_pct, now.observer_pct) {
+        parts.push(if now.observer_pct > was.observer_pct {
+            "the viewer's reflection grows in the center"
+        } else if now.observer_pct < REFLECTION_GONE_PCT {
+            "the viewer's reflection leaves the center"
+        } else {
+            "the viewer's reflection shrinks in the center"
+        });
+    }
+    if moved(was.static_pct, now.static_pct) {
+        parts.push(if now.static_pct > was.static_pct {
+            "the center turns calmer when rocked"
+        } else {
+            "the center turns livelier when rocked"
+        });
+    }
+    if moved(was.zone_evenness * 100.0, now.zone_evenness * 100.0) {
+        parts.push(if now.zone_evenness > was.zone_evenness {
+            "the center shows more kinds of light"
+        } else {
+            "the center shows fewer kinds of light"
+        });
+    }
+    if parts.is_empty() {
+        return "The pattern of the center is about the same.".to_owned();
+    }
+    let mut sentence = parts.join("; ");
+    if let Some(first) = sentence.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    sentence.push('.');
+    sentence
+}
+
+/// [`metric_rows`] with the three pattern rows (when `pattern` is given) after Contrast, so the
+/// tilt rows stay the last three.
+#[must_use]
+pub fn metric_rows_with_pattern(
+    before: &OpticalFigures,
+    after: &OpticalFigures,
+    pattern: Option<(&PatternFigures, &PatternFigures)>,
+    tilt: Option<(&TiltAverages, &TiltAverages)>,
+) -> Vec<MetricRow> {
     let has_aset = before.aset.is_some() && after.aset.is_some();
     let mut rows: Vec<MetricRow> = DeltaMetric::ALL
         .iter()
@@ -831,6 +965,9 @@ pub fn metric_rows(
             )
         })
         .collect();
+    if let Some((was, now)) = pattern {
+        rows.extend(pattern_rows(was, now));
+    }
     if let Some((tilt_before, tilt_after)) = tilt {
         let pairs = [
             (

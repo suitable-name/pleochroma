@@ -5,16 +5,18 @@
 
 use glam::Vec3;
 
+use crate::optics::inclusions::perpendicular_basis;
+
 /// A stable (branch-minimal) orthonormal basis `(t, b)` perpendicular to unit vector
 /// `n`. Used both to fill in a uniaxial [`AbsorptionTensor3`]'s two degenerate
 /// principal axes (their specific directions don't matter there -- only that they're
 /// orthonormal to each other and to `n`) and as a last-resort fallback when a
 /// direction-dependent construction elsewhere degenerates.
+///
+/// The construction has one body, [`perpendicular_basis`], which the frosted bounce and the
+/// inclusion families share: the three callers and the WGSL twins must agree bit for bit.
 pub(super) fn stable_orthonormal_basis(n: Vec3) -> (Vec3, Vec3) {
-    let a = if n.x.abs() > 0.9 { Vec3::Y } else { Vec3::X };
-    let t = (a - n * n.dot(a)).normalize_or_zero();
-    let b = n.cross(t);
-    (t, b)
+    perpendicular_basis(n)
 }
 
 /// Deterministic sign convention for an eigenvector (an eigenvector is only defined up

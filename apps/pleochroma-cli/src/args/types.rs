@@ -10,7 +10,10 @@ use pleochroma::{
     optics::{LightingPreset, tables::OpticsTables},
     renderer::accel::{CacheCompression, PathCacheSettings},
 };
-use pleochroma_cut_core::{ObjectivePreset, ShareView};
+use pleochroma_cut_core::{
+    ObjectivePreset, ShareView,
+    explore::{BudgetPreset, ExploreOptions, MoveFamily},
+};
 use pleochroma_editor::retarget::CrownShift;
 use pleochroma_formats::native::design::DESIGN_EXTENSION;
 use pleochroma_render_jobs::{ComputeChoice, LocalEngines, TransferChoice};
@@ -88,6 +91,48 @@ pub fn preset_name(preset: ObjectivePreset) -> &'static str {
         .map_or("custom", |(name, _)| name)
 }
 
+/// The words `--moves` takes, and the move family each stands for (M1 to M12 of the blueprint,
+/// in that order). `M1` to `M12` are taken too.
+pub const FAMILY_NAMES: [(&str, MoveFamily); 12] = [
+    ("culet", MoveFamily::Culet),
+    ("split", MoveFamily::Split),
+    ("table", MoveFamily::Table),
+    ("star", MoveFamily::Star),
+    ("crown", MoveFamily::Crown),
+    ("pavilion", MoveFamily::Pavilion),
+    ("break", MoveFamily::BreakFacets),
+    ("girdle", MoveFamily::Girdle),
+    ("merge", MoveFamily::Merge),
+    ("remove", MoveFamily::Remove),
+    ("pair", MoveFamily::Pair),
+    ("turn", MoveFamily::Turn),
+];
+
+/// The words `--budget` takes for `explore`, and the run size each stands for.
+pub const BUDGET_NAMES: [(&str, BudgetPreset); 3] = [
+    ("quick", BudgetPreset::Quick),
+    ("standard", BudgetPreset::Standard),
+    ("thorough", BudgetPreset::Thorough),
+];
+
+/// The word `--moves` takes for `family`.
+#[must_use]
+pub fn family_word(family: MoveFamily) -> &'static str {
+    FAMILY_NAMES
+        .iter()
+        .find(|(_, known)| *known == family)
+        .map_or("custom", |(word, _)| word)
+}
+
+/// The word `--budget` takes for `preset`.
+#[must_use]
+pub fn budget_word(preset: BudgetPreset) -> &'static str {
+    BUDGET_NAMES
+        .iter()
+        .find(|(_, known)| *known == preset)
+        .map_or("custom", |(word, _)| word)
+}
+
 /// Which help page to print.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Topic {
@@ -105,6 +150,8 @@ pub enum Topic {
     Validate,
     /// `optimize`.
     Optimize,
+    /// `explore`.
+    Explore,
     /// `retarget`.
     Retarget,
     /// `sweep`.
@@ -136,6 +183,7 @@ impl Topic {
             "metrics" => Self::Metrics,
             "validate" => Self::Validate,
             "optimize" => Self::Optimize,
+            "explore" => Self::Explore,
             "retarget" => Self::Retarget,
             "sweep" => Self::Sweep,
             "snap-meets" => Self::SnapMeets,
@@ -409,6 +457,10 @@ pub struct SolveArgs {
 
 /// `metrics`.
 #[derive(Debug, Clone, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "the flags are independent command-line switches of a public argument type"
+)]
 pub struct MetricsArgs {
     /// The design file.
     pub design: PathBuf,
@@ -426,6 +478,9 @@ pub struct MetricsArgs {
     /// Also trace the range of refractive indices the stone works in (`--ri-range`): the grid
     /// table and both bounds. With `--csv` the report is that table instead of the figures row.
     pub ri_range: bool,
+    /// Also report the pattern figures by region (`--pattern`), the dark pocket, the windowing at
+    /// small tilts and both terms of Scintillation side by side, for the calibration sessions.
+    pub pattern: bool,
     /// How to print.
     pub format: ReportFormat,
     /// The light the score is taken under.
@@ -496,6 +551,35 @@ pub struct OptimizeArgs {
     pub json: bool,
     /// Save the best candidate here as a `.psdd` file.
     pub out: Option<PathBuf>,
+    /// A design library, for its custom materials.
+    pub db: Option<PathBuf>,
+}
+
+/// `explore`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExploreArgs {
+    /// The design file.
+    pub design: PathBuf,
+    /// Score in this material instead of the design's own.
+    pub material: Option<MaterialArg>,
+    /// The run size.
+    pub budget: BudgetPreset,
+    /// The range the tilt is rated over, in degrees from table up: 30 or 90 (`--rate-tilt`).
+    pub rate_tilt_deg: u16,
+    /// The most paths to return, 1 to 10.
+    pub paths: usize,
+    /// The run seed.
+    pub seed: u64,
+    /// What the run may do: the switches, the block and the move types (`--moves`).
+    pub options: ExploreOptions,
+    /// How to print.
+    pub format: ReportFormat,
+    /// Write the report here instead of printing it.
+    pub out: Option<PathBuf>,
+    /// Write every path as a `.psdd` file into this folder (`--write-designs`).
+    pub write_designs: Option<PathBuf>,
+    /// Print no progress lines to standard error.
+    pub quiet: bool,
     /// A design library, for its custom materials.
     pub db: Option<PathBuf>,
 }
@@ -1011,6 +1095,8 @@ pub enum Command {
     Validate(ValidateArgs),
     /// `optimize`.
     Optimize(OptimizeArgs),
+    /// `explore`.
+    Explore(ExploreArgs),
     /// `retarget`.
     Retarget(RetargetArgs),
     /// `sweep`.
@@ -1042,6 +1128,7 @@ impl Command {
             Self::Metrics(args) => Some(&args.design),
             Self::Validate(args) => Some(&args.design),
             Self::Optimize(args) => Some(&args.design),
+            Self::Explore(args) => Some(&args.design),
             Self::Retarget(args) => Some(&args.design),
             Self::Sweep(args) => Some(&args.design),
             Self::SnapMeets(args) => Some(&args.design),

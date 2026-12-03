@@ -14,6 +14,7 @@ impl FixAction {
             Self::SteepenPavilion { .. } => "Steepen",
             Self::AddTable => "Add a Table",
             Self::SnapToMeets => "Snap to Meets",
+            Self::ExplorePaths => "Explore Paths",
         }
     }
 
@@ -41,7 +42,18 @@ impl FixAction {
                 "Moves the depth of each tier with no meet point, when one is close, so it cuts \
                  to the nearest point already on the stone. One undo puts the depths back."
             }
+            Self::ExplorePaths => {
+                "Opens Paths, which looks for different ways to continue this design. Nothing \
+                 changes until you apply a path."
+            }
         }
+    }
+
+    /// Whether the fix opens the Paths mode instead of planning an edit. A caller that runs a
+    /// fix checks this first and never hands such a fix to [`super::plan_fix`].
+    #[must_use]
+    pub const fn opens_paths(&self) -> bool {
+        matches!(self, Self::ExplorePaths)
     }
 
     /// Whether the question for this fix comes with its plan ([`super::FixPlan::confirm`]) and
@@ -64,7 +76,8 @@ impl FixAction {
             Self::SnapToTeeth { .. }
             | Self::MoveAfter { .. }
             | Self::SteepenPavilion { .. }
-            | Self::AddTable => "Apply This Fix?",
+            | Self::AddTable
+            | Self::ExplorePaths => "Apply This Fix?",
         }
     }
 
@@ -77,7 +90,8 @@ impl FixAction {
             Self::SnapToTeeth { .. }
             | Self::MoveAfter { .. }
             | Self::SteepenPavilion { .. }
-            | Self::AddTable => "Apply",
+            | Self::AddTable
+            | Self::ExplorePaths => "Apply",
         }
     }
 }

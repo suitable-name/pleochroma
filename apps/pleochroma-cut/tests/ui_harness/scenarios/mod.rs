@@ -16,6 +16,7 @@ mod builtin;
 mod coverage;
 mod dialogs;
 mod editor;
+mod explore;
 mod files;
 mod library;
 mod main_window;
@@ -127,6 +128,7 @@ pub fn all() -> Vec<Piece> {
     all.extend(editor::scenarios().into_iter().map(Piece::from));
     all.extend(meet_pick::scenarios().into_iter().map(Piece::from));
     all.extend(aset_figures::scenarios().into_iter().map(Piece::from));
+    all.extend(explore::scenarios().into_iter().map(Piece::from));
     all.extend(material_reference::scenarios().into_iter().map(Piece::from));
     all.extend(files::scenarios().into_iter().map(Piece::from));
     all.extend(dialogs::scenarios().into_iter().map(Piece::from));

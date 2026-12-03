@@ -340,23 +340,79 @@ fn parse_tier_form_kind_one_rejects_an_empty_name_list() {
 
 #[test]
 fn parse_tier_form_rejects_an_unknown_constraint_kind() {
-    // `3`/`4`/`5` are the target kinds (see
-    // `parse_tier_form_kinds_three_to_five_use_a_scale_reference_placeholder` below), so `6`
-    // is the first unrecognized kind.
-    let err = parse_tier_form(tier_form("30.0", 6, "", "C1", "")).unwrap_err();
-    assert!(err.contains('6'));
+    // `3` to `6` are the target kinds (see
+    // `parse_tier_form_kinds_three_to_six_use_a_scale_reference_placeholder` below), so `8`
+    // is an unrecognized kind (`7` is pinned by the identity pins and stays unknown too).
+    let err = parse_tier_form(tier_form("30.0", 8, "", "C1", "")).unwrap_err();
+    assert!(err.contains('8'));
+    let err = parse_tier_form(tier_form("30.0", 7, "", "C1", "")).unwrap_err();
+    assert_eq!(err, "Unknown constraint kind 7.");
 }
 
 #[test]
-fn parse_tier_form_kinds_three_to_five_use_a_scale_reference_placeholder() {
-    // The real millimetre value lives in the `TierTarget` `parse_tier_target`
+fn parse_tier_form_kinds_three_to_six_use_a_scale_reference_placeholder() {
+    // The real value lives in the `TierTarget` `parse_tier_target`
     // returns, never in the `ConstraintTier` itself -- see both functions' own
     // doc comments for why `Design::resolved_meet_tier_inputs` always
     // overwrites this placeholder before solving.
-    for kind in 3..=5 {
+    for kind in 3..=6 {
         let tier = parse_tier_form(tier_form("30.0", kind, "3.2", "T", "")).unwrap();
         assert_eq!(tier.constraint, MeetConstraint::ScaleReference(0.0));
     }
+    let tier = parse_tier_form(tier_form("30.0", 6, "", "T", "")).unwrap();
+    assert_eq!(tier.constraint, MeetConstraint::ScaleReference(0.0));
+}
+
+#[test]
+fn parse_tier_target_kind_six_is_a_center_point_and_ignores_the_text() {
+    assert_eq!(
+        parse_tier_target(6, "").unwrap(),
+        Some(TierTarget::CenterPoint)
+    );
+    assert_eq!(
+        parse_tier_target(6, "not a number").unwrap(),
+        Some(TierTarget::CenterPoint)
+    );
+}
+
+#[test]
+fn parse_tier_target_reads_a_trailing_percent_as_a_share() {
+    assert_eq!(
+        parse_tier_target(4, "2%").unwrap(),
+        Some(TierTarget::GirdleThicknessRatio(0.02))
+    );
+    assert_eq!(
+        parse_tier_target(5, "55 %").unwrap(),
+        Some(TierTarget::TableWidthRatio(0.55))
+    );
+    assert_eq!(
+        parse_tier_target(4, " 2.5% ").unwrap(),
+        Some(TierTarget::GirdleThicknessRatio(0.025))
+    );
+    // Arithmetic in the number part works as it does for millimeters.
+    assert_eq!(
+        parse_tier_target(5, "50+5%").unwrap(),
+        Some(TierTarget::TableWidthRatio(0.55))
+    );
+}
+
+#[test]
+fn parse_tier_target_share_errors_keep_their_label_and_the_constraint_field() {
+    let err = parse_tier_target(4, "0%").unwrap_err();
+    assert_eq!(err, "Girdle thickness must be a positive number.");
+    let err = parse_tier_target(5, "wide%").unwrap_err();
+    assert_eq!(err, "Table width 'wide' is not a number.");
+    let err = parse_tier_target(5, "%").unwrap_err();
+    assert!(err.starts_with("Table width"));
+    assert_eq!(tier_form_error_field(&err), "constraint");
+}
+
+#[test]
+fn parse_tier_target_refuses_a_percent_on_a_depth() {
+    let err = parse_tier_target(3, "2%").unwrap_err();
+    assert!(err.starts_with("Depth"));
+    assert!(err.contains("millimeters"));
+    assert_eq!(tier_form_error_field(&err), "constraint");
 }
 
 // --- parse_tier_target (depth/girdle-thickness/table-width targets) ---

@@ -10,6 +10,9 @@
 //! (one history step, so one Undo takes it back), refreshes the panel the way an Undo does,
 //! selects the tier the plan names and toasts the sentence.
 //!
+//! The fix "Explore Paths" of the pattern note plans no edit: [`start`] opens the Paths mode
+//! (`gui::editor::explore::open_paths_from_checks`) and nothing is planned or applied.
+//!
 //! Nothing is applied when the design changed meanwhile (the plan was made for another
 //! design) or when the planner refused: the cutter gets the planner's plain sentence instead.
 
@@ -64,6 +67,15 @@ fn start(ui: &MainWindow, action: FixAction) {
     let Some(services) = services() else {
         return;
     };
+    // A fix that opens the Paths mode plans nothing: the design is not touched.
+    if action.opens_paths() {
+        if let Err(message) = ensure_current(&services.editor.borrow().design.tiers) {
+            show_toast(ui, &message, "info");
+            return;
+        }
+        crate::gui::editor::explore::open_paths_from_checks(ui);
+        return;
+    }
     // The confirmation dialog may have been open a while: check again.
     if let Err(message) = ensure_current(&services.editor.borrow().design.tiers) {
         show_toast(ui, &message, "info");

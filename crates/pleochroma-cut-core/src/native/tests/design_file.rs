@@ -15,7 +15,7 @@ use crate::{
 };
 use pleochroma::geometry::stone_metrics::ExternalProportions;
 use pleochroma_formats::native::design::{
-    CONCAVE_FRAME_V0, CONCAVE_FRAME_V1, DESIGN_VERSION_MEET_PICKS, DESIGN_VERSION_PLANES,
+    CONCAVE_FRAME_V0, CONCAVE_FRAME_V1, DESIGN_VERSION_PLANES, DESIGN_VERSION_TARGET_KINDS,
     detect_kind,
 };
 
@@ -277,15 +277,63 @@ fn a_newer_major_version_is_a_typed_error() {
     let text = design_to_string(&design, None, &DesignExtras::default()).expect("serializes");
     let newer = text.replacen(
         "version = 1",
-        &format!("version = {}", DESIGN_VERSION_MEET_PICKS + 1),
+        &format!("version = {}", DESIGN_VERSION_TARGET_KINDS + 1),
         1,
     );
     match design_from_str(&newer) {
         Err(DesignLoadError::File(DesignFileError::UnsupportedVersion { found, .. })) => {
-            assert_eq!(found, i64::from(DESIGN_VERSION_MEET_PICKS + 1));
+            assert_eq!(found, i64::from(DESIGN_VERSION_TARGET_KINDS + 1));
         }
         other => panic!("expected UnsupportedVersion, got {other:?}"),
     }
+}
+
+/// A share of the width or a center point is written as a version 6 file and opens equal;
+/// a millimeter target keeps the version the design had before.
+#[test]
+fn the_three_new_target_kinds_write_a_version_6_file_and_round_trip() {
+    for target in [
+        TierTarget::GirdleThicknessRatio(0.02),
+        TierTarget::TableWidthRatio(0.55),
+        TierTarget::CenterPoint,
+    ] {
+        let mut design = simple_design();
+        design.ensure_tier_ids();
+        let id = design.tier_id_at(1).expect("tier 1 has an id");
+        design.tier_targets.insert(id, target);
+        let text = design_to_string(&design, None, &DesignExtras::default()).expect("serializes");
+        assert!(
+            text.starts_with(&format!(
+                "format = \"pleochroma-design\"\nversion = {DESIGN_VERSION_TARGET_KINDS}\n"
+            )),
+            "{target:?}: {text}"
+        );
+        let loaded = design_from_str(&text).expect("opens");
+        assert_eq!(loaded.design.tier_target(1), Some(target));
+        assert_eq!(loaded.design, design);
+        let again =
+            design_to_string(&loaded.design, None, &DesignExtras::default()).expect("serializes");
+        assert_eq!(again, text);
+    }
+}
+
+/// A design whose targets are all in millimeters is still written as the version it had.
+#[test]
+fn a_millimeter_target_keeps_the_version_the_file_had() {
+    let mut with_target = simple_design();
+    with_target.ensure_tier_ids();
+    let plain = design_to_string(&with_target, None, &DesignExtras::default()).expect("serializes");
+    let id = with_target.tier_id_at(1).expect("tier 1 has an id");
+    with_target
+        .tier_targets
+        .insert(id, TierTarget::GirdleThicknessMm(0.3));
+    let text = design_to_string(&with_target, None, &DesignExtras::default()).expect("serializes");
+    assert_eq!(
+        text.lines().nth(1),
+        plain.lines().nth(1),
+        "the version line is the same"
+    );
+    assert!(!text.contains("version = 6"));
 }
 
 /// A design whose preform is a plane set is written as a version 4 file (a build that

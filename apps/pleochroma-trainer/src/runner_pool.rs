@@ -80,9 +80,12 @@ where
         return Vec::new();
     }
     let workers = threads.min(tasks).max(1);
-    if workers == 1 || work_pool().is_none() {
+    if work_pool().is_none() {
         return (0..tasks).map(work).collect();
     }
+    // Even a single task must enter this pool (like [`run_items_ranked`]): its nested
+    // adaptive work can then borrow these workers instead of accidentally initializing
+    // Rayon's global pool.
     let next = AtomicUsize::new(0);
     ordered(
         work_pool()

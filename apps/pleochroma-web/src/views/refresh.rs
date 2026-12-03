@@ -268,8 +268,8 @@ const fn gear_of(design: &DesignState) -> (u32, f32) {
 }
 
 /// Whether a full solve of `design` may run right here on the main thread: the
-/// desktop's synchronous-solve rule (few planes, or a fast last solve), or every
-/// tier pinned (no solver call at all).
+/// desktop's synchronous-solve rule (few planes, or a fast last solve), or a design
+/// that plans without a solver (every tier pinned and no tier target).
 fn full_solve_allowed(app: &WebApp, design: &DesignState) -> bool {
     full_solve_allowed_for(app, &design.session.design)
 }

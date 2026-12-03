@@ -306,6 +306,8 @@ impl GpuBackend {
         for (virtual_pixel, sample, value) in
             cache.complete_residuals(host, geometry.width, &mut fired)
         {
+            // A non-finite sample is dropped but still counted, as in the CPU's
+            // `add_finite_sample`: the sample count does not depend on this sum.
             if !value.is_finite() {
                 continue;
             }

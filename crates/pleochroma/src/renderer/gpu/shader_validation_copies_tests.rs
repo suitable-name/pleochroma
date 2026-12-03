@@ -473,6 +473,47 @@ fn hand_copied_tables_agree() {
     );
 }
 
+/// The observer table the CPU integrates with (`color::cie1931`) and the shader copies hold the
+/// same numbers, bit for bit.
+///
+/// [`hand_copied_tables_agree`] pins the shader copies to each other; this pins that set to the
+/// Rust table, which no other test reads.
+#[test]
+fn the_shader_observer_table_is_the_rust_one() {
+    let src = ENVIRONMENT_WGSL_SOURCE;
+    let start = src
+        .find("const CIE_15_2004_CMF_TABLE:")
+        .expect("environment.wgsl holds the observer table");
+    let end = start
+        + src[start..]
+            .find(
+                "
+);",
+            )
+            .expect("the table closes with `);` at the start of a line");
+    let rows: Vec<[f32; 3]> = src[start..end]
+        .split("vec3<f32>(")
+        .skip(1)
+        .map(|row| {
+            let inner = row.split(')').next().expect("a row closes");
+            let mut values = inner
+                .split(',')
+                .map(|value| value.trim().parse::<f32>().expect("a float literal"));
+            let mut next = || values.next().expect("three values a row");
+            [next(), next(), next()]
+        })
+        .collect();
+    let cpu_table = crate::color::cie1931::CIE_1931_TABLE;
+    assert_eq!(rows.len(), cpu_table.len(), "row count");
+    for (i, (shader, cpu)) in rows.iter().copied().zip(cpu_table).enumerate() {
+        assert_eq!(
+            shader.map(f32::to_bits),
+            cpu.map(f32::to_bits),
+            "row {i}: shader {shader:?}, Rust {cpu:?}"
+        );
+    }
+}
+
 /// Pins every function name that is defined more than once across the WGSL pieces (see
 /// [`all_known_fn_definitions`]) to one body, modulo comments, hex-literal case and trailing
 /// whitespace. For example, `environment.wgsl`'s `sample_studio_rig` must match the megakernel

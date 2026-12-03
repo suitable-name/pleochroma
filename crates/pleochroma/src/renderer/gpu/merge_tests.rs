@@ -58,8 +58,8 @@ use super::{
     frame::{GpuFrameRenderer, GpuFrameScene},
     hybrid::cpu_accumulate,
     z_stats::{
-        NULL_OVER_3_SIGMA_RATE, SIGMA_THRESHOLD, Welford, connected_components, passes_z_criteria,
-        z_score,
+        NULL_OVER_3_SIGMA_RATE, SIGMA_THRESHOLD, Welford, connected_components,
+        mean_z_within_bound, passes_z_criteria, z_score,
     },
 };
 
@@ -255,7 +255,7 @@ impl MergeComparison {
             self.total_pixels,
             NULL_OVER_3_SIGMA_RATE,
             &self.cluster_sizes,
-        )
+        ) && mean_z_within_bound(self.mean_z, self.total_pixels)
     }
 
     fn summary(&self) -> String {

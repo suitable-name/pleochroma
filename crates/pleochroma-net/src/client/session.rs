@@ -41,6 +41,9 @@ const FINAL_IMAGE_VARIANT: u32 = 5;
 /// The postcard index of `ClientMessage::RiRangeRequest`.
 #[cfg(feature = "render")]
 const RI_RANGE_VARIANT: u32 = 13;
+/// The postcard index of `ClientMessage::PatternScore`.
+#[cfg(feature = "render")]
+const PATTERN_SCORE_VARIANT: u32 = 14;
 
 /// A request borrowed as the [`ClientMessage`] variant at `index`: serialises to the same
 /// bytes as `ClientMessage::Variant(Box::new(request.clone()))` without the clone.
@@ -315,6 +318,40 @@ pub fn send_ri_range_request<W: Write>(
 pub fn recv_ri_range_response<R: Read>(
     reader: &mut R,
 ) -> Result<crate::messages::RiRangeResponse, ClientError> {
+    Ok(messages::read_control_message(reader)?)
+}
+
+/// Sends a `PATTERN_SCORE` request -- the client's `-> PatternScore(...)`.
+///
+/// Writes `request` as the tagged [`ClientMessage::PatternScore`] envelope, as
+/// [`send_ri_range_request`] does for RI ranges. Only compiled under this crate's `render`
+/// feature. The peer must speak the same `PROTOCOL_VERSION` and be render-capable (check
+/// `crate::messages::Welcome::tilt_curves`, which tracks `render.is_some()`).
+///
+/// The reply is a SINGLE [`crate::messages::PatternScoreResponse`], read back with
+/// [`recv_pattern_score_response`].
+///
+/// # Errors
+///
+/// Returns [`ClientError::Net`] if writing fails.
+#[cfg(feature = "render")]
+pub fn send_pattern_score_request<W: Write>(
+    writer: &mut W,
+    request: &crate::messages::PatternScoreRequest,
+) -> Result<(), ClientError> {
+    write_tagged(writer, PATTERN_SCORE_VARIANT, "PatternScore", request)
+}
+
+/// Reads the single reply to a [`send_pattern_score_request`] call: one blocking read of exactly
+/// one [`crate::messages::PatternScoreResponse`], like [`recv_ri_range_response`].
+///
+/// # Errors
+///
+/// Returns [`ClientError::Net`] if reading or decoding fails.
+#[cfg(feature = "render")]
+pub fn recv_pattern_score_response<R: Read>(
+    reader: &mut R,
+) -> Result<crate::messages::PatternScoreResponse, ClientError> {
     Ok(messages::read_control_message(reader)?)
 }
 

@@ -443,11 +443,12 @@ pub(super) fn apply_reconstructed_planes(
         stone_effects::clear_live_edit_pending();
         stone_effects::apply_effects_to_context(&mut ctx, &StoneRenderEffects::default());
         // Re-checked under the lock: the cutter may have zoomed while the stone was measured.
-        if let Some(distance) = framing
+        if let Some(framing) = framing
             && fit_view::is_unzoomed(ctx.distance)
         {
-            ctx.distance = distance;
-            fit_view::note_auto_framed(distance);
+            ctx.distance = framing.distance;
+            ctx.frame_shift = framing.shift;
+            fit_view::note_auto_framed(framing.distance);
         }
         ctx.dirty = true;
         // The crystal-axis control follows the material this row is traced as.

@@ -31,8 +31,15 @@ export global SolidPreviewModel {
     // widget's rendered size back to Rust.
     in-out property <length> viewport_width: 800px;
     in-out property <length> viewport_height: 600px;
+    // How much of the design viewport's top and bottom the overlays cover: the toolbar rows, the
+    // banners, the hint line and the figures card over the top (`DesignOverlays.top_cover`), the
+    // Cut To scrubber and the bottom row over the bottom (`DesignOverlays.bottom_cover`).
+    // `DesignOverlays` pushes them like `viewport_width`; Rust frames the stone into the band
+    // between them (`gui::render::fit_view`). Other viewports leave them 0.
+    in-out property <length> frame_top_cover: 0px;
+    in-out property <length> frame_bottom_cover: 0px;
     // Fired (debounced ~50 ms, see `solid_viewport.slint`'s `resize_pulse`) once
-    // `viewport_width`/`viewport_height` settle. Until then the image stays rescaled and the
+    // `viewport_width`/`viewport_height` (or the covers above) settle. Until then the image stays rescaled and the
     // pick buffer misaligned. Handled in `gui::mod`'s `build_main_window`, which calls
     // `render::camera_lighting::resubmit_at_current_pose` one event-loop turn later so it
     // reads the post-layout size.

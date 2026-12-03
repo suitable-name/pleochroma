@@ -340,6 +340,15 @@ fn the_windowing_check_takes_the_larger_reading_when_the_constant_is_on() {
     assert_eq!(level_of(9.0, None), None);
 }
 
+/// The Paths sensing copies the two Check limits (`explore::sense`); they must move together with
+/// the verdict's own.
+#[test]
+fn the_sensing_limits_equal_the_verdict_check_limits() {
+    use pleochroma_cut_core::explore::sense::{S5_TABLE_UP_LIMIT_PCT, S5_TILT_LIMIT_PCT};
+    assert_eq!(S5_TABLE_UP_LIMIT_PCT, WINDOWING_CHECK_PCT);
+    assert_eq!(S5_TILT_LIMIT_PCT, WINDOWING_TILT_CHECK_PCT);
+}
+
 #[test]
 fn the_tilted_sentence_names_the_tilt_and_gives_the_table_up_figure() {
     let optics = column(9.0, 70.0, 12.0);

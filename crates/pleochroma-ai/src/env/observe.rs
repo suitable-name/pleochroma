@@ -270,6 +270,8 @@ impl EnvCore {
                     * eval.width_axis.unwrap_or(0.0) as f32,
                 scattering_sigma_s: target.gem.scattering_sigma_s,
                 lighting_index: self.settings.lighting.index() as f32 / 14.0,
+                // Layout-reserved constant: every environment measures tone (the objective
+                // wraps the losses in `Some`), so availability never varies here.
                 tone_available: 1.0,
                 source_material: source_features.clone(),
                 target_material: target_features.clone(),

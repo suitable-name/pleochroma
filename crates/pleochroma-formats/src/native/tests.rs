@@ -934,6 +934,33 @@ fn tier_target_round_trips_through_toml_text() {
     );
 }
 
+/// The three kinds that need version 6 survive a serialize/parse round trip untouched.
+#[test]
+fn share_and_center_point_targets_round_trip_through_toml_text() {
+    let mut native = sample_file();
+    native.tiers = vec![
+        tier("Girdle", NativeMeetConstraint::MeetExisting)
+            .with_target(Some(NativeTierTarget::GirdleThicknessRatio { ratio: 0.02 })),
+        tier("Table", NativeMeetConstraint::MeetExisting)
+            .with_target(Some(NativeTierTarget::TableWidthRatio { ratio: 0.55 })),
+        tier("Pavilion Main", NativeMeetConstraint::MeetExisting)
+            .with_target(Some(NativeTierTarget::CenterPoint)),
+    ];
+    native.version = native.needed_version();
+    let text = write(&native);
+    assert!(text.contains("version = 6"), "{text}");
+    let parsed = read(&text);
+    assert_eq!(
+        parsed.tiers[0].target,
+        Some(NativeTierTarget::GirdleThicknessRatio { ratio: 0.02 })
+    );
+    assert_eq!(
+        parsed.tiers[1].target,
+        Some(NativeTierTarget::TableWidthRatio { ratio: 0.55 })
+    );
+    assert_eq!(parsed.tiers[2].target, Some(NativeTierTarget::CenterPoint));
+}
+
 // --- Meet picks ---
 
 /// A [`TierTable::meet_pick`] survives a serialize/parse round trip, is written as one

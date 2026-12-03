@@ -78,11 +78,7 @@ impl RecoverySession {
     pub(super) fn validation_directory(&self, iteration: usize, backend: &str) -> PathBuf {
         // A physics or policy route change must not mix completed cases into an older journal,
         // so each route gets its own namespace and older directories are kept.
-        let route = match backend {
-            crate::runner::CUDA_LABEL => pleochroma_ai::env::CUDA_ENVIRONMENT_MATH,
-            crate::runner::GPU_LABEL => "wgpu-cpu-env-v1",
-            _ => "cpu-env-v1",
-        };
+        let route = crate::runner::environment_route(backend);
         self.root.join(format!(
             "validation-v{}-{route}-{iteration:08}",
             crate::runner::EvalReport::REVISION

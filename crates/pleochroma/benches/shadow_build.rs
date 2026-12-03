@@ -39,6 +39,7 @@
 use std::{num::NonZeroUsize, sync::atomic::AtomicBool};
 
 use divan::black_box;
+use glam::Vec3;
 use pleochroma::{
     geometry::{StandardGemCuts, tool::StoneGeometry},
     optics::{
@@ -128,6 +129,13 @@ fn frame(bencher: divan::Bencher, camera: &Camera, shadow: bool) {
         max_bounces: DEFAULT_MAX_BOUNCES,
         environment,
     };
+    // One untimed batch at the first pixel and sample index checks the workload's output: a
+    // frame that traces nothing would read as a fast one.
+    let first = trace_pixels_interleaved(&scene, &soa, 0, STRIDE, 0, 1);
+    assert!(
+        first.iter().all(|sum| sum.is_finite()) && first.iter().any(|sum| *sum != Vec3::ZERO),
+        "the traced batch must be finite and not black in every pixel"
+    );
     let mut iteration = 0u32;
     bencher.bench_local(|| {
         iteration = iteration.wrapping_add(1);

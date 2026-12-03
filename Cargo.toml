@@ -52,7 +52,7 @@ exclude = ["vendor"]
 # `crates/pleochroma-mobile-core`, its UI-free core (app state, compute threads, platform trait).
 
 [workspace.package]
-version = "0.12.2"
+version = "0.12.3"
 edition = "2024"
 rust-version = "1.100"
 authors = ["Suitable-Name"]
@@ -130,7 +130,7 @@ semver = "1.0.28"
 # The new-version check's one HTTPS GET. `rustls` = rustls on `ring` (the provider pinned
 # above) with the bundled webpki roots: no system TLS library, no cmake/NASM.
 ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
-sha2 = "0.11.2"
+sha2 = "0.11.3"
 # `SockRef::set_tcp_keepalive`/`TcpStream::set_nodelay` tuning for `apps/pleochroma-worker`'s
 # accepted connections (see that crate's `serve` module) -- `std::net::TcpStream` has no
 # keepalive API of its own, and `socket2::SockRef::from` borrows an existing standard-library
@@ -142,10 +142,10 @@ socket2 = { version = "0.6.5", features = ["all"] }
 # see that comment. Each member re-declares the feature set it actually wants:
 # `apps/pleochroma-cut` names slint's own defaults verbatim (unchanged behaviour),
 # `apps/pleochroma-web` names the trimmed wasm set.
-slint = { version = "1.19.0", default-features = false }
-slint-build = "1.19.0"
+slint = { version = "1.19.1", default-features = false }
+slint-build = "1.19.1"
 # The UI harness (formerly slint-harness), crates.io, own repository github.com/suitable-name/uiprobe
-uiprobe = "0.19.0"
+uiprobe = "0.19.1"
 uiprobe-hooks = "0.1"
 # `rcgen::CertificateParams::not_before`/`not_after` are `time::OffsetDateTime` --
 # needed directly (not re-exported by `rcgen`) to set certificate validity windows,
@@ -177,25 +177,25 @@ log-panics = { version = "2", features = ["with-backtrace"] }
 # in-memory zip with deflate and nothing else. `default-features = false` lives here for the same
 # reason `image`'s does above. Deflate goes through `flate2`'s pure-Rust backend (`miniz_oxide`),
 # so there is no C library, no zopfli, bzip2, zstd or lzma, no AES and no `time`.
-zip = { version = "9.8", default-features = false }
+zip = { version = "9.9.0", default-features = false }
 flate2 = { version = "1.1", default-features = false }
 
 # Workspace members
-pleochroma-vault = { path = "crates/pleochroma-vault", version = "0.12.2" }
-pleochroma = { path = "crates/pleochroma", version = "0.12.2" }
-pleochroma-net = { path = "crates/pleochroma-net", version = "0.12.2" }
-pleochroma-ui-kit = { path = "crates/pleochroma-ui-kit", version = "0.12.2" }
-pleochroma-dispatch = { path = "crates/pleochroma-dispatch", version = "0.12.2" }
-pleochroma-formats = { path = "crates/pleochroma-formats", version = "0.12.2" }
-pleochroma-library-mirror = { path = "crates/pleochroma-library-mirror", version = "0.12.2" }
-pleochroma-cut-core = { path = "crates/pleochroma-cut-core", version = "0.12.2" }
-pleochroma-solid = { path = "crates/pleochroma-solid", version = "0.12.2" }
-pleochroma-editor = { path = "crates/pleochroma-editor", version = "0.12.2" }
-pleochroma-web-core = { path = "crates/pleochroma-web-core", version = "0.12.2" }
-pleochroma-update = { path = "crates/pleochroma-update", version = "0.12.2" }
-pleochroma-render-jobs = { path = "crates/pleochroma-render-jobs", version = "0.12.2" }
-pleochroma-cut = { path = "apps/pleochroma-cut", version = "0.12.2" }
-pleochroma-mobile-core = { path = "crates/pleochroma-mobile-core", version = "0.12.2" }
+pleochroma-vault = { path = "crates/pleochroma-vault", version = "0.12.3" }
+pleochroma = { path = "crates/pleochroma", version = "0.12.3" }
+pleochroma-net = { path = "crates/pleochroma-net", version = "0.12.3" }
+pleochroma-ui-kit = { path = "crates/pleochroma-ui-kit", version = "0.12.3" }
+pleochroma-dispatch = { path = "crates/pleochroma-dispatch", version = "0.12.3" }
+pleochroma-formats = { path = "crates/pleochroma-formats", version = "0.12.3" }
+pleochroma-library-mirror = { path = "crates/pleochroma-library-mirror", version = "0.12.3" }
+pleochroma-cut-core = { path = "crates/pleochroma-cut-core", version = "0.12.3" }
+pleochroma-solid = { path = "crates/pleochroma-solid", version = "0.12.3" }
+pleochroma-editor = { path = "crates/pleochroma-editor", version = "0.12.3" }
+pleochroma-web-core = { path = "crates/pleochroma-web-core", version = "0.12.3" }
+pleochroma-update = { path = "crates/pleochroma-update", version = "0.12.3" }
+pleochroma-render-jobs = { path = "crates/pleochroma-render-jobs", version = "0.12.3" }
+pleochroma-cut = { path = "apps/pleochroma-cut", version = "0.12.3" }
+pleochroma-mobile-core = { path = "crates/pleochroma-mobile-core", version = "0.12.3" }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
@@ -284,13 +284,18 @@ strip = false
 
 # The browser app's release builds (`trunk build --release`), selected by
 # `data-cargo-profile-release="pleochroma-web-release"` on the page and Worker `<link>`s in
-# `apps/pleochroma-web/index.html`. It is `[profile.release]` (thin LTO, 16 codegen units,
-# symbols stripped) with one change: the page crate, which is mostly Slint-generated UI code,
-# is optimised for size. The hot loops (Slint's renderer, the rasteriser, the meet solver and
-# the Worker's tracer) all live in dependency crates and keep opt-level 3. Native release
-# builds never use it. Both `<link>`s name it so their shared dependencies compile once.
+# `apps/pleochroma-web/index.html`. It is `[profile.release]` (thin LTO, 16 codegen units)
+# with two changes. Only the debug info is stripped: on wasm, `strip = "symbols"` links with
+# `--strip-all`, which also drops the `target_features` section, and wasm-bindgen then cannot
+# tell which wasm features rustc enabled (it warned so on every release build). `"debuginfo"`
+# links with `--strip-debug`, which keeps that section and still removes the line tables. And
+# the page crate, which is mostly Slint-generated UI code, is optimised for size. The hot
+# loops (Slint's renderer, the rasteriser, the meet solver and the Worker's tracer) all live
+# in dependency crates and keep opt-level 3. Native release builds never use it. Every
+# `<link>` names it so their shared dependencies compile once.
 [profile.pleochroma-web-release]
 inherits = "release"
+strip = "debuginfo"
 
 [profile.pleochroma-web-release.package.pleochroma-web]
 opt-level = "s"
@@ -375,4 +380,4 @@ opt-level = 3
 
 # Pinned Slint Android Back ownership switch; see package PATCH.md.
 [patch.crates-io]
-i-slint-backend-android-activity = { path = "vendor/slint-android-activity-1.19.0" }
+i-slint-backend-android-activity = { path = "vendor/slint-android-activity-1.19.1" }

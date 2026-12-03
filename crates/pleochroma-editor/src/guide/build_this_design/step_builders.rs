@@ -4,7 +4,7 @@
 use super::{
     COMPARE_STEP_TITLE, DIALOG_GEARS, ExactReason, LARGE_DESIGN_TIERS, MAX_TIERS_PER_STEP, Meets,
     PlannedTier, REBUILD_ANGLE_TOL_DEG, REBUILD_MAST_REL_TOL, SOLVE_STEP_TITLE, START_STEP_TITLE,
-    TIER_STEP, TIER_STEP_EXACT, TierFacts, TierRecipe, reference_copy,
+    TIER_STEP, TIER_STEP_EXACT, TierFacts, TierRecipe, lesson_preform, reference_copy,
 };
 use crate::guide::{
     ALL_GROUPS, CMD_COMPARE, Goal, Group, GuideStep, NEW_DESIGN_CREATED, Perform, TierEntry,
@@ -189,6 +189,15 @@ fn tier_goal(planned: &PlannedTier) -> Goal {
     }
 }
 
+/// The facets of a named meet in a sentence: `the P1 facets`, `P1 and G1`, `P1, P2 and G1`.
+fn meeting_facets(names: &[String]) -> String {
+    match names {
+        [] => "its neighbors".to_owned(),
+        [only] => format!("the {only} facets"),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
 /// The sentence on why a tier states its meets the way it does.
 fn meets_reason(planned: &PlannedTier) -> String {
     match &planned.meets {
@@ -197,6 +206,11 @@ fn meets_reason(planned: &PlannedTier) -> String {
              Exact Scale Value. The editor needs one such anchor in every block it solves.",
             block_label(planned.block)
         ),
+        Meets::Exact(ExactReason::NoMeetPoint) => {
+            "On the stone cut so far no corner lies where this tier ends, so there is no meet \
+             point to name: state its depth directly with Exact Scale Value."
+                .to_owned()
+        }
         Meets::Exact(ExactReason::NoMeetInfo) => {
             "The original does not say which facets this tier meets, so state its depth \
              directly with Exact Scale Value."
@@ -211,6 +225,11 @@ fn meets_reason(planned: &PlannedTier) -> String {
             "Meeting its neighbors would put this tier about {percent:.1} percent away from \
              the original, so state its depth directly with Exact Scale Value."
         ),
+        Meets::Exact(ExactReason::AfterMissed) => {
+            "A tier cut before this one could not be placed by its meet, so this depth is \
+             stated directly with Exact Scale Value as well."
+                .to_owned()
+        }
         Meets::Exact(ExactReason::Everything) => {
             "Meeting facets does not reproduce this design reliably, so every depth is stated \
              directly with Exact Scale Value."
@@ -222,9 +241,9 @@ fn meets_reason(planned: &PlannedTier) -> String {
                 .to_owned()
         }
         Meets::Named(names) => format!(
-            "Named Facet(s) places this tier where it meets {}, so you do not have to look up \
-             its depth.",
-            names.join(" and ")
+            "Named Facet(s) cuts this tier to the point where {} meet, so you do not have to \
+             look up its depth.",
+            meeting_facets(names)
         ),
         Meets::Unspecified => {
             "Unspecified Vertex lets the solver find the vertex this tier closes against, so \
@@ -454,12 +473,13 @@ fn concave_step(tier: &ConcaveTier, code: &str, number: usize, gear: u32) -> Gui
     step
 }
 
-/// The first step: a new design with the original's gear, symmetry and preform.
+/// The first step: a new design with the original's gear, symmetry and preform (its sizes
+/// rounded up to two decimals, [`lesson_preform`]: the text and what Next types agree).
 pub(super) fn start_step(target: &Design, title: &str, step_count: usize) -> GuideStep {
     let meta = &target.meta;
     let gear = meta.gear_teeth_abs();
     let symmetry = meta.symmetry_order;
-    let preform = &target.preform;
+    let preform = lesson_preform(&target.preform);
     let shape = match &preform.shape {
         PreformShape::Block => "Block",
         PreformShape::Cylinder { .. } => "Cylinder",

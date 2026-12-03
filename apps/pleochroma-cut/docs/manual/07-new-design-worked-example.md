@@ -181,9 +181,11 @@ every symmetric tier in this example.
 
 The girdle goes in first: its half-width sets the size of the whole stone,
 and it is the anchor of the girdle block. Each of the three blocks (girdle,
-pavilion, crown) needs an anchor of its own, an **Exact Scale Value** tier --
-this step gives the girdle's, Steps 3 and 4 the pavilion's and the crown's (see
-Chapter 3's "Anchors and Blocks").
+pavilion, crown) needs an anchor of its own. This example gives each block an
+**Exact Scale Value** tier -- this step the girdle's, Steps 3 and 4 the
+pavilion's and the crown's (see Chapter 3's "Anchors and Blocks"). A pavilion
+or a crown can also be started on **Center Point** instead, which needs no
+number (Chapter 4).
 
 **The girdle angle must be exactly 90.0, not 0.0.** This app classifies a
 tier's block from its angle (Chapter 3): 90 degrees is Girdle,
@@ -320,13 +322,17 @@ pavilion angle if so, per Chapter 6's retargeting walkthrough.
      above the line reads about `Closed solid · volume 1.7270 (model
      units³), L/W 1.000, H/W 0.596, C/W 0.149, P/W 0.420.` Continue to
      step 8.
-   - `<Block> has no anchor: add a tier with an exact scale value.` -- that
-     block still has no anchor, for example because one of the Meets
+   - `Pavilion has no anchor: set one of its tiers to Center Point, or give
+     one a depth or a girdle thickness.` (the same for `Crown`; the girdle's
+     sentence is `Girdle has no anchor: add a tier with an exact scale value.`)
+     -- that block still has no anchor, for example because one of the Meets
      entries in Steps 2 to 5 was left on **Named Facet(s)** or **Unspecified
-     vertex**. Set one tier of that block to **Exact Scale Value** (or add one
-     more such tier, for the pavilion a pavilion depth or culet-point
-     dimension) and Solve again, or use the tier table's own **Add Anchor**
-     button on one of that block's rows. The guide leaves the tier form and the
+     vertex**. For the crown or pavilion, set one of its tiers to **Center
+     Point** (it needs no number) or to **Exact Scale Value** as in the steps
+     above (or add one more such tier, for the pavilion a pavilion depth or
+     culet-point dimension) and Solve again; for the girdle, set one tier to
+     **Exact Scale Value**. The tier table's own **Add Anchor**
+     button on one of that block's rows opens the form on Exact Scale Value. The guide leaves the tier form and the
      tier table open on this step, so you can make the fix without leaving it.
    - `Degenerate` or `Unbounded` -- these name the tier(s) most likely
      responsible; check the angle and constraint on the tier you most

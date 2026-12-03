@@ -16,3 +16,15 @@ mod pure_tables_tests;
 mod section_folders;
 #[path = "tutorial_videos/section_folders_tests.rs"]
 mod section_folders_tests;
+#[path = "tutorial_videos/series_captions.rs"]
+mod series_captions;
+#[path = "tutorial_videos/series_captions_tests.rs"]
+mod series_captions_tests;
+#[path = "tutorial_videos/series_plan.rs"]
+mod series_plan;
+#[path = "tutorial_videos/series_plan_tests.rs"]
+mod series_plan_tests;
+#[path = "tutorial_videos/series_table.rs"]
+mod series_table;
+#[path = "tutorial_videos/series_table_tests.rs"]
+mod series_table_tests;

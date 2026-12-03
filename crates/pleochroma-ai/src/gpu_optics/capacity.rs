@@ -25,7 +25,9 @@ pub struct OpticalCapacity {
     pub free_bytes_at_creation: usize,
     /// Total device memory in bytes reported by CUDA.
     pub total_bytes: usize,
-    /// Budget used to size optical buffers, excluding Burn and CUDA driver/module overhead.
+    /// Budget used to size the ray/input/output buffers, excluding Burn, CUDA driver/module
+    /// overhead and the resident tone service's fixed spectral scratch (a constant of the
+    /// band count, see `tone_resident`), which the budget does not cover.
     pub scratch_budget_bytes: usize,
     /// Maximum Fast candidates combined into one native optical batch.
     pub max_fast_candidates: usize,

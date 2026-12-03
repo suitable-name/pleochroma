@@ -26,13 +26,15 @@
 //!
 //! # Threads
 //!
-//! Everything runs on the UI thread except the re-scoring, which has a thread of its own that the
-//! timer polls. The state is one [`Hub`] per window in a `thread_local!`, like the Baseline's; no
+//! Everything runs on the UI thread except the re-scoring and "Measure the Pattern", which have a
+//! thread of their own that the timer polls. A measured pattern belongs to the material and the
+//! Baseline it was made against; when either changes it is dropped, and a run under way stops. The state is one [`Hub`] per window in a `thread_local!`, like the Baseline's; no
 //! borrow of it is held across a call into the editor or into Slint, except the timer's own
 //! pushes, which call nothing that comes back here.
 
 mod actions;
 mod default_axis;
+mod pattern_measure;
 mod present;
 mod record;
 mod rescore;
@@ -48,20 +50,27 @@ use crate::{
     bridge::render_thread::RenderContext,
     gui::{
         editor::{
-            baseline, callbacks::baseline_clone, state::EditorState, view::submit_preview_replan,
+            baseline,
+            callbacks::{baseline_clone, baseline_marker},
+            state::EditorState,
+            view::submit_preview_replan,
         },
+        show_toast,
         solid_preview::preview_state::{SolidLastSolved, SolidPreviewState},
     },
 };
 use pleochroma::geometry::meet_solver::SolvedTier;
 use pleochroma_cut_core::Design;
-use pleochroma_editor::trials::{Trial, TrialDraft, TrialList, trial_label, trial_rows_sorted};
+use pleochroma_editor::{
+    sweep::RowMetrics,
+    trials::{Trial, TrialDraft, TrialList, TrialPattern, trial_label, trial_rows_sorted},
+};
 use present::View;
 use record::{EditWatch, RecordGate};
 use slint::{ComponentHandle, Timer, TimerMode, Weak};
 use std::{
     cell::RefCell,
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     rc::Rc,
     sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
@@ -117,6 +126,10 @@ impl Snap {
     }
 }
 
+/// What a pattern measurement of a trial was made against: the material part of the design's
+/// trial key and the Baseline's epoch. Another material or another Baseline makes it stale.
+type Stamp = (String, u64);
+
 /// The design the stone shows as a preview of a selected trial, and when it stops being the
 /// right thing to show.
 #[derive(Debug, Clone, Copy)]
@@ -156,6 +169,12 @@ struct Hub {
     /// Trials a re-score found to give no stone: scored, with nothing to show.
     no_stone: HashSet<u32>,
     rescoring: Option<rescore::Run>,
+    /// The running "Measure the Pattern" (one at a time), and what it was started against.
+    pattern_run: Option<pattern_measure::Run>,
+    pattern_stamp: Stamp,
+    /// What each trial's measured pattern was made against; a trial whose entry differs from
+    /// [`Hub::current_stamp`] shows as not measured.
+    measured: BTreeMap<u32, Stamp>,
     /// The material key of the design now, as last seen.
     current_key: String,
     design_open: bool,
@@ -181,6 +200,9 @@ impl Hub {
             pending: Vec::new(),
             no_stone: HashSet::new(),
             rescoring: None,
+            pattern_run: None,
+            pattern_stamp: (String::new(), 0),
+            measured: BTreeMap::new(),
             current_key: String::new(),
             design_open: false,
             last_view: None,
@@ -199,6 +221,17 @@ impl Hub {
         self.pending.clear();
         self.no_stone.clear();
         self.rescoring = None;
+        // What was measured belongs to the old design's trials; a running measurement stops.
+        self.pattern_run = None;
+        self.measured.clear();
+    }
+
+    /// What a pattern measurement started now is made against.
+    fn current_stamp(&self) -> Stamp {
+        (
+            record::material_part(&self.current_key).to_owned(),
+            baseline_marker().0,
+        )
     }
 
     /// Adds `held` to the list and returns its number.
@@ -288,6 +321,7 @@ impl Hub {
         self.keep_preview_honest(&ui, &deps, snap.as_ref());
         self.fill_pending(snap.as_ref());
         self.poll_rescore();
+        self.poll_pattern(&ui);
         self.record_edits(&deps, snap.as_ref(), now);
         self.refresh(&ui, snap.as_ref());
     }
@@ -354,6 +388,57 @@ impl Hub {
         }
         if over {
             self.rescoring = None;
+        }
+    }
+
+    /// Files the pattern figures a "Measure the Pattern" has delivered. A measurement started
+    /// against another material or another Baseline than the ones now is dropped unread.
+    fn poll_pattern(&mut self, ui: &MainWindow) {
+        if self.pattern_run.is_none() {
+            return;
+        }
+        if self.pattern_stamp != self.current_stamp() {
+            self.pattern_run = None;
+            return;
+        }
+        let Some(run) = &self.pattern_run else {
+            return;
+        };
+        if !run.is_over() {
+            return;
+        }
+        match run.take() {
+            Some((number, Some(measured))) => {
+                if self
+                    .list
+                    .set_pattern(number, TrialPattern::Measured(Box::new(measured)))
+                {
+                    self.measured.insert(number, self.pattern_stamp.clone());
+                }
+            }
+            Some((_, None)) => show_toast(
+                ui,
+                "This design does not close into a stone, so it has no pattern to measure.",
+                "info",
+            ),
+            None => {}
+        }
+        self.pattern_run = None;
+    }
+
+    /// The figures block of `trial`: a measured pattern made against another material or Baseline
+    /// than the ones now is not shown.
+    fn figures_of(&self, trial: &Trial, baseline: Option<&RowMetrics>) -> present::FiguresBlock {
+        let stale = self
+            .measured
+            .get(&trial.number)
+            .is_some_and(|made| *made != self.current_stamp());
+        if stale {
+            let mut shown = trial.clone();
+            shown.pattern = None;
+            present::figures_block(&shown, baseline)
+        } else {
+            present::figures_block(trial, baseline)
         }
     }
 
@@ -424,6 +509,10 @@ impl Hub {
             String::new()
         };
         let selected = self.selected.and_then(|number| self.list.get(number));
+        let (figures, pattern_missing) = selected.map_or((Vec::new(), false), |trial| {
+            let block = self.figures_of(trial, baseline_metrics.as_ref());
+            (block.groups, block.pattern_missing)
+        });
         View {
             rows,
             baseline: present::baseline_row_of(&label, baseline_metrics.as_ref()),
@@ -440,6 +529,9 @@ impl Hub {
             design_open: self.design_open,
             rescore_needed: self.needs_rescore(key),
             rescoring: self.rescoring.is_some(),
+            figures,
+            pattern_missing,
+            pattern_measuring: self.pattern_run.is_some(),
         }
     }
 }
@@ -571,4 +663,15 @@ pub(in crate::gui::editor) fn record_design(
     label: Option<String>,
 ) -> Option<u32> {
     record_held(ui, state, hold_design(state, design, solved, origin, label))
+}
+
+/// Gives trial `number` the pattern figures a Paths run measured (the Paths lane calls this after
+/// it recorded the trial). The view shows them at the next tick.
+pub(in crate::gui::editor) fn set_pattern(number: u32, pattern: TrialPattern) {
+    let _ = with_hub(|hub| {
+        if hub.list.set_pattern(number, pattern) {
+            // Not an on-demand measurement any more: nothing to go stale.
+            hub.measured.remove(&number);
+        }
+    });
 }

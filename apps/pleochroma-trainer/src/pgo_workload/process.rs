@@ -57,6 +57,11 @@ pub(super) fn invoke(
             if !status.success() {
                 return Err(format!("trainer exited {status}; see {}", log_path.display()).into());
             }
+            // A fast run can write and complete its final recovery within one poll window:
+            // capture once more after the exit so the last iteration is not missed.
+            if let Some(capture) = capture.as_mut() {
+                capture.poll()?;
+            }
             return Ok(started.elapsed().as_secs_f64());
         }
         if let Some(capture) = capture.as_mut() {

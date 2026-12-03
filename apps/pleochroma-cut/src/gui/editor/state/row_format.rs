@@ -42,9 +42,26 @@ pub(in crate::gui::editor) fn wrap_tooltip_text(text: &str, width: usize) -> Str
     out
 }
 
+/// A girdle or table row's value text split into its number and its unit.
+///
+/// For kind 4 or 5 a text that ends in `%` is a share: the result holds the number without
+/// the `%` (trimmed) and `true`. Every other kind or text comes back unchanged with `false`.
+#[must_use]
+pub(in crate::gui::editor) fn split_share(constraint_kind: i32, text: &str) -> (&str, bool) {
+    if matches!(constraint_kind, 4 | 5)
+        && let Some(number) = text.trim_end().strip_suffix('%')
+    {
+        return (number.trim(), true);
+    }
+    (text, false)
+}
+
 /// One plain [`TierRow`] as the Slint `EditorTierItem` the tier table renders --
-/// a field-for-field copy.
+/// a field-for-field copy, except that a share's `%` moves from the value text into
+/// `constraint_share`.
 pub(in crate::gui::editor) fn tier_item_from_row(row: TierRow) -> EditorTierItem {
+    let (number, constraint_share) = split_share(row.constraint_kind, &row.constraint_text);
+    let constraint_text = number.to_owned();
     EditorTierItem {
         index: row.index,
         angle_deg: row.angle_deg.into(),
@@ -53,7 +70,8 @@ pub(in crate::gui::editor) fn tier_item_from_row(row: TierRow) -> EditorTierItem
         indices: row.indices.into(),
         indices_full: row.indices_full.into(),
         constraint_kind: row.constraint_kind,
-        constraint_text: row.constraint_text.into(),
+        constraint_text: constraint_text.into(),
+        constraint_share,
         mast: row.mast.into(),
         mast_mm: row.mast_mm.into(),
         mast_full: row.mast_full.into(),
@@ -260,6 +278,22 @@ mod concave_row_tests {
         let items = tier_items_from_rows(vec![flat, concave]);
         assert_eq!(items[0].code.as_str(), "P1");
         assert_eq!(items[1].code.as_str(), "P3");
+    }
+
+    /// A share's `%` leaves the text and sets the flag, for girdle and table rows only.
+    #[test]
+    fn a_girdle_or_table_share_splits_into_number_and_flag() {
+        assert_eq!(split_share(4, "2%"), ("2", true));
+        assert_eq!(split_share(5, "55 %"), ("55", true));
+        assert_eq!(split_share(4, "0.14"), ("0.14", false));
+        assert_eq!(split_share(3, "2%"), ("2%", false));
+        assert_eq!(split_share(6, ""), ("", false));
+        let mut share_row = row(TierRowKind::Flat, 0, "G1");
+        share_row.constraint_kind = 4;
+        share_row.constraint_text = "2.5%".to_owned();
+        let item = tier_item_from_row(share_row);
+        assert_eq!(item.constraint_text.as_str(), "2.5");
+        assert!(item.constraint_share);
     }
 
     #[test]

@@ -745,6 +745,10 @@ pub fn bind_buffers_sized(
     pipeline: &wgpu::ComputePipeline,
     buffers: &[(u32, &wgpu::Buffer, Option<wgpu::BufferAddress>)],
 ) -> wgpu::BindGroup {
+    debug_assert!(
+        buffers.iter().all(|&(_, _, size)| size != Some(0)),
+        "a zero byte size would bind the whole buffer; callers never bind an empty range"
+    );
     let layout = pipeline.get_bind_group_layout(0);
     let entries: Vec<wgpu::BindGroupEntry<'_>> = buffers
         .iter()

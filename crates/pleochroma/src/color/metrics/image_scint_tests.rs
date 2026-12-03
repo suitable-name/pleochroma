@@ -1,13 +1,16 @@
 use super::*;
 use crate::{
-    color::metrics::{camera_view_basis, evaluate_optical_image},
-    geometry::{cuts::StandardGemCuts, tool::StoneGeometry},
+    color::metrics::{
+        FinishedStone, camera_view_basis, evaluate_gem_optical_metrics, evaluate_optical_image,
+        scintillation::{SCINT_ROCK_DEG, scintillation_yaw_term_for_calibration},
+    },
+    geometry::{cuts::StandardGemCuts, plane::GpuFacetPlane, tool::StoneGeometry},
     optics::{
         materials::GemMaterial,
         raytracer::{Camera, LightingPreset},
     },
 };
-use std::cell::Cell;
+use std::{cell::Cell, f32::consts::FRAC_PI_2};
 
 const POSE: [f32; 3] = [0.6, 0.45, 2.4];
 
@@ -102,90 +105,182 @@ fn scintillation_off_leaves_every_existing_field_unchanged() {
     assert_eq!(pose_only.total.classes, off.total.classes);
 }
 
+/// The camera of the map at `POSE` with the given roll and pan (none for the plain orbit camera).
+fn map_camera(roll: f32, pan: [f32; 2]) -> Camera {
+    let mut camera = Camera::new(POSE[0], POSE[1], POSE[2], 42.0)
+        .with_roll(roll)
+        .with_pan(pan);
+    camera.fov_tan = 0.5;
+    camera
+}
+
 #[test]
-fn offset_poses_are_the_grid_offsets() {
-    let mut request = Camera::new(POSE[0], POSE[1], POSE[2], 42.0);
-    request.fov_tan = 0.5;
-    let cameras = temporal_cameras(POSE, &request);
-    assert_eq!(cameras.len(), SCINT_TEMPORAL_YAW_OFFSETS_DEG.len());
+fn rock_samples_turn_two_axes_by_plus_and_minus_the_amplitude() {
+    assert_eq!(SCINT_ROCK_SAMPLES.len(), usize::from(POSES));
     assert_eq!(
-        SCINT_TEMPORAL_YAW_OFFSETS_DEG[BASE_POSE].to_bits(),
-        0.0f32.to_bits()
+        SCINT_ROCK_SAMPLES.len() % 2,
+        1,
+        "an odd count keeps the variance below 0.25"
     );
-    assert_eq!(usize::from(POSES), cameras.len());
-    for (camera, offset_deg) in cameras.iter().zip(SCINT_TEMPORAL_YAW_OFFSETS_DEG) {
-        let yaw = POSE[0] + offset_deg.to_radians();
-        let expected = Camera::new(yaw, POSE[1], POSE[2], 42.0);
-        assert_eq!(
-            camera.origin.to_array().map(f32::to_bits),
-            expected.origin.to_array().map(f32::to_bits)
-        );
-        assert_eq!(
-            camera.forward.to_array().map(f32::to_bits),
-            expected.forward.to_array().map(f32::to_bits)
-        );
-        assert_eq!(
-            camera.right.to_array().map(f32::to_bits),
-            expected.right.to_array().map(f32::to_bits)
-        );
-        assert_eq!(
-            camera.up.to_array().map(f32::to_bits),
-            expected.up.to_array().map(f32::to_bits)
-        );
-        assert_eq!(
-            camera.fov_tan.to_bits(),
-            0.5f32.to_bits(),
-            "the request's field of view"
-        );
-        // And the grid's own basis for the same yaw points the same way.
-        let (forward, right, up) = camera_view_basis(yaw, POSE[1]);
-        assert!((camera.forward - forward).length() < 1e-5);
-        assert!((camera.right - right).length() < 1e-5);
-        assert!((camera.up - up).length() < 1e-5);
+    let (_, base_deg) = SCINT_ROCK_SAMPLES[BASE_POSE];
+    assert_eq!(
+        base_deg.to_bits(),
+        0.0f32.to_bits(),
+        "the base pose is not turned"
+    );
+    for axis in [RockAxis::Right, RockAxis::Up] {
+        for sign in [-1.0f32, 1.0] {
+            let amplitude = sign * SCINT_ROCK_DEG;
+            let found = SCINT_ROCK_SAMPLES
+                .iter()
+                .filter(|&&(a, deg)| a == axis && deg.to_bits() == amplitude.to_bits())
+                .count();
+            assert_eq!(found, 1, "{axis:?} {amplitude}");
+        }
     }
 }
 
-/// A rolled, panned map camera: the base pose is the camera itself, and every offset pose is
-/// the orbit camera of its yaw with the same roll and pan.
+/// The rock cameras are rigid turns of the map camera about its own right and up axes: the base
+/// pose is the camera itself, the axis a sample turns about stays, and the turn is the
+/// sample's angle. A rolled, panned camera keeps its roll and framing the same way.
 #[test]
-fn offset_poses_keep_the_roll_and_the_pan() {
-    let (roll, pan) = (0.3, [0.25, -0.4]);
-    let request = Camera::new(POSE[0], POSE[1], POSE[2], 42.0)
-        .with_roll(roll)
-        .with_pan(pan);
-    let cameras = temporal_cameras(POSE, &request);
-    let base = &cameras[BASE_POSE];
-    for (got, want) in [
-        (base.origin, request.origin),
-        (base.forward, request.forward),
-        (base.right, request.right),
-        (base.up, request.up),
-    ] {
-        assert_eq!(
-            got.to_array().map(f32::to_bits),
-            want.to_array().map(f32::to_bits)
-        );
+fn rock_cameras_are_rigid_turns_of_the_map_camera() {
+    for request in [map_camera(0.0, [0.0, 0.0]), map_camera(0.3, [0.25, -0.4])] {
+        let cameras = temporal_cameras(&request);
+        assert_eq!(cameras.len(), SCINT_ROCK_SAMPLES.len());
+        let base = &cameras[BASE_POSE];
+        for (got, want) in [
+            (base.origin, request.origin),
+            (base.forward, request.forward),
+            (base.right, request.right),
+            (base.up, request.up),
+        ] {
+            assert_eq!(
+                got.to_array().map(f32::to_bits),
+                want.to_array().map(f32::to_bits)
+            );
+        }
+        for (camera, (axis, deg)) in cameras.iter().zip(SCINT_ROCK_SAMPLES) {
+            let kept = match axis {
+                RockAxis::Right => (camera.right, request.right),
+                RockAxis::Up => (camera.up, request.up),
+            };
+            assert_eq!(
+                kept.0.to_array().map(f32::to_bits),
+                kept.1.to_array().map(f32::to_bits),
+                "the axis of the turn stays: {axis:?} {deg}"
+            );
+            let turned = camera.forward.angle_between(request.forward).to_degrees();
+            assert!(
+                (turned - deg.abs()).abs() < 1e-2,
+                "{axis:?} {deg}: {turned}"
+            );
+            assert!((camera.origin.length() - request.origin.length()).abs() < 1e-4);
+            assert!((camera.forward.length() - 1.0).abs() < 1e-5);
+            assert!(camera.forward.dot(camera.right).abs() < 1e-5);
+            assert!(camera.forward.dot(camera.up).abs() < 1e-5);
+            assert!(camera.right.dot(camera.up).abs() < 1e-5);
+            assert_eq!(
+                camera.fov_tan.to_bits(),
+                0.5f32.to_bits(),
+                "the request's field of view"
+            );
+        }
     }
-    for (camera, offset_deg) in cameras.iter().zip(SCINT_TEMPORAL_YAW_OFFSETS_DEG) {
-        let yaw = POSE[0] + offset_deg.to_radians();
-        let expected = Camera::new(yaw, POSE[1], POSE[2], 42.0)
-            .with_roll(roll)
-            .with_pan(pan);
-        assert!(
-            (camera.origin - expected.origin).length() < 1e-5,
-            "{offset_deg}"
-        );
-        assert!(
-            (camera.forward - expected.forward).length() < 1e-5,
-            "{offset_deg}"
-        );
-        assert!(
-            (camera.right - expected.right).length() < 1e-5,
-            "{offset_deg}"
-        );
-        assert!((camera.up - expected.up).length() < 1e-5, "{offset_deg}");
-        assert_eq!(camera.fov_tan.to_bits(), request.fov_tan.to_bits());
+}
+
+/// The image domain turns the plain orbit camera the way the grid turns its view frame, so pose
+/// `i` of the image is pose `i` of the grid.
+#[test]
+fn rock_cameras_follow_the_grid_frame() {
+    let cameras = temporal_cameras(&map_camera(0.0, [0.0, 0.0]));
+    let (forward, right, up) = camera_view_basis(POSE[0], POSE[1]);
+    for (camera, (axis, deg)) in cameras.iter().zip(SCINT_ROCK_SAMPLES) {
+        let about = match axis {
+            RockAxis::Right => right,
+            RockAxis::Up => up,
+        };
+        let angle = deg.to_radians();
+        let expected = [
+            rotated_about(forward, about, angle),
+            rotated_about(right, about, angle),
+            rotated_about(up, about, angle),
+        ];
+        for (got, want) in [camera.forward, camera.right, camera.up]
+            .into_iter()
+            .zip(expected)
+        {
+            assert!((got - want).length() < 1e-5, "{axis:?} {deg}");
+        }
     }
+}
+
+/// A flat slab seen from above, as outward-facing planes.
+fn slab() -> Vec<GpuFacetPlane> {
+    vec![
+        GpuFacetPlane::new(Vec3::X, -1.0),
+        GpuFacetPlane::new(Vec3::NEG_X, -1.0),
+        GpuFacetPlane::new(Vec3::Y, -0.15),
+        GpuFacetPlane::new(Vec3::NEG_Y, -0.15),
+        GpuFacetPlane::new(Vec3::Z, -1.0),
+        GpuFacetPlane::new(Vec3::NEG_Z, -1.0),
+    ]
+}
+
+/// The grid figure `scintillation_pct` of `planes` in diamond, table up, under `LightTent`.
+fn grid_figure(planes: &[GpuFacetPlane]) -> f32 {
+    evaluate_gem_optical_metrics(
+        planes,
+        &GemMaterial::diamond(),
+        0.0,
+        FRAC_PI_2,
+        LightingPreset::LightTent.studio(1.0, 0.85, 0.95),
+    )
+    .scintillation_pct
+}
+
+#[test]
+fn a_faceted_stone_scores_above_a_flat_slab() {
+    let faceted = grid_figure(&StandardGemCuts::standard_round_brilliant());
+    let flat = grid_figure(&slab());
+    assert!((0.0..=100.0).contains(&faceted), "{faceted}");
+    assert!((0.0..=100.0).contains(&flat), "{flat}");
+    assert!(faceted > flat, "faceted {faceted} against slab {flat}");
+}
+
+#[test]
+fn the_grid_figure_is_deterministic() {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    assert_eq!(
+        grid_figure(&planes).to_bits(),
+        grid_figure(&planes).to_bits()
+    );
+}
+
+/// The calibration entry keeps the spatial term and the weights, so it is a figure of the same
+/// kind: in range, deterministic, the placeholder without planes, and equal to the rock figure
+/// where nothing flickers at all (a slab has no temporal term in either direction).
+#[test]
+fn the_yaw_calibration_entry_is_a_figure_of_the_same_kind() {
+    let environment = LightingPreset::LightTent.studio(1.0, 0.85, 0.95);
+    let material = GemMaterial::diamond();
+    let yaw_figure = |planes: &[GpuFacetPlane]| {
+        scintillation_yaw_term_for_calibration(
+            FinishedStone::polished(StoneGeometry::planes_only(planes)),
+            &material,
+            0.0,
+            FRAC_PI_2,
+            environment,
+        )
+    };
+    let faceted = StandardGemCuts::standard_round_brilliant();
+    let value = yaw_figure(&faceted);
+    assert!((0.0..=100.0).contains(&value), "{value}");
+    assert_eq!(value.to_bits(), yaw_figure(&faceted).to_bits());
+    let flat = slab();
+    assert!((yaw_figure(&flat) - grid_figure(&flat)).abs() < 1e-3);
+    let none: [GpuFacetPlane; 0] = [];
+    assert_eq!(yaw_figure(&none).to_bits(), grid_figure(&none).to_bits());
 }
 
 #[test]
@@ -211,7 +306,7 @@ fn temporal_variance_is_bernoulli_and_capped() {
         computed > 50,
         "the stone must cover part of the frame: {computed}"
     );
-    assert!(flickering > 0, "some pixel must flip within +/-3 degrees");
+    assert!(flickering > 0, "some pixel must flip within the rock");
     assert!(image.temporal_variance(image.pixels.len()).is_none());
 }
 
@@ -337,4 +432,42 @@ fn cancellation_inside_the_offset_loop() {
     );
     count.set(0);
     assert!(evaluate(false, false, None, cancel_late).is_ok());
+}
+
+/// A one-pixel image with the given temporal counts.
+fn counts(modes: u8, poses: u8, returned: u8, both: u8) -> OpticalImage {
+    OpticalImage {
+        width: 1,
+        height: 1,
+        samples: 1,
+        fire_computed: false,
+        scint_computed: true,
+        origin: [0, 0],
+        pixels: vec![OpticalPixel {
+            hits: 1,
+            modes,
+            scint_poses: poses,
+            scint_returned: returned,
+            scint_both: both,
+            ..OpticalPixel::default()
+        }],
+        total: OpticalPixel::default(),
+    }
+}
+
+#[test]
+fn a_steadily_returned_eigenmode_is_not_flicker() {
+    let variance = |modes, poses, returned, both| {
+        counts(modes, poses, returned, both)
+            .temporal_variance(0)
+            .expect("the term is computed")
+    };
+    // Isotropic: the Bernoulli variance of 2 returns in 5 poses.
+    assert!((variance(0, 5, 2, 0) - 0.24).abs() < 1e-6);
+    // Anisotropic, one eigenmode returned at every pose: a steady half, no flicker.
+    assert!(variance(2, 10, 5, 0).abs() < 1e-6);
+    // Both eigenmodes returned together at 2 of 5 poses: the isotropic flicker.
+    assert!((variance(2, 10, 4, 2) - 0.24).abs() < 1e-6);
+    // One eigenmode steady, the other at 2 of 5 poses: the weights 1, 1, 0.5, 0.5, 0.5.
+    assert!((variance(2, 10, 7, 2) - 0.06).abs() < 1e-6);
 }

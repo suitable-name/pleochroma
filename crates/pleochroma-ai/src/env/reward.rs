@@ -76,8 +76,8 @@ pub struct RewardConfig {
     /// than the current stone: the loss `L = -Δ * score_improvement_scale` contributes
     /// `-worse_clip * tanh(L / worse_clip)`, so it is close to linear for small losses and
     /// never exceeds `worse_clip` (a 1-point loss -0.924, a 15-point loss -2.0 at the default
-    /// `2.0`). A value that is not finite and positive switches the soft bound off (the loss
-    /// stays linear). Gains are never bounded here.
+    /// `2.0`). A value of `0` or below switches the soft bound off (the loss stays linear).
+    /// A non-finite value is refused by validation, so it cannot reach the reward code.
     #[serde(default = "default_worse_clip")]
     pub worse_clip: f32,
 }

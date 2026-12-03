@@ -57,6 +57,7 @@ fn blank_point() -> IterationMetricPoint {
 fn the_imitation_status_line_names_loss_cosine_and_labels() {
     let mut point = blank_point();
     point.imitation_loss = 0.123;
+    point.zero_loss = 0.987;
     point.update_of_iteration = Some(39);
     point.train_cosine = Some(0.71);
     point.labels_this_round = 1024;
@@ -69,7 +70,7 @@ fn the_imitation_status_line_names_loss_cosine_and_labels() {
         line.starts_with("Iter #40: step reward +1.500, 120 steps/s"),
         "{line}"
     );
-    assert!(line.contains("loss 0.123"), "{line}");
+    assert!(line.contains("loss 0.123 (zero 0.987)"), "{line}");
     assert!(line.contains("cosine +0.71"), "{line}");
     assert!(line.contains("1024 labels this round"), "{line}");
     assert!(
@@ -91,14 +92,17 @@ fn the_first_imitation_iteration_shows_no_loss_yet() {
     let mut point = blank_point();
     point.labelled_samples = 512;
     let line = status_line(0, 0.0, 10.0, &point, true);
-    assert!(line.contains("loss -,"), "{line}");
+    assert!(line.contains("loss - (zero -),"), "{line}");
     // No update yet: the aggregate is counted, the per-component support is still zero.
     assert!(
         line.contains("512 in the aggregate; support 0/0/0/0/0/0/0"),
         "{line}"
     );
     point.update_secs = 2.0;
-    assert!(status_line(1, 0.0, 10.0, &point, true).contains("loss 0.000,"));
+    assert!(
+        status_line(1, 0.0, 10.0, &point, true).contains("loss 0.000 (zero 0.000),"),
+        "{line}"
+    );
 }
 
 #[test]

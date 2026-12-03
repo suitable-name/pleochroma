@@ -290,6 +290,27 @@ fn pick_corners_of_a_missing_tier_is_none() {
     assert_eq!(design.pick_corners(&solved[..3], LOWER_GIRDLE), None);
 }
 
+/// The corners of every tier in one walk are the corners each tier has on its own.
+#[test]
+fn pick_corners_by_tier_gives_each_tier_its_own_corners() {
+    let design = brilliant();
+    let solved = design.solve().expect("every tier is pinned");
+    let all = design
+        .pick_corners_by_tier(&solved)
+        .expect("the stone closes");
+    assert_eq!(all.len(), design.tiers.len());
+    for (tier, corners) in all.iter().enumerate() {
+        assert_eq!(
+            design.pick_corners(&solved, tier).as_ref(),
+            Some(corners),
+            "tier {tier}"
+        );
+    }
+    assert_eq!(all[GIRDLE], [] as [PickCorner; 0]);
+    assert_ne!(all[LOWER_GIRDLE], [] as [PickCorner; 0]);
+    assert_eq!(design.pick_corners_by_tier(&solved[..3]), None);
+}
+
 /// A corner with an unnamed tier is offered but cannot be picked.
 #[test]
 fn a_corner_with_an_unnamed_tier_cannot_be_picked() {

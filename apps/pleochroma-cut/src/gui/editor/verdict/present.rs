@@ -4,7 +4,7 @@
 //! `push_*` functions write the model. Nothing here decides anything: the words, the levels
 //! and the fixes all come from `pleochroma_editor::verdict`.
 
-use crate::{MainWindow, VerdictModel, VerdictReasonData};
+use crate::{GuideModel, MainWindow, VerdictModel, VerdictReasonData};
 use pleochroma_editor::verdict::{FixAction, VanishNotice, Verdict};
 use slint::{ComponentHandle, ModelRc, VecModel};
 
@@ -47,6 +47,17 @@ pub(super) fn rows_of(verdict: &Verdict) -> Vec<ReasonRow> {
                 .to_string(),
         })
         .collect()
+}
+
+/// The verdict as the cutter may see it: while a guide step locks the Advanced group the pattern note
+/// shows without its "Explore Paths" button, so no fix is offered or stored for it.
+#[must_use]
+pub(super) fn locked_by_guide(ui: &MainWindow, verdict: Verdict) -> Verdict {
+    if ui.global::<GuideModel>().invoke_allows_advanced() {
+        verdict
+    } else {
+        verdict.without_pattern_action()
+    }
 }
 
 /// Shows `verdict`: the badge, the sentence and the reasons. Clears the out-of-date mark.

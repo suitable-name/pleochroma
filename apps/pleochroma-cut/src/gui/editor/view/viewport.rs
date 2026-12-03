@@ -20,7 +20,9 @@ use crate::{
     gui::{
         editor::auto_solve,
         render::{
-            camera_lighting::{contained_request_size, device_pixels, view_mode_index},
+            camera_lighting::{
+                contained_request_size, device_pixels, publish_caption_inset, view_mode_index,
+            },
             fit_view::{self, auto_frame_distance},
             pose_camera::solid_camera,
         },
@@ -165,11 +167,12 @@ fn refresh_viewport(
         ctx.claim_active_frosted(frosted_for_claim);
         ctx.claim_active_surfaces(surfaces_for_claim);
         // Re-checked under the lock: the cutter may have zoomed while the stone was measured.
-        if let Some(distance) = framing
+        if let Some(framing) = framing
             && fit_view::is_unzoomed(ctx.distance)
         {
-            ctx.distance = distance;
-            fit_view::note_auto_framed(distance);
+            ctx.distance = framing.distance;
+            ctx.frame_shift = framing.shift;
+            fit_view::note_auto_framed(framing.distance);
         }
         if wholesale {
             // Framed here: the background solve's first result must not frame again.
@@ -191,6 +194,7 @@ fn refresh_viewport(
     // `camera_lighting::resubmit_at_current_pose` does for camera drags and view-mode
     // switches (see `contained_request_size`).
     let size = planned_frame_size(ui, view_mode, (ctx.width, ctx.height));
+    publish_caption_inset(ui, preview_state);
     // The camera the Solid raster draws with: a Stone Pose turns it (`pose_camera`).
     preview_state.request_redraw_geometry(stone, solid_camera(&ctx), size, view_mode, design_gear);
     drop(ctx);

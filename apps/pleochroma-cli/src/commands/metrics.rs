@@ -38,6 +38,12 @@
 //! it (`pleochroma_editor::view_model::girdle_reading::GirdleReading`, its thinnest end), and is
 //! empty without a girdle line. It is the first of the appended CSV columns
 //! ([`APPENDED_CSV_KEYS`]), which follow every older column, so the older columns keep their place.
+//!
+//! With `--pattern` the report adds the pattern figures by region, the dark pocket, the windowing
+//! at small tilts and both terms of Scintillation side by side (the `pattern_report` module). They
+//! are separate from the figures above: the text prints them in their own block, the JSON adds
+//! them to `figures` (keys sorted), and the CSV appends them after the appended columns and before
+//! `tilt_range_deg`.
 
 use super::{deliver, key_values, list_block, open};
 use crate::{
@@ -578,6 +584,8 @@ struct Built {
     aset_grid: Option<AsetSpotGrid>,
     /// The traced range of refractive indices, when it was asked for (`--ri-range`).
     ri_range: Option<RiRange>,
+    /// The figures of `--pattern`, empty without the flag.
+    pattern: Vec<Figure>,
     notes: Vec<String>,
 }
 
@@ -608,6 +616,17 @@ fn build(loaded: &Loaded, catalogue: &Catalogue, args: &MetricsArgs) -> Result<B
     } else {
         None
     };
+    let pattern = if args.pattern {
+        pattern_report::measure(
+            &loaded.design,
+            solved,
+            &scoring,
+            args.lighting,
+            measured.table_up.scintillation_pct,
+        )?
+    } else {
+        Vec::new()
+    };
     let mut notes = loaded.notes.clone();
     notes.extend(scoring.note.clone());
     Ok(Built {
@@ -620,6 +639,7 @@ fn build(loaded: &Loaded, catalogue: &Catalogue, args: &MetricsArgs) -> Result<B
         tilt_range_deg: args.tilt_range_deg.filter(|_| args.tilt),
         aset_grid: measured.aset_grid,
         ri_range,
+        pattern,
         notes,
     })
 }
@@ -712,6 +732,10 @@ fn text_report(built: &Built) -> String {
     ]);
     text.push('\n');
     text.push_str(&figure_lines(&built.figures));
+    if !built.pattern.is_empty() {
+        text.push('\n');
+        text.push_str(&figure_lines(&built.pattern));
+    }
     if let Some(range) = &built.ri_range {
         text.push('\n');
         text.push_str(&ri_report::text(range));
@@ -730,7 +754,7 @@ fn text_report(built: &Built) -> String {
 /// The JSON report.
 fn json_report(built: &Built) -> String {
     let mut figures = Map::new();
-    for figure in &built.figures {
+    for figure in built.figures.iter().chain(&built.pattern) {
         figures.insert(figure.key.to_string(), figure.json());
     }
     let mut report = json!({
@@ -752,8 +776,9 @@ fn json_report(built: &Built) -> String {
 }
 
 /// The CSV report: a header line and one row. A figure the stone has no value for is left
-/// empty. The figures of [`APPENDED_CSV_KEYS`] come last, after every older column. Notes are
-/// not part of it (they go to standard error). `tilt_range_deg` is the last column, and only when
+/// empty. The figures of [`APPENDED_CSV_KEYS`] come after every older column, and the figures of
+/// `--pattern` after those. Notes are not part of it (they go to standard error).
+/// `tilt_range_deg` is the last column, and only when
 /// `--tilt-range` was given. With `--ri-range` the CSV is the table of the
 /// traced range instead ([`ri_report::csv`]).
 fn csv_report(built: &Built) -> String {
@@ -777,7 +802,7 @@ fn csv_report(built: &Built) -> String {
     let appended = APPENDED_CSV_KEYS
         .iter()
         .filter_map(|key| built.figures.iter().find(|figure| figure.key == *key));
-    for figure in older.chain(appended) {
+    for figure in older.chain(appended).chain(&built.pattern) {
         header.push(figure.key.to_string());
         row.push(figure.csv());
     }
@@ -790,6 +815,8 @@ fn csv_report(built: &Built) -> String {
     text.push_str(&csv_line(&row));
     text
 }
+
+mod pattern_report;
 
 mod ri_report;
 
@@ -844,6 +871,7 @@ mod tests {
             tilt_range_deg: None,
             aset_grid: false,
             ri_range: false,
+            pattern: false,
             format,
             lighting: CANONICAL_LIGHTING_PRESET,
             out: None,
@@ -1450,6 +1478,181 @@ mod tests {
             "{}",
             odd.stderr
         );
+    }
+
+    #[test]
+    fn without_the_pattern_flag_the_report_has_no_pattern_figures() {
+        let built = built(false);
+        assert!(built.pattern.is_empty());
+        let text = text_report(&built);
+        assert!(!text.contains("Pattern, "), "{text}");
+        assert!(!csv_report(&built).contains("pattern_"));
+        assert!(!json_report(&built).contains("pattern_"));
+    }
+
+    fn pattern_args(format: ReportFormat) -> MetricsArgs {
+        MetricsArgs {
+            pattern: true,
+            ..args(false, format)
+        }
+    }
+
+    fn built_with_pattern(format: ReportFormat) -> Built {
+        let mut design = testing::template();
+        design.meta.headers = vec!["Round".to_string()];
+        let loaded = Loaded::in_memory(design, "round.psdd");
+        build(&loaded, &Catalogue::default(), &pattern_args(format)).expect("measures")
+    }
+
+    #[test]
+    fn the_pattern_flag_adds_the_regions_the_dark_pocket_and_both_scintillation_terms() {
+        let built = built_with_pattern(ReportFormat::Text);
+        let text = text_report(&built);
+        for heading in [
+            "\nPattern, center:\n",
+            "\nPattern, mid ring:\n",
+            "\nPattern, rim:\n",
+            "\nPattern, whole face:\n",
+            "\nPattern, face-wide:\n",
+            "\nSecond grid, shifted by half a cell (calibration): whole face:\n",
+            "\nScintillation, rock and yaw terms (calibration):\n",
+        ] {
+            assert!(text.contains(heading), "{heading} in {text}");
+        }
+        for key in [
+            "pattern_center_lit_pct",
+            "pattern_face_static_pct",
+            "pattern_dark_pocket_pct",
+            "pattern_grid2_center_lit_pct",
+            "pattern_grid2_face_lit_pct",
+            "pattern_window_tilt_10_pct",
+            "pattern_model_version",
+            pattern_report::SCINTILLATION_ROCK_KEY,
+            pattern_report::SCINTILLATION_YAW_KEY,
+        ] {
+            assert!(
+                built.pattern.iter().any(|figure| figure.key == key),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            figure(&built, "table_up_scintillation_pct").value_text(),
+            built
+                .pattern
+                .iter()
+                .find(|figure| figure.key == pattern_report::SCINTILLATION_ROCK_KEY)
+                .expect("the rock column")
+                .value_text(),
+            "the rock column is the figure the command already prints"
+        );
+        let lit: f64 = built
+            .pattern
+            .iter()
+            .find(|figure| figure.key == "pattern_face_lit_pct")
+            .expect("the face figure")
+            .value_text()
+            .parse()
+            .expect("a number");
+        assert!((0.0..=100.0).contains(&lit), "{lit}");
+    }
+
+    #[test]
+    fn the_pattern_columns_follow_the_appended_ones_in_the_csv_and_the_json_keys_are_sorted() {
+        let text = csv_report(&built_with_pattern(ReportFormat::Csv));
+        let header: Vec<&str> = text.lines().next().expect("a header").split(',').collect();
+        let row_width = text.lines().nth(1).expect("a row").split(',').count();
+        assert_eq!(header.len(), row_width, "{text}");
+        let position = |key: &str| header.iter().position(|column| *column == key);
+        let last_appended = position(APPENDED_CSV_KEYS[APPENDED_CSV_KEYS.len() - 1]);
+        let first_pattern = position(pattern_report::SCINTILLATION_ROCK_KEY);
+        assert_eq!(first_pattern, last_appended.map(|at| at + 1), "{text}");
+        assert_eq!(
+            position(pattern_report::SCINTILLATION_YAW_KEY),
+            first_pattern.map(|at| at + 1),
+            "{text}"
+        );
+        let json = json_report(&built_with_pattern(ReportFormat::Json));
+        let value: Value = serde_json::from_str(&json).expect("valid JSON");
+        let keys: Vec<&String> = value["figures"]
+            .as_object()
+            .expect("figures")
+            .keys()
+            .collect();
+        assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "{json}");
+        assert!(value["figures"]["pattern_center_lit_pct"].is_number());
+    }
+
+    #[test]
+    fn end_to_end_the_pattern_flag_prints_the_figures_in_text_json_and_csv() {
+        let input = testing::write_design("metrics-e2e-pattern.psdd", &testing::template());
+        let json = testing::run(&["metrics", &input, "--ri", "1.76", "--pattern", "--json"]);
+        assert_eq!(json.exit, EXIT_OK, "{}", json.stderr);
+        let value: Value = serde_json::from_str(&json.stdout).expect("valid JSON");
+        assert!(value["figures"]["pattern_rim_edge_pct"].is_number());
+        for key in ["pattern_face_lit_pct", "pattern_grid2_face_lit_pct"] {
+            let lit = value["figures"][key].as_f64().expect("a number");
+            assert!((0.0..=100.0).contains(&lit), "{key} = {lit}");
+        }
+        assert!(value["figures"]["pattern_grid2_rim_edge_pct"].is_number());
+        assert!(
+            value["figures"]
+                .get("pattern_grid2_dark_pocket_pct")
+                .is_none()
+        );
+        assert!(value["figures"][pattern_report::SCINTILLATION_YAW_KEY].is_number());
+        let csv = testing::run(&["metrics", &input, "--ri", "1.76", "--pattern", "--csv"]);
+        assert_eq!(csv.exit, EXIT_OK, "{}", csv.stderr);
+        assert_eq!(csv.stdout.lines().count(), 2);
+        let text = testing::run(&["metrics", &input, "--ri", "1.76", "--pattern"]);
+        assert_eq!(text.exit, EXIT_OK, "{}", text.stderr);
+        assert!(
+            text.stdout.contains("\nPattern, center:\n  Bright"),
+            "{}",
+            text.stdout
+        );
+    }
+
+    #[test]
+    fn end_to_end_the_region_lightness_is_traced_for_a_colored_stone_only() {
+        let input = testing::write_design("metrics-e2e-lightness.psdd", &testing::template());
+        let keys = [
+            "pattern_center_lightness",
+            "pattern_mid_lightness",
+            "pattern_rim_lightness",
+        ];
+        let colored = testing::run(&[
+            "metrics",
+            &input,
+            "--material",
+            "Ruby",
+            "--pattern",
+            "--json",
+        ]);
+        assert_eq!(colored.exit, EXIT_OK, "{}", colored.stderr);
+        let value: Value = serde_json::from_str(&colored.stdout).expect("valid JSON");
+        for key in keys {
+            let tone = value["figures"][key].as_f64().expect("a number");
+            assert!((0.0..=100.0).contains(&tone), "{key} = {tone}");
+        }
+        let plain = testing::run(&["metrics", &input, "--ri", "1.76", "--pattern", "--json"]);
+        assert_eq!(plain.exit, EXIT_OK, "{}", plain.stderr);
+        let value: Value = serde_json::from_str(&plain.stdout).expect("valid JSON");
+        for key in keys {
+            assert!(value["figures"][key].is_null(), "{key}");
+        }
+        let csv = testing::run(&["metrics", &input, "--ri", "1.76", "--pattern", "--csv"]);
+        let header: Vec<&str> = csv
+            .stdout
+            .lines()
+            .next()
+            .expect("a header")
+            .split(',')
+            .collect();
+        let pocket = header
+            .iter()
+            .position(|column| *column == "pattern_dark_pocket_pct");
+        let center = header.iter().position(|column| *column == keys[0]);
+        assert_eq!(center, pocket.map(|at| at + 1), "{}", csv.stdout);
     }
 
     #[test]

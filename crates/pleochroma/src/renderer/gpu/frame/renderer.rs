@@ -434,16 +434,16 @@ impl GpuFrameRenderer {
     ///
     /// A staging buffer `compute::finish_map_read_into` failed to finish reading (a
     /// poll timeout, a `recv_timeout` failure, or a `get_mapped_range` error -- see that
-    /// function's `# Errors`) is left in wgpu's `Waiting`/`Active` map state forever:
-    /// calling `unmap()` on it from here would itself error (a buffer's map state only
-    /// clears via ITS OWN pending callback resolving, not an unrelated call site), and
-    /// the next `dispatch_chunk` that reuses the same slot would submit a write into a
-    /// still-mapped buffer, which panics with the exact
+    /// function's `# Errors`) is left in wgpu's `Waiting`/`Active` map state, because that
+    /// function does not unmap on failure. `Buffer::unmap` is legal in both states in
+    /// wgpu-core 30: on a `Waiting` buffer it aborts the pending map (the callback gets
+    /// `MapAborted`) and on an `Active` one it unmaps; only an `Idle` buffer is an error
+    /// (`NotMapped`). The next `dispatch_chunk` that reused the slot while it is still
+    /// mapped would submit a write into a mapped buffer, which panics with the exact
     /// `"transport out xyz staging (persistent)" ... still mapped` text wgpu produces
-    /// for a buffer still mapped when reused. Dropping the buffer instead is legal in
-    /// wgpu 30 even mid-map (the
-    /// pending callback is simply never delivered) and immediately releases the GPU
-    /// allocation.
+    /// for a buffer still mapped when reused. This renderer drops the slots instead of
+    /// unmapping them: dropping is legal in wgpu 30 even mid-map (the pending callback
+    /// is never delivered) and immediately releases the GPU allocation.
     ///
     /// Never rebuilds the dropped slots: `self.poisoned = true` here is permanent for
     /// this renderer (no method ever clears it) exactly because a renderer this was

@@ -39,12 +39,13 @@ const BOUNDING_MARGIN: f32 = 1.01;
 const FALLBACK_HALF_WIDTH: f32 = 1.0;
 
 thread_local! {
-    /// The last design measured on this thread, as `(hash_planes, extent)`.
+    /// The last design measured on this thread, as `(hash_planes, plane count, extent)`.
     ///
     /// Measuring enumerates every plane triple, far more expensive than one evaluation,
     /// while a sweep evaluates the same design hundreds of times in a row. The extent
-    /// is a pure function of the planes, so reusing it changes no result.
-    static LAST_MEASURED: Cell<Option<(u64, StoneExtent)>> = const { Cell::new(None) };
+    /// is a pure function of the planes, so reusing it changes no result. The plane count
+    /// corroborates the hash.
+    static LAST_MEASURED: Cell<Option<(u64, usize, StoneExtent)>> = const { Cell::new(None) };
 }
 
 /// What the fan needs to know of a stone, in model units.
@@ -67,8 +68,8 @@ fn stone_extent(planes: &[GpuFacetPlane]) -> StoneExtent {
     let key = hash_planes(planes);
     let cached = LAST_MEASURED
         .with(Cell::get)
-        .filter(|&(hash, _)| hash == key);
-    if let Some((_, extent)) = cached {
+        .filter(|&(hash, count, _)| hash == key && count == planes.len());
+    if let Some((_, _, extent)) = cached {
         return extent;
     }
     let converted: Vec<(DVec3, f64)> = planes
@@ -96,7 +97,7 @@ fn stone_extent(planes: &[GpuFacetPlane]) -> StoneExtent {
                 radius: vertices.iter().map(|v| v.length()).fold(0.0, f64::max) as f32,
             },
         );
-    LAST_MEASURED.with(|slot| slot.set(Some((key, extent))));
+    LAST_MEASURED.with(|slot| slot.set(Some((key, planes.len(), extent))));
     extent
 }
 

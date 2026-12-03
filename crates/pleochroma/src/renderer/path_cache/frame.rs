@@ -164,6 +164,11 @@ impl<'s, 'a> PathCacheFrame<'s, 'a> {
 
     /// The cache of a tile, built on first use; `None` for an index past the last tile, and for a
     /// tile that is not built yet when the built tiles already exceed the byte limit.
+    ///
+    /// The byte limit is soft: a tile's size is known only after it is built, so the check cannot
+    /// reserve bytes. Every thread that passes the check before another thread's tile is counted
+    /// builds one more, and the held bytes exceed the limit by at most one tile per concurrent
+    /// caller.
     #[must_use]
     pub fn tile(&self, index: u32) -> Option<&TileCache> {
         let slot = self.tiles.get(index as usize)?;

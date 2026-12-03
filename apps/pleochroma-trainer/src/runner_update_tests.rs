@@ -224,6 +224,12 @@ fn synchronized_metrics_show_pending_update_then_iteration_reports_it_once() {
     };
     runner.stats.last_imitation = Some(pleochroma_ai::training::ImitationMetrics {
         loss: -2.0,
+        sens_mse: 1.5,
+        zero_loss: 0.75,
+        zero_sens: 0.5,
+        zero_action: 0.125,
+        zero_gain: 0.125,
+        component_support: [3, 2, 3, 3, 0, 0, 0],
         ..Default::default()
     });
     runner.sync_update().unwrap();
@@ -248,6 +254,10 @@ fn synchronized_metrics_show_pending_update_then_iteration_reports_it_once() {
     assert_eq!(point.imitation_loss, imitation.loss);
     assert_eq!(point.sens_mse, imitation.sens_mse);
     assert_eq!(point.component_support, imitation.component_support);
+    assert_eq!(point.zero_loss, imitation.zero_loss);
+    assert_eq!(point.zero_sens, imitation.zero_sens);
+    assert_eq!(point.zero_action, imitation.zero_action);
+    assert_eq!(point.zero_gain, imitation.zero_gain);
     assert_eq!(point.update_secs, installed.secs);
     assert_eq!(point.weight_export_ms, installed.export_secs * 1_000.0);
     assert_eq!(point.packing_ms, imitation.packing_ms);

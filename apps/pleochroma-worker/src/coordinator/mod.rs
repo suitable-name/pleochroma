@@ -21,6 +21,7 @@ mod listener;
 #[cfg(feature = "adaptive-sampling")]
 mod live_pass;
 mod liveness;
+mod pattern_score;
 mod registry;
 mod ri_range;
 #[cfg(test)]
@@ -38,6 +39,7 @@ pub use lanes::{JobLanes, JoinedWorkerLane, LaneNeed, LaneTimeouts, OwnLane};
 pub use listener::{WorkerListener, WorkerListenerConfig, spawn_worker_listener};
 #[cfg(feature = "adaptive-sampling")]
 pub use live_pass::serve_live_pass;
+pub use pattern_score::serve_pattern_score;
 pub use registry::{
     Capacity, LivenessConfig, Registry, WorkerConn, WorkerEvent, WorkerHandle, WorkerInfo,
 };

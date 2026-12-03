@@ -279,8 +279,8 @@ pub fn parse_index_list(indices: &str, gear_teeth_abs: u32) -> Result<Vec<f64>, 
 /// - `0` -- [`MeetConstraint::MeetExisting`] (`constraint_text` ignored).
 /// - `1` -- [`MeetConstraint::MeetNamed`], `constraint_text` a comma-separated name list.
 /// - `2` -- [`MeetConstraint::ScaleReference`], `constraint_text` a single real number.
-/// - `3`/`4`/`5` -- an authored `TierTarget` (depth, girdle thickness, table width; see
-///   [`parse_tier_target`]). The returned constraint is a `ScaleReference(0.0)` placeholder:
+/// - `3`/`4`/`5`/`6` -- an authored `TierTarget` (depth, girdle thickness, table width, center
+///   point; see [`parse_tier_target`]; `6` ignores `constraint_text`). The returned constraint is a `ScaleReference(0.0)` placeholder:
 ///   `Design::resolved_meet_tier_inputs` overwrites it with the resolved mast before
 ///   solving, and this function has no `Design` to resolve it against. The caller calls
 ///   [`parse_tier_target`] with the same fields to get the `TierTarget`.
@@ -364,14 +364,15 @@ pub fn parse_tier_form(form: TierFormFields<'_>) -> Result<ConstraintTier, Strin
             }
             MeetConstraint::ScaleReference(value)
         }
-        // 3-5: an authored `TierTarget` ("cut to depth"/"girdle thickness"/
-        // "table width") -- see this function's own doc comment and
+        // 3-6: an authored `TierTarget` ("cut to depth"/"girdle thickness"/
+        // "table width"/"center point") -- see this function's own doc comment and
         // `parse_tier_target` below. The tier's own `constraint` is a
         // `ScaleReference` placeholder that `Design::resolved_meet_tier_inputs`
         // always overwrites before solving; the real millimetre value is
         // validated and returned separately, by `parse_tier_target`, since this
         // function only ever returns a `ConstraintTier`.
-        3..=5 => MeetConstraint::ScaleReference(0.0),
+        // 6 (center point) takes no number and is placed the same way.
+        3..=6 => MeetConstraint::ScaleReference(0.0),
         other => return Err(format!("Unknown constraint kind {other}.")),
     };
 
@@ -425,16 +426,18 @@ pub fn parse_tier_form_with_relation(
 }
 
 /// Parses the tier form's Meets combo into a [`TierTarget`] when `constraint_kind` names
-/// one of the three target kinds.
+/// one of the four target kinds.
 ///
 /// `3` [`TierTarget::DepthMm`], `4` [`TierTarget::GirdleThicknessMm`], `5`
-/// [`TierTarget::TableWidthMm`] -- the counterpart to [`parse_tier_form`]'s own
-/// `0`/`1`/`2` handling for a plain [`MeetConstraint`].
+/// [`TierTarget::TableWidthMm`], `6` [`TierTarget::CenterPoint`] -- the counterpart to
+/// [`parse_tier_form`]'s own `0`/`1`/`2` handling for a plain [`MeetConstraint`].
 ///
 /// `constraint_text` is the SAME single numeric field
 /// [`parse_tier_form`] reads for kind `2` (`ScaleReference`); here it is
-/// always a millimetre figure, matching the unit every [`TierTarget`] variant
-/// itself declares.
+/// a millimetre figure, or, for kinds `4` and `5`, a share of the stone's width
+/// when it ends with `%` (`2%` gives [`TierTarget::GirdleThicknessRatio`] with the ratio `0.02`;
+/// spaces before the `%` are fine). Kind `6` ignores the text, and kind `3` with a
+/// `%` is an error.
 ///
 /// `Ok(None)` for every other kind (`0`/`1`/`2`, or anything
 /// [`parse_tier_form`] would itself reject) -- "no target," not an error, so a
@@ -458,27 +461,45 @@ pub fn parse_tier_target(
     constraint_kind: i32,
     constraint_text: &str,
 ) -> Result<Option<TierTarget>, String> {
-    let (label, build): (&str, fn(f64) -> TierTarget) = match constraint_kind {
-        3 => ("Depth", TierTarget::DepthMm as fn(f64) -> TierTarget),
+    // (label, millimeter builder, share builder); a depth has no share.
+    type Builder = fn(f64) -> TierTarget;
+    let (label, millimeters, share): (&str, Builder, Option<Builder>) = match constraint_kind {
+        3 => ("Depth", TierTarget::DepthMm as Builder, None),
         4 => (
             "Girdle thickness",
-            TierTarget::GirdleThicknessMm as fn(f64) -> TierTarget,
+            TierTarget::GirdleThicknessMm as Builder,
+            Some(TierTarget::GirdleThicknessRatio as Builder),
         ),
         5 => (
             "Table width",
-            TierTarget::TableWidthMm as fn(f64) -> TierTarget,
+            TierTarget::TableWidthMm as Builder,
+            Some(TierTarget::TableWidthRatio as Builder),
         ),
+        6 => return Ok(Some(TierTarget::CenterPoint)),
         _ => return Ok(None),
     };
     let text = constraint_text.trim();
-    let value = eval_number(text, None).map_err(|error| error.message(label, text))?;
+    let (number_text, is_share) = text
+        .strip_suffix('%')
+        .map_or((text, false), |rest| (rest.trim_end(), true));
+    if is_share && share.is_none() {
+        return Err(format!(
+            "{label} is typed in millimeters, not in percent: remove the %."
+        ));
+    }
+    let value = eval_number(number_text, None)
+        .map_err(|error| error.message(label, number_text))?
+        / if is_share { 100.0 } else { 1.0 };
     if !value.is_finite() {
         return Err(format!("{label} must be a finite number."));
     }
     if value <= 0.0 {
         return Err(format!("{label} must be a positive number."));
     }
-    Ok(Some(build(value)))
+    Ok(Some(match share {
+        Some(build) if is_share => build(value),
+        _ => millimeters(value),
+    }))
 }
 
 /// Classifies a [`parse_tier_form`] (or `Edit`-apply) error message by tier-form field.
@@ -507,7 +528,7 @@ pub fn tier_form_error_field(message: &str) -> &'static str {
         || message.starts_with("Scale reference")
         || message.starts_with("No facet named")
         || message.starts_with("Unknown constraint kind")
-        // `parse_tier_target`'s own three target labels -- same "constraint" bucket
+        // `parse_tier_target`'s own target labels (a `%` error starts with its label) -- same "constraint" bucket
         // as `Scale reference`'s wording, since these are all failures of the same
         // Meets-combo numeric field.
         || message.starts_with("Depth")

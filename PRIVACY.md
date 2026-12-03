@@ -1,6 +1,6 @@
 # Privacy Policy for Pleochroma
 
-Effective date: 15 October 2026
+Effective date: 16 November 2026
 
 This policy covers the Pleochroma desktop application ("the app"), published by
 suitable-name. The app is a gemstone faceting design and rendering program. It is open source
@@ -43,6 +43,23 @@ design geometry, material, lighting and camera settings. It may also read or cop
 entries from that machine. You choose and operate these machines yourself (for example your own
 computers or servers). The connections use mutually authenticated, encrypted TLS. No data goes
 to us or to any third party through this feature.
+
+A coordinator that you set up in its own window (the Pleochroma worker program) announces itself
+on your local network with mDNS (service type `_pleochroma._tcp`): its name, its network address
+and port, the protocol version and a short tag derived from its certificate authority; no secret
+is in it. A paired phone or desktop app uses this to locate the coordinator again after its address
+changed, and saves the new address only after the coordinator proved with its certificate that it
+is the one you paired with. Nothing goes beyond your local network.
+
+The Android app's own permissions (including the camera, used only to scan a pairing QR code) are
+described in the full policy at https://pleochroma.com/privacy.html.
+
+The Android app writes a log file only when you switch the tracer log on in the developer
+options, and it always keeps a one-line note of the graphics step in progress, which names no
+design. It sends no logs anywhere on its own. Developer options can write a diagnostic log on
+your device, and after a crash Android may keep a memory snapshot of the app. Both stay on the
+device unless you choose to e-mail them; the e-mail is prepared in your mail app and you decide
+whether to send it.
 
 If you open a link in the app (the user manual, the release page or the project website), it
 opens in your web browser, and that website's own privacy policy applies.

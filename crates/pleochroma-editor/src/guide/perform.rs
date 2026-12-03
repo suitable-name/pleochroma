@@ -413,6 +413,9 @@ fn form_meets(design: &Design, index: usize) -> (i32, String) {
             TierTarget::DepthMm(mm) => (3, mm.to_string()),
             TierTarget::GirdleThicknessMm(mm) => (4, mm.to_string()),
             TierTarget::TableWidthMm(mm) => (5, mm.to_string()),
+            TierTarget::GirdleThicknessRatio(ratio) => (4, share_text(ratio)),
+            TierTarget::TableWidthRatio(ratio) => (5, share_text(ratio)),
+            TierTarget::CenterPoint => (6, String::new()),
         };
     }
     match design.tiers.get(index).map(|tier| &tier.constraint) {
@@ -420,6 +423,11 @@ fn form_meets(design: &Design, index: usize) -> (i32, String) {
         Some(MeetConstraint::ScaleReference(value)) => (2, value.to_string()),
         Some(MeetConstraint::MeetExisting) | None => (0, String::new()),
     }
+}
+
+/// A share of the stone's width as the value field shows it: `0.02` is `2%`.
+fn share_text(ratio: f64) -> String {
+    format!("{}%", (ratio * 1e4).round() / 100.0)
 }
 
 /// An index list as the Indices field shows it.

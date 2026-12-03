@@ -1,4 +1,5 @@
 import { ViewportModel } from "viewport.slint";
+import { PathsModel } from "paths.slint";
 import { AngleItem, ConcaveFormData, DeepSolveTierRow, EditorTierItem, GearRemapRow, IndexChipItem, OptimizeChangeRow, OptimizeResultRow } from "../types.slint";
 
 export global EditorModel {
@@ -29,6 +30,10 @@ export global EditorModel {
     // counter (not a flag) so going from -1 to -1 again still fires `changed`.
     // EditorView watches this to re-seed/clear EditorInspector's form.
     in-out property <int> form_reset_pulse: 0;
+    // Bumped right before a selection move the cutter made that Slint cannot mark itself: a facet
+    // click in the 3D view or the diagram (Rust sets the selection) and a "+ Add Tier" start. The
+    // Tier form reads it when it handles the move and applies a pending change first. Rust wraps it.
+    in-out property <int> user_pick_serial: 0;
     // A design was opened, created or replaced: the Stone tab carries the old app-level stone
     // values onto the first one (one-shot migration) and shows the design's own effects.
     callback stone_design_opened();
@@ -647,6 +652,9 @@ export global EditorModel {
     // Face-up colour weight, signed, -3..3: negative favours a lighter stone, positive a
     // deeper and stronger colour, 0 leaves the colour out of the score.
     in-out property <float> optimize_weight_tone: 0.0;
+    // The "Lively" weight of Custom, 0..30 objective points per unit of severity; 0 leaves the
+    // pattern term out. The "Lively" tile sets it to the term's start weight (shown, not read).
+    in-out property <float> optimize_weight_lively: 0.0;
     // Evaluation budget, seed, and polish settings. `optimize_only_selected`
     // restricts the run to the tier table's multi-selection.
     in-out property <string> optimize_budget_text: "800";
@@ -662,10 +670,12 @@ export global EditorModel {
 
     // Derived notion of "what is running right now" computed from the three
     // `*_running` flags. Prevents overlapping operations. "" means nothing is
-    // running; shown in the status strip so a cutter always sees activity.
+    // running; shown in the status strip so a cutter always sees activity. A Design Paths run
+    // (`PathsModel.running`, which also holds while "Look at This Design" reads the stone) counts
+    // as a job of its own: the buttons of the other jobs disable as they do for each other.
     out property <string> busy_action: solve_running
         ? "Solve"
-        : (deep_solve_running ? "Deep Solve" : (optimize_running ? "Optimize" : ""));
+        : (deep_solve_running ? "Deep Solve" : (optimize_running ? "Optimize" : (PathsModel.running ? "Design Paths" : "")));
 
     in property <[string]> manufacturability_warnings: [];
     // Per-warning tier index: -1 for lines with no specific tier. Parallel to
@@ -827,4 +837,61 @@ export global EditorModel {
     // "Mirror to other block": duplicates the tier at `index` with angle negated
     // and name suffixed (e.g. `"'"`). Takes the name suffix as argument.
     callback mirror_tier_to_other_block(int, string);
+
+    // --- The four manual Design Paths commands (`tier_builder_popover.slint`) ---
+    // Add Culet Facets and Add Break Facets (Add Tier menu), Split Tier and Merge with (a tier row's
+    // menu). Rust (`explore_commands.rs`) reads the in-out values below and writes the rest.
+    //
+    // Which command's window is open: 0 none, 1 Add Culet Facets, 2 Add Break Facets, 3 Split Tier,
+    // 4 Merge with. A window closes itself when this stops being its own number.
+    in-out property <int> builder_kind: 0;
+    // Where the window stands: 0 closed, 1 reading the stone, 2 the stone can be cut (its ghost shows),
+    // 3 it cannot be cut (`builder_refusal` says why), 4 working out new inputs.
+    in property <int> builder_status: 0;
+    in property <string> builder_title: "";
+    // The window's first line.
+    in property <string> builder_intro: "";
+    // The choices: index sets, corners ("Meet At"), merge partners.
+    in property <[string]> builder_index_sets: [];
+    in property <[string]> builder_meets: [];
+    in property <[string]> builder_partners: [];
+    // Whether "Meet At" can be used, and what it reads when it cannot.
+    in property <bool> builder_meets_enabled: false;
+    in property <string> builder_meets_placeholder: "";
+    // The hint after the angle field, and the line about what the command makes.
+    in property <string> builder_angle_hint: "";
+    in property <string> builder_note: "";
+    // Why the inputs cannot be cut, and whether it is about the angle (the field then turns red).
+    in property <string> builder_refusal: "";
+    in property <bool> builder_refusal_on_angle: false;
+    // The window's inputs. The angle is a plain number in degrees from the horizontal.
+    in-out property <int> builder_index_set: 0;
+    in-out property <int> builder_meet: 0;
+    in-out property <int> builder_partner: 0;
+    // Break facets: 0 pavilion side, 1 crown side.
+    in-out property <int> builder_side: 0;
+    // Split: the tooth offset, 1 to 3.
+    in-out property <int> builder_teeth: 1;
+    in-out property <string> builder_angle: "";
+    // A row's "Merge with" item: which row was asked (-1 while the answer is on its way) and how many
+    // tiers it can merge with.
+    in property <int> builder_probe_tier: -1;
+    in property <int> builder_probe_partners: 0;
+    // A command run from the palette asks the toolbar or the row to show its window: the counter
+    // changes, and the kind and row say which window.
+    in property <int> builder_request_count: 0;
+    in property <int> builder_request_kind: 0;
+    in property <int> builder_request_tier: -1;
+    // Opens a command's window: the kind (1 to 4) and the tier row (-1 for the Add menu's commands).
+    callback builder_open(int, int);
+    // The same from the command palette: a refusal is a toast, a stone that can be cut opens the window.
+    callback builder_palette(int, int);
+    // The inputs changed: builds the stone again and moves the ghost.
+    callback builder_update();
+    // "Add", "Split" or "Merge": cuts the stone as one Undo step.
+    callback builder_apply();
+    // "Cancel": closes the window and takes the ghost off the stone.
+    callback builder_cancel();
+    // Asks whether the tier row can merge with another tier (fills `builder_probe_*`).
+    callback builder_probe(int);
 }

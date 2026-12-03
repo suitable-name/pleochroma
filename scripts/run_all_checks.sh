@@ -19,13 +19,22 @@
 #   clippy        lints only; no test runs. Clippy exits 0 on warnings, so each row counts them.
 #     clippy-default    the whole workspace, default features, every target
 #     clippy-all        the whole workspace but the Android app, every feature, every target: the
-#                       only step that compiles the retired beam tracer and the UI-harness test
-#                       targets (ui_harness, ui_screens, tutorial_videos)
+#                       only step that compiles the retired beam tracer
+#     clippy-ui-all     the four UI test targets of pleochroma-cut (ui_harness, ui_static,
+#                       ui_screens, tutorial_videos) with every feature. They are `test = false`,
+#                       which keeps them out of "every target" above, so they are named here; the
+#                       libraries are the ones clippy-all has just checked
+#     clippy-ui         the same four targets with `ui-harness` alone, which is the build the ui
+#                       part runs: the code for a feature that is off, and what is unused
+#                       without the other features
 #     clippy-web-gpu    pleochroma with exactly the web GPU app's features (gpu,hdr)
 #     clippy-worker     pleochroma-worker with `worker` alone (no gui, gpu or beam)
 #     clippy-wasm       the browser apps for wasm32, and the browser app's unit tests, which
 #                       compile only for wasm32 (there is no wasm test runner, so this is their check)
-#     clippy-android    the Android app for arm64-v8a (cargo ndk); skipped without cargo-ndk
+#     clippy-android    the Android app for arm64-v8a (cargo ndk); skipped without cargo-ndk. The
+#                       build script of Slint's Android backend prints a "warning" that
+#                       ANDROID_BUILD_TOOLS_VERSION is not set; that line is not counted
+#                       (scripts/lib_checks.sh, warning_count)
 #   test          ONE test build: every feature of every member except beam, ui-harness and
 #                 render-bench (scripts/check_tool.py features), the lib, bin and test targets.
 #     test              every test; its row also counts the build's rustc warnings (adaptive
@@ -75,6 +84,14 @@ if wants clippy; then
     clippy_step clippy-default cargo clippy --workspace --all-targets
     clippy_step clippy-all cargo clippy --workspace --exclude pleochroma-mobile-android \
         --all-targets --all-features
+    # The UI test targets of pleochroma-cut are `test = false` (they run only on command), and
+    # --all-targets selects only the targets `cargo test` would run, so the two steps above do
+    # not compile them. Named, they are linted twice: with every feature, on the libraries
+    # clippy-all has just checked, and with ui-harness alone, the build of the ui part.
+    ui_tests=(--test ui_harness --test ui_static --test ui_screens --test tutorial_videos)
+    clippy_step clippy-ui-all cargo clippy --workspace --exclude pleochroma-mobile-android \
+        --all-features "${ui_tests[@]}"
+    clippy_step clippy-ui cargo clippy -p pleochroma-cut --features ui-harness "${ui_tests[@]}"
     clippy_step clippy-web-gpu cargo clippy -p pleochroma --features gpu,hdr --all-targets
     clippy_step clippy-worker cargo clippy -p pleochroma-worker --no-default-features \
         --features worker --all-targets

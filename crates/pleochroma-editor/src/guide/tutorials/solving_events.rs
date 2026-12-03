@@ -47,6 +47,30 @@ pub const OPTIMIZE_RANGES_OPENED: &str = "optimize_ranges_opened";
 /// result (`callbacks/solve_actions/optimize_outcome.rs`).
 pub const OPTIMIZE_FINISHED: &str = "optimize_finished";
 
+/// A "Look at This Design" sensing of the Paths mode landed and its result is shown: the weakness
+/// rows, or the line that says none was found. Not raised for a stale result.
+///
+/// Reported by the desktop's Paths lane (`gui/editor/explore`) at the place the result is shown.
+pub const PATHS_SENSED: &str = "paths_sensed";
+
+/// A Design Paths run ended and its cards are shown, whether it found paths, found none or was
+/// stopped with some. Not raised for a stale result.
+///
+/// Reported by the desktop's Paths lane (`gui/editor/explore`) at the place the result is shown.
+pub const PATHS_FINISHED: &str = "paths_finished";
+
+/// A path's preview is on the stone: its Preview button was pressed and the viewport now shows the
+/// path's design.
+///
+/// Reported by the desktop's Paths lane (`gui/editor/explore`) once the preview is on.
+pub const PATHS_PREVIEWED: &str = "paths_previewed";
+
+/// A path was applied to the design, with Apply on its card, on the preview bar or on the detail
+/// page.
+///
+/// Reported by the desktop's Paths lane (`gui/editor/explore`) after the edit went in.
+pub const PATHS_APPLIED: &str = "paths_applied";
+
 /// A row of the Optimize tab's candidate list was clicked (`optimize_panel/mod.rs`).
 pub const OPTIMIZE_CANDIDATE_PICKED: &str = "optimize_candidate_picked";
 
@@ -115,6 +139,10 @@ pub const ALL: &[&str] = &[
     OPTIMIZE_PRESET_CHOSEN,
     OPTIMIZE_RANGES_OPENED,
     OPTIMIZE_FINISHED,
+    PATHS_SENSED,
+    PATHS_FINISHED,
+    PATHS_PREVIEWED,
+    PATHS_APPLIED,
     OPTIMIZE_CANDIDATE_PICKED,
     VARIANTS_OPENED,
     VARIANT_SAVED,

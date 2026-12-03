@@ -206,7 +206,7 @@ mod chunks {
     use crate::renderer::{
         accel::CacheCompression,
         path_cache::{
-            compress::{ChunkError, decode_tile, encode_tile},
+            compress::{ChunkError, claim_fits, decode_tile, encode_tile},
             key::CACHE_FORMAT_VERSION,
         },
     };
@@ -370,5 +370,48 @@ mod chunks {
         let mut chunk = encode_tile(&synthetic_tile(), CacheCompression::Zstd).expect("encodes");
         chunk[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(decode_tile(&chunk), Err(ChunkError::BadLength));
+    }
+
+    #[test]
+    fn a_claim_the_payload_cannot_hold_does_not_fit() {
+        // Stored: the payload's own length. lz4: 512 bytes a payload byte. zstd: 65536.
+        assert!(claim_fits(CacheCompression::None, 100, 100));
+        assert!(!claim_fits(CacheCompression::None, 104, 100));
+        assert!(claim_fits(CacheCompression::Lz4, 100 << 9, 100));
+        assert!(!claim_fits(CacheCompression::Lz4, (100 << 9) + 4, 100));
+        assert!(claim_fits(CacheCompression::Zstd, 100 << 16, 100));
+        assert!(!claim_fits(CacheCompression::Zstd, (100 << 16) + 4, 100));
+        for mode in MODES {
+            assert!(
+                !claim_fits(mode, 4, 0),
+                "{mode:?}: an empty payload holds nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zstd_payload_records_the_size_the_decoder_allocates() {
+        // zstd sizes its buffer from the size the frame records, not from the header's claim:
+        // that keeps a corrupt header from costing memory, as long as the writer records it.
+        for tile in [synthetic_tile(), empty_tile()] {
+            let chunk = encode_tile(&tile, CacheCompression::Zstd).expect("encodes");
+            assert_eq!(
+                zstd::bulk::Decompressor::upper_bound(&chunk[CHUNK_HEADER_LEN..]),
+                Some(size_of_val(tile.as_words()))
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_claiming_more_than_the_payload_holds_is_a_bad_length() {
+        // 44 bytes more is one more record: the header stays consistent, the payload is short.
+        for mode in [CacheCompression::Zstd, CacheCompression::Lz4] {
+            let mut chunk = encode_tile(&synthetic_tile(), mode).expect("encodes");
+            let mut claimed = [0_u8; 8];
+            claimed.copy_from_slice(&chunk[16..24]);
+            let more = u64::from_le_bytes(claimed) + 44;
+            chunk[16..24].copy_from_slice(&more.to_le_bytes());
+            assert_eq!(decode_tile(&chunk), Err(ChunkError::BadLength), "{mode:?}");
+        }
     }
 }

@@ -47,7 +47,7 @@ pub(in crate::bridge::render_thread) struct FrameInputs {
     pub(in crate::bridge::render_thread) yaw: f32,
     pub(in crate::bridge::render_thread) pitch: f32,
     pub(in crate::bridge::render_thread) camera_roll: f32,
-    /// See [`RenderContext::camera_pan`].
+    /// [`RenderContext::view_pan`]: the cutter's pan plus the app's framing shift.
     pub(in crate::bridge::render_thread) camera_pan: [f32; 2],
     pub(in crate::bridge::render_thread) distance: f32,
     pub(in crate::bridge::render_thread) light_yaw: f32,
@@ -133,6 +133,17 @@ pub(in crate::bridge::render_thread) struct FrameInputs {
 }
 
 impl RenderContext {
+    /// The pan the live picture is drawn with: the cutter's [`Self::camera_pan`] with the app's
+    /// framing shift ([`Self::frame_shift`]) added.
+    ///
+    /// `Camera::with_pan` moves the stone by `-pan` along the image's up axis (a pan drag
+    /// downward lowers `pan[1]`), so a stone shifted down has a smaller `y`. Only the on-screen
+    /// views use this; exports, render jobs and saved state keep `camera_pan`.
+    #[must_use]
+    pub const fn view_pan(&self) -> [f32; 2] {
+        [self.camera_pan[0], self.camera_pan[1] - self.frame_shift]
+    }
+
     /// The manual pause belongs to Path-Traced; Ray-Traced has no pause control.
     /// Preserve the stored value so returning to Path-Traced restores its pause.
     pub const fn effective_paused(&self) -> bool {
@@ -175,7 +186,7 @@ pub(in crate::bridge::render_thread) fn snapshot_frame_inputs(
         yaw: ctx.yaw,
         pitch: ctx.pitch,
         camera_roll: ctx.camera_roll,
-        camera_pan: ctx.camera_pan,
+        camera_pan: ctx.view_pan(),
         distance: ctx.distance,
         light_yaw: ctx.light_yaw,
         light_pitch: ctx.light_pitch,

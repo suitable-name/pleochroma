@@ -401,7 +401,7 @@ pub struct Cancel {
 ///
 /// See the module doc comment for why variant ORDER here is load-bearing across
 /// differently-`cfg`-feature-flagged builds: every variant after `Library` is
-/// `render`-gated and appended in order (indices 2 to 13).
+/// `render`-gated and appended in order (indices 2 to 14).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ClientMessage {
     /// `-> CANCEL` for one request.
@@ -482,6 +482,11 @@ pub enum ClientMessage {
     /// [`StreamEvent`]. Boxed like the requests. `render`-feature only (index 13).
     #[cfg(feature = "render")]
     RiRangeRequest(Box<crate::messages::ri_range::RiRangeRequest>),
+    /// `-> PATTERN_SCORE`: the final scoring of one solved Design Paths candidate -- see
+    /// [`crate::messages::pattern`]. The reply is one [`crate::messages::PatternScoreResponse`],
+    /// not a [`StreamEvent`]. Boxed like the requests. `render`-feature only (index 14).
+    #[cfg(feature = "render")]
+    PatternScore(Box<crate::messages::pattern::PatternScoreRequest>),
 }
 
 /// Delivery statistics reported on [`Done`].

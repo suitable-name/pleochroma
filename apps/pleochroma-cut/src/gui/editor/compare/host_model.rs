@@ -47,9 +47,19 @@ fn push_strip(model: &CompareModel<'_>, strip: &StripText) {
     model.set_tilt_running(strip.tilt_running);
     model.set_tilt_done(strip.tilt_done);
     model.set_tilt_progress(strip.tilt_progress);
+    model.set_pattern_state(strip.pattern_state);
+    model.set_pattern_first_row(strip.pattern_first_row);
+    model.set_pattern_row_count(strip.pattern_row_count);
+    model.set_pattern_missing(strip.pattern_missing.as_str().into());
+    model.set_pattern_sentence(strip.pattern_sentence.as_str().into());
 }
 
-/// Empties the metrics strip of `model`.
+/// Empties the metrics strip of `model`, the four pattern maps and the map pair's segment too.
 pub(super) fn clear_strip(model: &CompareModel<'_>) {
     push_strip(model, &StripText::default());
+    model.set_pattern_before_static(Image::default());
+    model.set_pattern_after_static(Image::default());
+    model.set_pattern_before_reflection(Image::default());
+    model.set_pattern_after_reflection(Image::default());
+    model.set_pattern_layer(0);
 }

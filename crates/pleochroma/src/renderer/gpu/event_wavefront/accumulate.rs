@@ -52,8 +52,18 @@ pub const TARGET_CHUNK_MS: f64 = 150.0;
 /// Default output-buffer budget for a single dispatch, in bytes.
 pub const CHUNK_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
-/// Smallest chunk budget in bytes (64 KiB).
+/// Output bytes of the smallest chunk the timing may ask for (64 KiB), as in the frame engine.
 pub const MIN_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Ray tuples of the smallest chunk the timing may ask for: [`MIN_CHUNK_BYTES`] of output at
+/// one XYZ triplet (twelve bytes) a tuple.
+///
+/// A chunk pays a fixed cost whatever its size: its dispatches, the submission and one
+/// readback, which a browser resolves a frame or more later. Where that cost alone reaches
+/// [`TARGET_CHUNK_MS`], the estimate of a small chunk is nearly all overhead and asks for a
+/// smaller chunk still. Without this floor the chunks end at one pixel and a frame does not
+/// finish.
+pub const MIN_CHUNK_TUPLES: usize = MIN_CHUNK_BYTES / (3 * size_of::<f32>());
 
 /// Tuples the very first dispatch uses before an EMA measurement exists.
 pub const FIRST_DISPATCH_MAX_TUPLES: usize = 1_000_000;
@@ -112,21 +122,23 @@ pub fn chunk_pixels_for(
     (tuples_cap / spp_usize).max(1).min(num_pixels)
 }
 
-/// Writes the per-pixel XYZ triplets of one chunk (`chunk`, three floats per pixel) into `pass`
-/// from `pixel_offset` on.
-fn store_chunk(pass: &mut [Vec3], pixel_offset: usize, chunk: &[f32]) {
-    for (slot, triplet) in pass[pixel_offset..]
-        .iter_mut()
-        .zip(chunk.as_chunks::<3>().0)
-    {
-        *slot = Vec3::new(triplet[0], triplet[1], triplet[2]);
-    }
-}
+/// One finished chunk of a pass: its first pixel and its per-pixel XYZ triplets (three floats
+/// per pixel), as the readback returned them.
+type PassChunk = (usize, Vec<f32>);
 
-/// Adds a completed pass to the caller's accumulator, pixel by pixel.
-fn commit_pass(accum: &mut [Vec3], pass: &[Vec3]) {
-    for (sum, add) in accum.iter_mut().zip(pass) {
-        *sum += *add;
+/// Adds a completed pass to the caller's accumulator: every chunk's triplets, pixel by pixel,
+/// from the chunk's first pixel on.
+///
+/// The chunks are kept as they were read back and added only here, so a pass needs no
+/// full-frame buffer of its own and an error in a later chunk leaves `accum` untouched.
+fn commit_pass(accum: &mut [Vec3], chunks: &[PassChunk]) {
+    for (pixel_offset, chunk) in chunks {
+        for (sum, triplet) in accum[*pixel_offset..]
+            .iter_mut()
+            .zip(chunk.as_chunks::<3>().0)
+        {
+            *sum += Vec3::new(triplet[0], triplet[1], triplet[2]);
+        }
     }
 }
 
@@ -144,6 +156,10 @@ struct SceneKey {
 }
 
 /// Sizing for the next chunk from EMA timing and budget constraints.
+///
+/// With a measurement the chunk aims at [`TARGET_CHUNK_MS`], between [`MIN_CHUNK_TUPLES`]
+/// worth of pixels (the floor) and `byte_budget_pixels` (the ceiling), and never more than
+/// `num_pixels`. The byte budget wins where it is smaller than the floor.
 #[must_use]
 pub fn next_chunk_pixels(
     ema_ns_per_tuple: Option<f64>,
@@ -166,7 +182,10 @@ pub fn next_chunk_pixels(
         reason = "target_tuples >= 1.0; truncated to non-negative usize"
     )]
     let target_pixels = ((target_tuples / spp_usize as f64).floor() as usize).max(1);
-    let min_pixels = 1.min(byte_budget_pixels).min(num_pixels);
+    let min_pixels = (MIN_CHUNK_TUPLES / spp_usize)
+        .max(1)
+        .min(byte_budget_pixels)
+        .min(num_pixels);
     target_pixels
         .clamp(min_pixels, byte_budget_pixels)
         .min(num_pixels)
@@ -890,9 +909,9 @@ impl EventWavefrontRenderer {
             max_storage_binding,
         );
 
-        // The pass is summed here and added to `accum` once every chunk has finished, so an
+        // The chunks are kept here and added to `accum` once every one has finished, so an
         // error in a later chunk never leaves the first pixels one pass ahead of the rest.
-        let mut pass = vec![Vec3::ZERO; num_pixels];
+        let mut chunks: Vec<PassChunk> = Vec::new();
         let mut pixel_offset = 0usize;
         while pixel_offset < num_pixels {
             self.check_uncaptured_error()?;
@@ -980,12 +999,12 @@ impl EventWavefrontRenderer {
                 self.ns_per_tuple_ema = Some(clock::blend_ema(self.ns_per_tuple_ema, ns_per_tuple));
             }
 
-            store_chunk(&mut pass, pixel_offset, &result);
+            chunks.push((pixel_offset, result));
 
             pixel_offset += pixels_this_chunk;
         }
 
-        commit_pass(accum, &pass);
+        commit_pass(accum, &chunks);
         Ok(())
     }
 }
@@ -994,18 +1013,17 @@ impl EventWavefrontRenderer {
 mod pass_tests {
     use super::*;
 
-    /// Chunks are collected in a scratch pass; the caller's buffer changes only at the commit,
+    /// Chunks are kept until the pass is whole; the caller's buffer changes only at the commit,
     /// and then by exactly the per-pixel triplets.
     #[test]
     fn a_pass_reaches_the_callers_buffer_only_at_the_commit() {
         let mut accum = vec![Vec3::new(1.0, 2.0, 3.0); 4];
         let before = accum.clone();
-        let mut pass = vec![Vec3::ZERO; 4];
-        store_chunk(&mut pass, 0, &[0.5, 0.25, 0.125, 1.5, 1.25, 1.125]);
-        // A later chunk fails here: the pass is dropped and `accum` was never written.
+        let mut chunks: Vec<PassChunk> = vec![(0, vec![0.5, 0.25, 0.125, 1.5, 1.25, 1.125])];
+        // A later chunk fails here: the chunks are dropped and `accum` was never written.
         assert_eq!(accum, before);
-        store_chunk(&mut pass, 2, &[2.5, 2.25, 2.125, 3.5, 3.25, 3.125]);
-        commit_pass(&mut accum, &pass);
+        chunks.push((2, vec![2.5, 2.25, 2.125, 3.5, 3.25, 3.125]));
+        commit_pass(&mut accum, &chunks);
         let expected = [
             Vec3::new(1.5, 2.25, 3.125),
             Vec3::new(2.5, 3.25, 4.125),

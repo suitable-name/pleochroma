@@ -62,9 +62,32 @@ pub(super) struct ChannelTransmissionInputs {
     pub(super) incident_stokes_k: StokesVector,
 }
 
+/// The unpolarized reflectance `0.5 (r_s^2 + r_p^2)` of one channel, clamped to the shared PDF
+/// bounds.
+///
+/// The one spelling [`compute_channel_transmission`] and [`channel_unpol_reflectance`] share, so
+/// the two agree bit for bit.
+fn clamped_unpol_reflectance(perpendicular: f32, parallel: f32) -> f32 {
+    (0.5 * parallel.mul_add(parallel, perpendicular * perpendicular))
+        .clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX)
+}
+
+/// Channel k's unpolarized reflectance at a refract or exit interface, clamped: the second
+/// value of [`compute_channel_transmission`], for a caller that reads no transmitted state.
+pub(super) fn channel_unpol_reflectance(
+    tables: Option<&OpticsTableSet>,
+    n1k: f32,
+    n2k: f32,
+    cos_i: f32,
+    cos_t_k: f32,
+) -> f32 {
+    let amplitudes = fresnel_amplitudes(tables, n1k, n2k, cos_i, cos_t_k);
+    clamped_unpol_reflectance(amplitudes.r_s, amplitudes.r_p)
+}
+
 #[expect(
     clippy::similar_names,
-    reason = "s/p polarisation pairs (t_s_k/t_p_k, r_s_k/r_p_k) are the established Fresnel names"
+    reason = "the s/p polarisation pair t_s_k/t_p_k is the established Fresnel naming"
 )]
 pub(super) fn compute_channel_transmission(
     inputs: &ChannelTransmissionInputs,
@@ -97,10 +120,7 @@ pub(super) fn compute_channel_transmission(
     let transmitted = incident_k
         .apply_matrix(&trans_matrix_k)
         .scale(1.0 / (1.0 - r_unpol));
-    let r_s_k = amplitudes.r_s;
-    let r_p_k = amplitudes.r_p;
-    let r_unpol_k =
-        (0.5 * r_p_k.mul_add(r_p_k, r_s_k * r_s_k)).clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
+    let r_unpol_k = clamped_unpol_reflectance(amplitudes.r_s, amplitudes.r_p);
     (transmitted, r_unpol_k)
 }
 

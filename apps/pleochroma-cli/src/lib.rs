@@ -17,6 +17,7 @@
 //! | `metrics` | optical and geometric figures, as text, JSON or CSV |
 //! | `validate` | manufacturability warnings and the overall verdict (exit 4 on Problem) |
 //! | `optimize` | search the free tier angles, as the Optimize tab does |
+//! | `explore` | Design Paths: different, cuttable ways to continue a design, as text, JSON or CSV |
 //! | `retarget` | new angles for another material, through the dialog's engine and gate |
 //! | `sweep` | one tier's angle over a range, every angle scored |
 //! | `snap-meets` | snap floating tiers onto the stone (exit 4 on floats or cut-away facets) |
@@ -32,11 +33,11 @@
 //!
 //! # Several designs
 //!
-//! Every command that takes a design takes several. Each runs as the command would alone, and
+//! Every command that takes a design, but `explore`, takes several. Each runs as the command would alone, and
 //! the results are put together as one [`Outcome`]: the reports under `==> FILE <==` lines, the
 //! files of the designs that worked (`--out-dir DIR` names one for each design after its stem;
 //! `--out FILE` is refused with several), and the exit code of the first design that failed.
-//! One design is the plain command, byte for byte.
+//! One design is the plain command, byte for byte. `explore` takes one design.
 //!
 //! # Exit codes
 //!

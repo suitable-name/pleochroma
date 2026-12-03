@@ -288,8 +288,9 @@ export component TierTableRow inherits Rectangle {
                 text: root.item.constraint-kind == 2 ? ("\u{1F4CC} " + root.item.constraint-text)
                     : root.item.constraint-kind == 1 ? ("meets " + root.item.constraint-text)
                     : root.item.constraint-kind == 3 ? ("\u{2192} " + root.item.constraint-text + " mm depth")
-                    : root.item.constraint-kind == 4 ? ("\u{2192} girdle " + root.item.constraint-text + " mm")
-                    : root.item.constraint-kind == 5 ? ("\u{2192} table " + root.item.constraint-text + " mm")
+                    : root.item.constraint-kind == 4 ? ("\u{2192} girdle " + root.item.constraint-text + (root.item.constraint-share ? "%" : " mm"))
+                    : root.item.constraint-kind == 5 ? ("\u{2192} table " + root.item.constraint-text + (root.item.constraint-share ? "%" : " mm"))
+                    : root.item.constraint-kind == 6 ? "\u{2192} center point"
                     : "meet";
                 font-size: 10px;
                 color: Theme.text-muted;
@@ -381,7 +382,7 @@ export component TierTableRow inherits Rectangle {
         // estimate or stale (pinning it would freeze the wrong number).
         Rectangle {
             width: Columns.pin-width;
-            if !root.item.is-concave && root.item.constraint-kind != 2 && root.item.constraint-kind < 3 && !root.item.strategy-is-uncertain: CellButton {
+            if !root.item.is-concave && root.item.constraint-kind != 2 && root.item.constraint-kind < 3 && root.item.constraint-kind != 6 && !root.item.strategy-is-uncertain: CellButton {
                 text: "Pin";
                 enabled: root.unlocked;
                 hint: "Pin this tier's current solved mast (" + root.item.mast-full + ") as an exact scale-reference anchor.";

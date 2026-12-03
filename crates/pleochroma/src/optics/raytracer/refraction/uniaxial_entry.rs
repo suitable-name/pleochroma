@@ -476,7 +476,8 @@ fn apply_uniaxial_entry_transmit_channels(
             continue;
         }
 
-        let (sol_s_k, sol_p_k) = solves.channel_pair(ubctx, k);
+        let pair_k = solves.channel_pair(ubctx, k);
+        let (sol_s_k, sol_p_k) = pair_k;
         let (t_s_row, t_p_row, flux_k, mode_dir) = if use_extraordinary {
             (sol_s_k.t_e, sol_p_k.t_e, sol_s_k.flux_e, sol_s_k.e_hat)
         } else {
@@ -489,10 +490,7 @@ fn apply_uniaxial_entry_transmit_channels(
         stokes[k] = StokesVector::new(deposit_i, deposit_i * cos_2psi, deposit_i * sin_2psi, 0.0)
             .scale(1.0 / (1.0 - r_branch));
 
-        let mueller_k =
-            uniaxial_fresnel::jones_to_mueller(sol_s_k.r_s, sol_p_k.r_s, sol_s_k.r_p, sol_p_k.r_p);
-        let t_unpol_k = (1.0 - mueller_k.col(0)[0]).clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
-        path_pdf[k] *= t_unpol_k;
+        path_pdf[k] *= entry_transmit_unpol_density(&pair_k);
     }
     // The uniaxial entry is an interior dispersive event -- narrow every channel's MIS
     // family, see `narrow_compat`'s doc comment.

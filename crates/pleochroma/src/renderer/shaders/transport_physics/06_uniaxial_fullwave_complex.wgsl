@@ -567,9 +567,7 @@ fn solve4_single(a_in: array<array<Cplx, 4>, 4>, b_in: array<Cplx, 4>) -> array<
         a[3][3] = cplx_sub(a[3][3], cplx_mul(factor2_3, a[2][3]));
         b[3] = cplx_sub(b[3], cplx_mul(factor2_3, b[2]));
     }
-    // column 3: pivot search
-    var piv3: u32 = 3u;
-    var piv_mag3: f32 = cplx_norm_sqr(a[3][3]);
+    // column 3: the last column has no row below left to search
     let pivot3 = a[3][3];
     let inv3 = cplx_div(cplx_re(1.0), pivot3);
     a[3][3] = cplx_mul(a[3][3], inv3);
@@ -854,9 +852,7 @@ fn solve4_two_rhs(a_in: array<array<Cplx, 4>, 4>, b1_in: array<Cplx, 4>, b2_in: 
         b1[3] = cplx_sub(b1[3], cplx_mul(factor2_3, b1[2]));
         b2[3] = cplx_sub(b2[3], cplx_mul(factor2_3, b2[2]));
     }
-    // column 3: pivot search
-    var piv3: u32 = 3u;
-    var piv_mag3: f32 = cplx_norm_sqr(a[3][3]);
+    // column 3: the last column has no row below left to search
     let pivot3 = a[3][3];
     let inv3 = cplx_div(cplx_re(1.0), pivot3);
     a[3][3] = cplx_mul(a[3][3], inv3);

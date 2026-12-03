@@ -45,7 +45,7 @@ use pleochroma::geometry::{
     meet_solver::{SolveError, SolvedTier, VerifiedSolveReport},
     stone_metrics::ExternalProportions,
 };
-use pleochroma_cut_core::Design;
+use pleochroma_cut_core::{Design, DesignSolveError};
 use slint::{ComponentHandle, Weak};
 use std::{
     sync::{Arc, Mutex, PoisonError},
@@ -97,6 +97,9 @@ pub enum DeepSolveOutcome {
     /// The user cancelled before the search returned -- it may still be running in
     /// the background, but its eventual result is never delivered anywhere.
     Cancelled,
+    /// The run could not start or finish for a reason other than a cancel (a tier target that
+    /// cannot be resolved, say). Carries the message to show.
+    Failed(String),
 }
 
 pub use pleochroma_editor::deep_solve::{TierMastDelta, format_tier_mast_deltas, tier_mast_deltas};
@@ -243,7 +246,7 @@ where
 /// What a finished run becomes for the UI. A cancelled run is `Cancelled` whatever the search
 /// returned, since the user has already been told the editor stopped waiting. Kept apart from
 /// [`spawn_deep_solve`] so a test can call it directly.
-fn outcome_for(result: Result<VerifiedSolve, SolveError>) -> DeepSolveOutcome {
+fn outcome_for(result: Result<VerifiedSolve, DesignSolveError>) -> DeepSolveOutcome {
     match result {
         Ok(VerifiedSolve {
             solved,
@@ -254,15 +257,15 @@ fn outcome_for(result: Result<VerifiedSolve, SolveError>) -> DeepSolveOutcome {
             report,
             baseline,
         },
-        // `TooManyPlanes` and `NonFiniteInput` cannot occur here: the ordinary Solve already
-        // accepted this design (its plane count is within `MAX_PLANES`, no tier is NaN or
-        // infinite), and the verified search adds no planes. They map to `Cancelled` rather
-        // than a third variant.
-        Err(
+        // `TooManyPlanes` and `NonFiniteInput` can now come from the trial solves of target
+        // resolution, which run before the search. They still map to `Cancelled` (nothing to
+        // show); every other error is a real failure the user is told about.
+        Err(DesignSolveError::Solve(
             SolveError::Cancelled
             | SolveError::TooManyPlanes { .. }
             | SolveError::NonFiniteInput { .. },
-        ) => DeepSolveOutcome::Cancelled,
+        )) => DeepSolveOutcome::Cancelled,
+        Err(other) => DeepSolveOutcome::Failed(other.to_string()),
     }
 }
 
@@ -320,7 +323,9 @@ mod tests {
                 assert_eq!(s.len(), 1);
                 assert!(baseline.is_none());
             }
-            DeepSolveOutcome::Cancelled => panic!("expected Completed, got Cancelled"),
+            DeepSolveOutcome::Cancelled | DeepSolveOutcome::Failed(_) => {
+                panic!("expected Completed")
+            }
         }
     }
 
@@ -346,26 +351,39 @@ mod tests {
             DeepSolveOutcome::Completed { baseline: None, .. } => {
                 panic!("expected the worker-computed baseline to survive");
             }
-            DeepSolveOutcome::Cancelled => panic!("expected Completed, got Cancelled"),
+            DeepSolveOutcome::Cancelled | DeepSolveOutcome::Failed(_) => {
+                panic!("expected Completed")
+            }
         }
     }
 
     #[test]
     fn outcome_for_reports_cancelled_on_a_cancelled_solve_error() {
-        let outcome = outcome_for(Err(SolveError::Cancelled));
+        let outcome = outcome_for(Err(DesignSolveError::Solve(SolveError::Cancelled)));
         assert!(matches!(outcome, DeepSolveOutcome::Cancelled));
     }
 
     #[test]
-    fn outcome_for_reports_cancelled_on_the_unreachable_in_practice_too_many_planes_case() {
-        // See `outcome_for`'s own doc comment for why this cannot happen from
-        // `spawn_deep_solve`'s one call site, and why `Cancelled` (nothing to
-        // show) is the honest fallback rather than a panic.
-        let outcome = outcome_for(Err(SolveError::TooManyPlanes {
+    fn outcome_for_reports_cancelled_on_a_too_many_planes_solve_error() {
+        // Target resolution's trial solves can hit the plane cap; there is nothing to show.
+        let outcome = outcome_for(Err(DesignSolveError::Solve(SolveError::TooManyPlanes {
             planes: 999,
             max: 400,
-        }));
+        })));
         assert!(matches!(outcome, DeepSolveOutcome::Cancelled));
+    }
+
+    #[test]
+    fn outcome_for_reports_failed_with_the_message_on_a_target_error() {
+        let error =
+            DesignSolveError::Target(pleochroma_cut_core::TargetResolveError::NeedsGirdleThickness);
+        let expected = error.to_string();
+        match outcome_for(Err(error)) {
+            DeepSolveOutcome::Failed(message) => assert_eq!(message, expected),
+            DeepSolveOutcome::Completed { .. } | DeepSolveOutcome::Cancelled => {
+                panic!("expected Failed")
+            }
+        }
     }
 
     // --- tier_mast_deltas ---

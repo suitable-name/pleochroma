@@ -50,11 +50,11 @@ pub(super) struct MetricsAccumulators {
     pub(super) cell_fraction_sum: f32,
     pub(super) cell_fraction_sum_sq: f32,
     pub(super) cell_count: u32,
-    /// Scintillation TEMPORAL accumulator: per visited cell, the Bernoulli variance
-    /// (max 0.24 at this sample count -- see `cell_returned_at_yaw_offset`) of that
-    /// cell's return status across `SCINT_TEMPORAL_YAW_OFFSETS_DEG`, summed and
+    /// Scintillation TEMPORAL accumulator: per visited cell, the variance
+    /// (max 0.24 at this sample count -- see `cell_returned_at_pose`) of that
+    /// cell's returned weight across `SCINT_ROCK_SAMPLES`, summed and
     /// averaged by `cell_count` after the loop. A cell returning light identically at
-    /// every offset contributes 0; one that flips contributes up to 0.24. Stays 0 on the
+    /// every rock sample contributes 0; one that flips contributes up to 0.24. Stays 0 on the
     /// Fire-less fast path, which skips the temporal sub-poses.
     pub(super) temporal_variance_sum: f32,
     /// The mode-weighted windowed / extinct / returned shares of an anisotropic stone

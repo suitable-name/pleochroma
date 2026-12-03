@@ -175,6 +175,15 @@ fn test_birefringence_splits_produce_measurable_difference_zircon_vs_flat() {
         "birefringent Zircon should render measurably differently (averaged over {samples} samples) than an \
          otherwise-identical flat (delta=0) material -- got diff={diff} (birefringent={avg_birefringent:?}, flat={avg_flat:?})"
     );
+    // The bound has two parts. `4 * std_err` is the sampling noise of the mean over these seeds.
+    // `3e-3` is the shift allowed on top of it: the two materials are different stones, so their
+    // expected renders need not agree exactly, and a run cannot exclude a true shift of about
+    // that size. The run of 2026-11-11 measured X +8.4e-4, Y +6.3e-4 and Z -4.9e-5 with standard
+    // errors of 1.0e-3, 1.1e-3 and 2.0e-3, so the bound is near 7e-3, 7e-3 and 1.1e-2.
+    //
+    // The `3e-3` is not derived. It is the upper bound the 64-sample difference had until that
+    // round (about eight times the 3.7e-4 measured then), kept as the allowance. So this is a
+    // coarse guard against a large shift; the slab test named above checks the physics itself.
     for (tag, (mean, std_dev)) in ["X", "Y", "Z"]
         .into_iter()
         .zip(paired_difference_stats(65_536))
@@ -182,10 +191,10 @@ fn test_birefringence_splits_produce_measurable_difference_zircon_vs_flat() {
         let std_err = std_dev / 65_536f64.sqrt();
         assert!(
             mean.abs() < 4.0f64.mul_add(std_err, 3e-3),
-            "birefringence must not shift the expected render: the paired mean of birefringent \
-             minus flat Zircon over 65,536 seeds on axis {tag} is {mean:+.3e} (standard error \
-             {std_err:.1e}); an extraordinary mode evaluated against the walked-off direction \
-             would move it"
+            "birefringent and flat Zircon must render alike on average: the paired mean of \
+             birefringent minus flat over 65,536 seeds on axis {tag} is {mean:+.3e} (standard \
+             error {std_err:.1e}), outside four standard errors plus 3e-3; a change to the \
+             extraordinary mode's refraction or Fresnel terms can move it"
         );
     }
 }

@@ -107,6 +107,9 @@ export component TierFormTab inherits VerticalLayout {
     in-out property <string> tier_angle;
     in-out property <int> tier_constraint_kind;
     in-out property <string> tier_constraint_text;
+    // The unit of a girdle (4) or table (5) value: `true` is percent of the stone's width,
+    // `false` millimeters. Ignored for the other kinds.
+    in-out property <bool> tier_constraint_share;
     in-out property <string> tier_name;
     in-out property <string> tier_indices;
     // Per-facet scratch fields: typed position for "+ Add" and tooth count for
@@ -116,6 +119,9 @@ export component TierFormTab inherits VerticalLayout {
 
     in property <int> loaded_tier_index: -1;
     in property <bool> show_dirty_warning: false;
+    // The notice is up because the design refused the saved tier's change (its text then says
+    // so), not because a new tier's draft is unsaved.
+    in property <bool> dirty_warning_refused: false;
     // The design changed this tier after the draft below was started -- see
     // `EditorInspector.external_change_pending`.
     in property <bool> show_external_change: false;
@@ -152,6 +158,7 @@ export component TierFormTab inherits VerticalLayout {
     changed tracked_suggested_kind => {
         if root.tracked_suggested_kind >= 0 {
             root.tier_constraint_kind = root.tracked_suggested_kind;
+            root.tier_constraint_share = false;
             EditorModel.suggested_constraint_kind = -1;
         }
     }
@@ -169,21 +176,31 @@ export component TierFormTab inherits VerticalLayout {
     // on that row's label cell and input instead of as a paragraph above the input.
     // `@markdown(...)` needs a literal, so the tooltip interpolates this property.
     property <string> constraint_hint: root.constraint_hint_base
-        + (root.tier_constraint_kind >= 2 ? " You can type arithmetic, for example 0.5+0.15." : "")
-        + (root.tier_constraint_kind <= 2 ? " See the glossary." : "");
+        + (root.tier_constraint_kind >= 2 && root.tier_constraint_kind != 6 ? " You can type arithmetic, for example 0.5+0.15." : "")
+        + (root.tier_constraint_kind <= 2 || root.tier_constraint_kind == 6 ? " See the glossary." : "");
+    // Whether the value is a percent of the stone's width: only a girdle or table value can be.
+    property <bool> share_on: (root.tier_constraint_kind == 4 || root.tier_constraint_kind == 5) && root.tier_constraint_share;
     property <string> constraint_hint_base: root.tier_constraint_kind == 1
         ? "Facet names, comma-separated: this facet meets the named facet(s)."
         : (root.tier_constraint_kind == 2
             ? "Exact scale value: a plane offset along this facet's normal, in\nmodel units (girdle half-width = 1) -- not a caliper dimension."
             : (root.tier_constraint_kind == 3
                 ? "Cut to depth: this facet's plane offset, in mm, measured the same\nway the MAST column's own mm tooltip is -- converted through the\ndesign's girdle diameter (needs one set in Design Settings)."
-                : (root.tier_constraint_kind == 4
-                    ? "Girdle thickness: this tier's own mast is searched (bisected)\nuntil the girdle is this many mm thick at its girdle line,\nat the thinnest point there -- same girdle-diameter mm\nconversion as Depth, so it costs several solves rather than one."
-                    : "Table width: this tier's own mast is searched (bisected)\nuntil the table facet's measured width matches this\nvalue in mm -- same girdle-diameter mm conversion as\nDepth, so it costs several solves rather than one.")));
-    // The accessible name of the constraint value field.
+                : (root.tier_constraint_kind == 6
+                    ? "Center point: the facets of this tier are cut until they meet in one\npoint on the stone's axis, the way a pavilion or a crown is started.\nIt needs no number: the program places the tier, and where it places\nit changes nothing about the stone. When another tier of the same\nblock states a depth, this tier follows from its meets instead."
+                    : (root.tier_constraint_kind == 4
+                        ? (root.share_on
+                            ? "Girdle thickness as a share of the stone's width: this tier's depth\nis searched until the girdle is that thick at its line, at the\nthinnest point there. It needs no stone size, and costs several\nsolves rather than one."
+                            : "Girdle thickness: this tier's own mast is searched (bisected)\nuntil the girdle is this many mm thick at its girdle line,\nat the thinnest point there -- same girdle-diameter mm\nconversion as Depth, so it costs several solves rather than one.")
+                        : (root.share_on
+                            ? "Table width as a share of the stone's width: this tier's depth is\nsearched until the table is that wide. It needs no stone size, and\ncosts several solves rather than one."
+                            : "Table width: this tier's own mast is searched (bisected)\nuntil the table facet's measured width matches this\nvalue in mm -- same girdle-diameter mm conversion as\nDepth, so it costs several solves rather than one.")))));
+    // The accessible name of the constraint value field. "Value in Millimeters" is test API.
     property <string> constraint_reader_label: root.tier_constraint_kind == 1
         ? "Facet Names This Facet Meets"
-        : (root.tier_constraint_kind == 2 ? "Exact Scale Value" : "Value in Millimeters");
+        : (root.tier_constraint_kind == 2
+            ? "Exact Scale Value"
+            : (root.share_on ? "Value in Percent of the Stone Width" : "Value in Millimeters"));
 
     // The relation the loaded tier's angle follows (`P1 - 2`), or "" for a free angle. The
     // Angle field then holds it after an "=" (`EditorInspector.angle_seed`).
@@ -254,7 +271,7 @@ export component TierFormTab inherits VerticalLayout {
     property <bool> error_is_inline: EditorModel.tier_form_error_field == "angle"
         || EditorModel.tier_form_error_field == "name"
         || EditorModel.tier_form_error_field == "indices"
-        || (EditorModel.tier_form_error_field == "constraint" && root.tier_constraint_kind != 0);
+        || (EditorModel.tier_form_error_field == "constraint" && root.tier_constraint_kind != 0 && root.tier_constraint_kind != 6);
 
     // Up and Down step the Angle text by 0.1 degrees (Shift 1, Ctrl 0.01), as the tier table's
     // cell does. Here it is local text only: nothing is committed until Save or Add Tier.
@@ -307,24 +324,64 @@ export component TierFormTab inherits VerticalLayout {
         }
     }
     // The Meets segments: the Simple interface leaves "Exact Scale Value" out unless the tier already
-    // uses it, so the segment index is the meet kind less one past it.
+    // uses it. Segment position and meet kind (the form's `constraint_kind`) are NOT the same
+    // number (Center, kind 6, sits third), so each way is spelled out:
+    //   position  Advanced (`meets_full`)          Simple, tier not on Scale
+    //   0         0 Vertex                         0 Vertex
+    //   1         1 Facets                         1 Facets
+    //   2         6 Center                         6 Center
+    //   3         2 Scale                          3 Depth
+    //   4         3 Depth                          4 Girdle
+    //   5         4 Girdle                         5 Table
+    //   6         5 Table                          (no segment)
+    // A Simple tier that already uses Scale (kind 2) shows the Advanced list.
     property <bool> meets_full: root.advanced || root.tier_constraint_kind == 2;
-    property <int> meets_picked: root.meets_full || root.tier_constraint_kind < 2 ? root.tier_constraint_kind : root.tier_constraint_kind - 1;
-    // What the value field holds for a meet kind: 0 nothing (vertex), 1 facet names, 2 a number.
+    pure function kind_at(full: bool, position: int) -> int {
+        return position <= 1 ? position : (position == 2 ? 6 : (full ? (position == 3 ? 2 : position - 1) : position));
+    }
+    pure function position_of(full: bool, kind: int) -> int {
+        return kind <= 1 ? kind : (kind == 6 ? 2 : (full ? (kind == 2 ? 3 : kind + 1) : kind));
+    }
+    property <int> meets_picked: root.position_of(root.meets_full, root.tier_constraint_kind);
+    // What the value field holds for a meet kind: 0 nothing (vertex, center point), 1 facet
+    // names, 2 a number.
     pure function meet_value_family(kind: int) -> int {
-        return kind <= 1 ? kind : 2;
+        return (kind == 0 || kind == 6) ? 0 : (kind == 1 ? 1 : 2);
+    }
+    // Girdle and Table take their value in millimeters or in percent of the stone's width. The
+    // unit starts on percent when the design has no stone size (a millimeter value would fail
+    // there), else on millimeters. Switching between Girdle and Table keeps it; every other
+    // kind turns it off.
+    function share_for_pick(kind: int) -> bool {
+        if kind != 4 && kind != 5 {
+            return false;
+        }
+        if root.tier_constraint_kind == 4 || root.tier_constraint_kind == 5 {
+            return root.tier_constraint_share;
+        }
+        return EditorModel.design_girdle_diameter_text == "";
     }
     function pick_meet(i: int) {
-        let kind = root.meets_full || i < 2 ? i : i + 1;
+        let kind = root.kind_at(root.meets_full, i);
         // The text of one family means nothing in another (a scale value is no facet name, and
         // facet names are no number): the field starts empty rather than being applied as is.
         if root.meet_value_family(kind) != root.meet_value_family(root.tier_constraint_kind) {
             root.tier_constraint_text = "";
         }
+        root.tier_constraint_share = root.share_for_pick(kind);
         root.tier_constraint_kind = kind;
         root.clear_field_error("constraint");
-        // A kind that needs a value waits for the value field; the vertex needs none.
-        if root.tier_constraint_kind == 0 || root.tier_constraint_text != "" {
+        // A kind that needs a value waits for the value field; the vertex and the center point
+        // need none.
+        if root.tier_constraint_kind == 0 || root.tier_constraint_kind == 6 || root.tier_constraint_text != "" {
+            root.commit_field();
+        }
+    }
+    // The unit switch beside a Girdle or Table value: applies at once when the field holds a value.
+    function pick_unit(i: int) {
+        root.tier_constraint_share = i == 1;
+        root.clear_field_error("constraint");
+        if root.tier_constraint_text != "" {
             root.commit_field();
         }
     }
@@ -337,6 +394,7 @@ export component TierFormTab inherits VerticalLayout {
             root.tier_angle = "90";
             root.tier_constraint_kind = 2;
             root.tier_constraint_text = "1";
+            root.tier_constraint_share = false;
             root.clear_field_error("angle");
             root.clear_field_error("constraint");
         }
@@ -402,7 +460,10 @@ export component TierFormTab inherits VerticalLayout {
             padding: 6px;
             spacing: 4px;
             WarningLine {
-                text: "You have unsaved changes to "
+                text: root.dirty_warning_refused
+                    ? "Your change to Tier #" + (root.loaded_tier_index + 1)
+                        + " cannot be applied (see the marked field). The table's selection has moved on, but this form still shows your draft."
+                    : "You have unsaved changes to "
                     + (root.loaded_tier_index < 0 ? "the new tier draft" : "Tier #" + (root.loaded_tier_index + 1))
                     + ". The table's selection has moved on, but this form still shows your draft.";
             }
@@ -618,18 +679,20 @@ export component TierFormTab inherits VerticalLayout {
     // tier table) is only ever solved.
     FormRow {
         label: "Meets";
-        tooltip: "How the depth is decided: an unnamed meet point, named facets, an\nexact scale value (an anchor), or a stated dimension in millimeters.\nThe Simple interface leaves out the exact scale value unless this\ntier already uses it; Advanced lists every choice. See the glossary.";
+        tooltip: "How the depth is decided: an unnamed meet point, named facets, a center\npoint, an exact scale value (an anchor), or a stated dimension in\nmillimeters or in percent of the stone's width. The Simple interface\nleaves out the exact scale value unless this tier already uses it;\nAdvanced lists every choice. See the glossary.";
         ChoiceSeg {
             horizontal-stretch: 1;
             enabled: root.unlocked;
             group_label: "Meets";
             font_size: 11px;
+            // The center point has no value row to carry its explanation, so the choice does.
+            hint: root.tier_constraint_kind == 6 ? root.constraint_hint : "";
             labels: root.meets_full
-                ? ["Vertex", "Facets", "Scale", "Depth", "Girdle", "Table"]
-                : ["Vertex", "Facets", "Depth", "Girdle", "Table"];
+                ? ["Vertex", "Facets", "Center", "Scale", "Depth", "Girdle", "Table"]
+                : ["Vertex", "Facets", "Center", "Depth", "Girdle", "Table"];
             reader_labels: root.meets_full
-                ? ["Unspecified Vertex", "Named Facet(s)", "Exact Scale Value", "Cut to Depth (mm)", "Girdle Thickness (mm)", "Table Width (mm)"]
-                : ["Unspecified Vertex", "Named Facet(s)", "Cut to Depth (mm)", "Girdle Thickness (mm)", "Table Width (mm)"];
+                ? ["Unspecified Vertex", "Named Facet(s)", "Center Point", "Exact Scale Value", "Cut to Depth (mm)", "Girdle Thickness (mm)", "Table Width (mm)"]
+                : ["Unspecified Vertex", "Named Facet(s)", "Center Point", "Cut to Depth (mm)", "Girdle Thickness (mm)", "Table Width (mm)"];
             picked: root.meets_picked;
             selected(i) => { root.pick_meet(i); }
         }
@@ -637,9 +700,10 @@ export component TierFormTab inherits VerticalLayout {
     // The constraint value row. Its per-kind explanation is the label cell's tooltip
     // (`constraint_hint`), so the row costs one input height.
     // Red border for a constraint error: an unresolved name, an empty value, or not a number.
-    if root.tier_constraint_kind != 0: FormRow {
+    // The vertex and the center point take no value, so they have no row.
+    if root.tier_constraint_kind != 0 && root.tier_constraint_kind != 6: FormRow {
         label: root.tier_constraint_kind == 1 ? "Facet Names"
-            : (root.tier_constraint_kind == 2 ? "Scale Value" : "Value (mm)");
+            : (root.tier_constraint_kind == 2 ? "Scale Value" : (root.share_on ? "Value (%)" : "Value (mm)"));
         tooltip: root.constraint_hint;
         invalid: root.constraint_field_invalid;
         error: root.constraint_error;
@@ -669,9 +733,20 @@ export component TierFormTab inherits VerticalLayout {
                 root.commit_field();
             }
         }
-        // Three targets are in millimetres (unlike kind 2's model-unit scale value).
+        // Girdle and Table take millimeters or a percent of the stone's width: a two-way switch.
+        if root.tier_constraint_kind == 4 || root.tier_constraint_kind == 5: ChoiceSeg {
+            width: 84px;
+            enabled: root.unlocked;
+            group_label: "Unit";
+            font_size: 11px;
+            labels: ["mm", "%"];
+            reader_labels: ["Millimeters", "Percent of the Stone Width"];
+            picked: root.tier_constraint_share ? 1 : 0;
+            selected(i) => { root.pick_unit(i); }
+        }
+        // Depth is in millimeters only (unlike kind 2's model-unit scale value).
         // A cell of its own, so the unit neither shrinks the field nor crowds its right edge.
-        if root.tier_constraint_kind >= 3: Rectangle {
+        if root.tier_constraint_kind == 3: Rectangle {
             width: 26px;
             Text {
                 x: 0px;
@@ -768,6 +843,7 @@ export component TierFormTab inherits VerticalLayout {
             root.tier_angle = "90";
             root.tier_constraint_kind = 2;
             root.tier_constraint_text = "1";
+            root.tier_constraint_share = false;
             root.clear_field_error("angle");
             root.clear_field_error("constraint");
         }

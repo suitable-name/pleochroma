@@ -65,9 +65,7 @@ pub fn summarize(data: &DeepSolveResultData, design: &Design, stale: bool) -> Su
 #[must_use]
 pub fn failure_status(message: &str, missing_anchor: bool) -> String {
     if missing_anchor {
-        format!(
-            "Deep Solve failed: {message} -- add an Exact scale value tier there and Solve first."
-        )
+        format!("Deep Solve failed: {message} -- give that block an anchor and Solve first.")
     } else if message.ends_with('.') {
         message.to_owned()
     } else {
@@ -244,7 +242,7 @@ mod tests {
     fn a_missing_anchor_names_the_fix() {
         let text = failure_status("tier 3 has no anchor", true);
         assert!(text.starts_with("Deep Solve failed: tier 3 has no anchor"));
-        assert!(text.ends_with("add an Exact scale value tier there and Solve first."));
+        assert!(text.ends_with("give that block an anchor and Solve first."));
     }
 
     #[test]

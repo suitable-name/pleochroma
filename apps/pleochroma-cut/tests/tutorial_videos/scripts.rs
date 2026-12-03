@@ -41,6 +41,8 @@ mod optical_routes;
 mod optimizing_routes;
 #[path = "scripts_palette.rs"]
 mod palette;
+#[path = "paths_routes.rs"]
+mod paths_routes;
 #[path = "pick_routes.rs"]
 mod pick_routes;
 #[path = "planner_routes.rs"]
@@ -79,6 +81,11 @@ impl Film<'_> {
         // The Rough Planner in-depth lessons: every step is routed by `planner_routes.rs`.
         if self.id.starts_with("library-planner-") {
             planner_routes::drive(self, n)?;
+            return Ok(true);
+        }
+        // The Explore Paths lesson: every step is routed by `paths_routes.rs`.
+        if paths_routes::handles(&self.id) {
+            paths_routes::drive(self, n)?;
             return Ok(true);
         }
         // The Crystal Axis lessons: every step is routed by `crystal_axis_routes.rs`.

@@ -142,8 +142,10 @@ fn solved(design: &Design) -> Option<Vec<SolvedTier>> {
 /// their flat default.
 ///
 /// The fields are `EditorTierItem::kind`/`tool_line`, `AngleItem::second_line`,
-/// `EditorTierItem::relation_text` and `EditorTierItem::frosting_text`. A flat row that
-/// carries a concave value, a relation or frosting keeps the field in the dump and fails the pin.
+/// `EditorTierItem::relation_text`, `EditorTierItem::frosting_text` and
+/// `EditorTierItem::constraint_share` (the flag of a target given as a share of the width). A flat
+/// row that carries a concave value, a relation, frosting or a share keeps the field in the dump
+/// and fails the pin.
 /// (The leading space keeps `constraint_kind` out of it.)
 fn without_flat_defaults(dump: &str) -> String {
     dump.replace(" kind: 0, ", " ")
@@ -153,6 +155,7 @@ fn without_flat_defaults(dump: &str) -> String {
         .replace("frosting_text: \"\", ", "")
         .replace(", frosting_text: \"\"", "")
         .replace("second_line: \"\", ", "")
+        .replace("constraint_share: false, ", "")
 }
 
 /// Prints every dump whose hash is not the pinned one, so a failing pin shows the text it covers.
@@ -226,7 +229,7 @@ fn tier_rows_and_formats_are_pinned() {
             761_389_637_856_618_493,
             3_122_411_685_594_035_671,
             267_159_621_429_231_893,
-            5_527_885_909_529_035_141,
+            270_766_022_055_732_859,
             17_206_618_785_430_422_565,
         ],
     );
@@ -241,7 +244,8 @@ fn tier_rows_and_formats_are_pinned() {
     // The three template fixtures store their tiers in cutting order (pavilion first, table
     // last), and their solved rows carry the culet's small-facet warning, which reads "is only
     // the size of a square ... of the stone's width across". The chips hash covers
-    // `index_chip_items`.
+    // `index_chip_items`. The fourth fixture has no anchor, so its rows carry the missing-anchor
+    // sentence, which names Center Point since 2026-12-02.
     assert_eq!(
         (got, fnv1a(chips.as_bytes())),
         (
@@ -249,7 +253,7 @@ fn tier_rows_and_formats_are_pinned() {
                 761_389_637_856_618_493,
                 3_122_411_685_594_035_671,
                 267_159_621_429_231_893,
-                5_527_885_909_529_035_141,
+                270_766_022_055_732_859,
                 17_206_618_785_430_422_565,
             ],
             8_329_660_661_060_172_670

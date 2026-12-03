@@ -188,6 +188,12 @@ const TABLE_NY: f64 = 1.0 - 1e-6;
 /// Computed from the IEEE exponent and mantissa (`scale = m * 2^k`, `m` in
 /// `[1, 2)`; the result is `2^k` when `m < sqrt(2)`, else `2^(k+1)`), with no
 /// platform `log2`/`powi`. The exponent is clamped to the normal range.
+///
+/// A subnormal input is not a no-op: it is lifted by `2^64` into the normal range, its
+/// exponent is read there and the lift is subtracted again, so it rounds like any other
+/// positive value. Only zero, a negative value, NaN and infinity return `1.0`. The callers
+/// pass the largest `|offset|` of the planes, so a subnormal reaches this only when every
+/// offset of the design is subnormal.
 pub(super) fn pow2_scale_norm(scale: f64) -> f64 {
     const MANTISSA: u64 = (1 << 52) - 1;
     /// 2^64, lifts a subnormal into the normal range.

@@ -22,6 +22,7 @@ Commands:
   metrics   Windowing, brilliance, extinction, fire and the proportions of the stone.
   validate  Manufacturability warnings and the overall Good / Check / Problem verdict.
   optimize  Search for better facet angles and optionally save the best result.
+  explore   Look for different, cuttable ways to continue a design (Design Paths).
   retarget  Adapt the angles to another material with the dialog's validity gate.
   sweep     Score one tier over a range of angles.
   snap-meets  Move tiers that reach no meet point onto the nearest point on the stone.
@@ -34,6 +35,7 @@ Commands:
 
 render and tilt-video take a job file instead of a design: pleochroma-cli render --help.
 sapphire takes dopants instead of a design: pleochroma-cli sapphire --help.
+explore takes one design, not several: pleochroma-cli explore --help.
 
 Options for every command:
   -h, --help     Show the page of a command (pleochroma-cli retarget --help).
@@ -168,7 +170,7 @@ warnings. Exit code 2 when the design does not solve or does not close.
 
 const METRICS: &str = "\
 Usage: pleochroma-cli metrics <design>... [--material NAME | --ri N] [--tilt]
-                              [--tilt-range DEG] [--aset-grid] [--ri-range]
+                              [--tilt-range DEG] [--aset-grid] [--ri-range] [--pattern]
                               [--json | --csv] [--lighting NAME]
                               [--out FILE | --out-dir DIR] [--db FILE]
 
@@ -191,6 +193,26 @@ pose evaluations, each in a flat material of the step's index; the design's own 
 material, or --ri) only picks the own row. --json adds an ri_range object with the same rows
 and bounds. With --csv the report is that table (a header line, the own row, then one
 line per step, the bounds repeated on each line) instead of the one row of figures.
+
+With --pattern the report adds the figures of the face pattern, by region: the center, the
+mid ring, the rim and the whole face. They come from one stack of 13 poses on a 64 x 64 grid
+(table up, then the stone rocked 2, 4 and 6 degrees about two axes). Per region: Bright, Viewer's
+reflection and Dark (shares of the cells table up), the light mix (High light, Low light,
+Overhead, and Light mix from 0 to 100), Static area, Flashes when rocked, Pattern size, Sparkle,
+Direction spread (degrees), Virtual facets (a count) and Overhead contrast. Face-wide it adds the
+dark pocket, the windowing at 5, 10, 15 and 20 degrees of tilt, and the pattern model version.
+It also prints both terms of Scintillation side by side: table_up_scintillation_rock_pct (the
+rock term, the figure printed as table_up_scintillation_pct) and table_up_scintillation_yaw_pct
+(the yaw term it replaced), for comparing the two. The pattern follows --lighting; the app's
+Paths ratings always use the grading tray, the default. The pattern figures are start values
+until they are calibrated. They take a few seconds. The text report prints them in their own
+blocks, --json adds them to figures, and --csv appends them as the last columns before
+tilt_range_deg. The tilt rows stay the --tilt means: --pattern adds no second tilt figure.
+The region figures are printed for two grids, the second shifted by half a cell (keys with the
+prefix pattern_grid2_), so that the sampling noise can be read off the difference. For a
+colored stone it also prints the lightness (L*) of the center, the mid ring and the rim
+(pattern_center_lightness, pattern_mid_lightness, pattern_rim_lightness); they are empty for a
+material that does not absorb light.
 
 Contrast (0 to 100) is Pleochroma's own measure: 100 times the mean difference in Blue share
 between neighboring spots of the 18 x 18 face-up grid (left-right and up-down pairs of
@@ -224,6 +246,8 @@ Two girdle figures, both as a percentage of the width:
                     or 90; default 90).
   --ri-range        Also trace the range of refractive indices the stone works in.
   --aset-grid       Also print the 18 x 18 Blue shares Contrast is computed from (text only).
+  --pattern         Also report the face pattern by region, the dark pocket, the windowing at
+                    small tilts and both terms of Scintillation.
   --json | --csv    Print JSON, or a header line and one row, instead of text.
   --lighting NAME   The light the score is taken under (default grading, the grading tray).
   --out FILE        Write the report to FILE instead of printing it.
@@ -293,6 +317,66 @@ Without --keep-look the table also says whether each candidate keeps the design'
   --out FILE         Save the best candidate as a .psdd file.
   --out-dir DIR      With several designs: save each best candidate as DIR/<name>.psdd.
   --db FILE          A design library, for custom materials.
+";
+
+const EXPLORE: &str = "\
+Usage: pleochroma-cli explore <design> [--material NAME | --ri N]
+                              [--budget quick|standard|thorough] [--rate-tilt 30|90]
+                              [--paths N] [--seed N] [--moves LIST] [--block pavilion|crown]
+                              [--keep-outline yes|no] [--keep-meets yes|no]
+                              [--add-facets yes|no] [--remove-merge yes|no]
+                              [--table-crown yes|no]
+                              [--json | --csv] [--out FILE] [--write-designs DIR]
+                              [--quiet] [--db FILE]
+
+Design Paths from a script: looks for different, cuttable ways to continue a design, as the Paths
+mode of the editor does, and prints what it found. Optimize only turns facet angles; this adds,
+splits, merges and removes tiers, changes the table and the crown and turns index sets, and keeps
+only what a cutter can still cut: a closed stone, a level girdle, no new tier without a meet point,
+no facet too small to polish. The design is never changed: a path is a report, and --write-designs
+writes each one as a new .psdd file for inspection (never over the input).
+
+The report starts with the design's figures and the weaknesses found in it, then lists the paths:
+for each the move type and its parameters, the weakness it addresses, every figure with its change
+against your design, the cuttability badges (Meet-point appears only when no tier lacks a meet
+point), the utility and the costs. It ends with what was tried: for each move type the designs
+tried and why they were dropped. Everything is scored on this computer under the grading tray, so
+there is no --lighting. explore takes one design.
+
+  --material NAME   Score in this material instead of the design's own.
+  --ri N            Score in a material of this refractive index.
+  --budget SIZE     quick, standard (default) or thorough: how many designs are tried and how far
+                    each is refined. Quick tries at most six move types and does not refine.
+  --rate-tilt DEG   The range the tilt is rated over, 30 (default) or 90 degrees from table up.
+                    The tilt rows are headed \"Rated tilt, to ±30°\" (or ±90°), and the JSON and
+                    the CSV carry tilt_rating_range_deg. There is no --tilt-range: the displayed
+                    tilt average of a path is metrics --tilt --tilt-range DEG on the design
+                    --write-designs wrote.
+  --paths N         The most paths to return, 1 to 10 (default 8).
+  --seed N          The run seed (default 0). The same inputs give the same result.
+  --moves LIST      Only these move types, separated by commas: culet, split, table, star,
+                    crown, pavilion, break, girdle, merge, remove, pair or turn. M1 to M12 name
+                    them in that order too. --families is the same flag.
+  --block NAME      Only the pavilion or only the crown.
+  --keep-outline yes|no
+                    Keep the girdle outline (default yes). With no, girdle facets (girdle) are
+                    tried too and a path may change the outline; it is badged Outline changed.
+  --keep-meets yes|no
+                    Refuse a design with more tiers without a meet point than yours (default yes).
+  --add-facets yes|no
+                    May add facets: culet, split, star and break (default yes).
+  --remove-merge yes|no
+                    May merge or remove tiers: merge and remove (default yes).
+  --table-crown yes|no
+                    May change the table: table (default yes).
+  --json | --csv    JSON with sorted keys, or a header line, a row for your design and a row for
+                    each path. Both carry model_version, pattern_model_version and
+                    tilt_rating_range_deg.
+  --out FILE        Write the report to FILE instead of printing it.
+  --write-designs DIR
+                    Write each path as DIR/<design>_path<NN>_<move>.psdd. DIR must exist.
+  --quiet           Print no progress lines on standard error.
+  --db FILE         A design library, for custom materials.
 ";
 
 const RETARGET: &str = "\
@@ -1071,6 +1155,7 @@ pub fn text(topic: Topic) -> String {
         Topic::Metrics => METRICS,
         Topic::Validate => VALIDATE,
         Topic::Optimize => OPTIMIZE,
+        Topic::Explore => EXPLORE,
         Topic::Retarget => RETARGET,
         Topic::Sweep => SWEEP,
         Topic::SnapMeets => SNAP_MEETS,
@@ -1103,7 +1188,8 @@ pub fn text(topic: Topic) -> String {
 mod tests {
     use super::*;
 
-    const EVERY_TOPIC: [Topic; 16] = [
+    const EVERY_TOPIC: [Topic; 17] = [
+        Topic::Explore,
         Topic::Sapphire,
         Topic::Materials,
         Topic::Render,
@@ -1140,6 +1226,7 @@ mod tests {
             (Topic::Metrics, "metrics"),
             (Topic::Validate, "validate"),
             (Topic::Optimize, "optimize"),
+            (Topic::Explore, "explore"),
             (Topic::Retarget, "retarget"),
             (Topic::Sweep, "sweep"),
             (Topic::SnapMeets, "snap-meets"),
@@ -1169,6 +1256,7 @@ mod tests {
             "metrics",
             "validate",
             "optimize",
+            "explore",
             "retarget",
             "sweep",
             "snap-meets",
@@ -1451,7 +1539,7 @@ mod tests {
 
     #[test]
     fn each_page_names_the_flags_its_command_takes() {
-        let flags: [(Topic, &[&str]); 5] = [
+        let flags: [(Topic, &[&str]); 6] = [
             (Topic::Info, &["--json", "--out", "--out-dir", "--db"]),
             (Topic::Solve, &["--out", "--out-dir", "--json", "--db"]),
             (
@@ -1463,6 +1551,7 @@ mod tests {
                     "--tilt-range",
                     "--aset-grid",
                     "--ri-range",
+                    "--pattern",
                     "--json",
                     "--csv",
                     "--lighting",
@@ -1500,8 +1589,54 @@ mod tests {
                     "--out-dir",
                 ],
             ),
+            (
+                Topic::Explore,
+                &[
+                    "--material",
+                    "--ri",
+                    "--budget",
+                    "--rate-tilt",
+                    "--paths",
+                    "--seed",
+                    "--moves",
+                    "--families",
+                    "--block",
+                    "--keep-outline",
+                    "--keep-meets",
+                    "--add-facets",
+                    "--remove-merge",
+                    "--table-crown",
+                    "--json",
+                    "--csv",
+                    "--out",
+                    "--write-designs",
+                    "--quiet",
+                    "--db",
+                ],
+            ),
         ];
         assert_pages_name_their_flags(&flags);
+    }
+
+    /// The explore page lists every move type word and says what the tilt rows are headed, that
+    /// there is no `--lighting` and that it takes one design.
+    #[test]
+    fn the_explore_page_names_every_move_type_and_the_rated_tilt_heading() {
+        let page = text(Topic::Explore);
+        for (word, _) in crate::args::FAMILY_NAMES {
+            assert!(page.contains(word), "the explore page lacks {word}");
+        }
+        for phrase in [
+            "Rated tilt, to \u{b1}30\u{b0}",
+            "tilt_rating_range_deg",
+            "pattern_model_version",
+            "no --lighting",
+            "takes one design",
+            "Meet-point appears only when no tier lacks a meet",
+        ] {
+            assert!(page.contains(phrase), "the explore page lacks {phrase:?}");
+        }
+        assert!(text(Topic::Root).contains("explore takes one design"));
     }
 
     #[test]

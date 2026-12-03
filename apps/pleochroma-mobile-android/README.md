@@ -5,7 +5,7 @@ The phone and tablet app: a touch-first [Slint](https://slint.dev) UI over
 Kotlin `NativeActivity` shim. The same UI also runs in a desktop window for development
 (the desktop preview, below).
 
-**Status.** Version 0.12.2 (versionCode 15), public on
+**Status.** Version 0.12.3 (versionCode 20), public on
 [Google Play](https://play.google.com/store/apps/details?id=com.indicatrixsuite.mobile). Anyone can also build the app and install it on their own
 Android phone or tablet: a debug APK from Android Studio or from `gradlew assembleDebug` plus
 `adb install` (see "Build and run"). The same UI also runs in a desktop window with the
@@ -50,7 +50,7 @@ apps/pleochroma-mobile-android/
   android/                    the Gradle project (Kotlin side, manifest, cargo-ndk task)
 ```
 
-Package and application id: `com.indicatrixsuite.mobile`. versionName 0.12.2, versionCode 15,
+Package and application id: `com.indicatrixsuite.mobile`. versionName 0.12.3, versionCode 20,
 minSdk 28, targetSdk 37, compileSdk 37, ABI `arm64-v8a`.
 
 ## One-time setup (Windows)
@@ -290,17 +290,16 @@ Progress and the actual backend remain visible in the normal-size preview.
   state). Server jobs refuse color-zoned materials, and a worker renders them on its CPU
   lane. Automatic rendering stays on-device. Remote paths need validation against a
   real coordinator and worker.
-- **External mouse wheel.** The Android adapter of Slint 1.18.1 has a `todo!()` for scroll
-  events (mouse wheel, trackpad scroll). The vendored copy of
-  `i-slint-backend-android-activity` (`[patch.crates-io]`) reports such an event as
-  unhandled instead of panicking, so the wheel does nothing in the app; scrolling by touch
-  is unaffected. Forwarding the wheel to Slint is not implemented.
+- **External mouse wheel.** Slint 1.19.1 forwards a mouse wheel or a trackpad scroll to the
+  app as a scroll event (its Android adapter had a `todo!()` there before, which the vendored
+  copy of `i-slint-backend-android-activity` answered as unhandled). The vendored copy now
+  carries upstream's code for it unchanged. Scrolling by wheel has not been tried on a device.
 - **Back navigation validation.** API 33+ uses the app-owned dispatcher paired with
   the pinned Slint backend ownership patch; API 28–32 retains the legacy key route.
   Root navigation belongs to Android, and cancelled predictive gestures do not commit
   navigation. Device validation remains required on API 28/32, 33, 34/35 and 36,
   Pixel and Samsung, gesture/three-button navigation, IME, rotation and rapid actions.
-  See `vendor/slint-android-activity-1.19.0/PATCH.md`; do not independently change the
+  See `vendor/slint-android-activity-1.19.1/PATCH.md`; do not independently change the
   manifest ownership metadata or dispatcher opt-in.
 
 - **Soft keyboard.** Slint drives the keyboard through its own Java helper; numeric entry

@@ -35,8 +35,11 @@ impl TrainingRunner {
         let val = s.last_validation.as_ref().filter(|v| v.designs > 0);
         let imitation = last_imitation.unwrap_or_default();
         let log_std = &self.net.log_std_raw;
-        let mean_log_std =
-            log_std.iter().map(|&raw| bounded_log_std(raw)).sum::<f32>() / log_std.len() as f32;
+        let mean_log_std = if log_std.is_empty() {
+            0.0
+        } else {
+            log_std.iter().map(|&raw| bounded_log_std(raw)).sum::<f32>() / log_std.len() as f32
+        };
         IterationMetricPoint {
             diagnostics: s.diagnostics,
             replay_rows: Some(self.aggregate.len()),
@@ -92,6 +95,10 @@ impl TrainingRunner {
             action_samples: imitation.action_samples,
             rejected_action_samples: imitation.rejected_action_samples,
             gain_loss: imitation.gain_loss,
+            zero_loss: imitation.zero_loss,
+            zero_sens: imitation.zero_sens,
+            zero_action: imitation.zero_action,
+            zero_gain: imitation.zero_gain,
             skipped_minibatches: imitation.skipped_minibatches,
             labelled_samples: s.labelled_samples,
             component_support: imitation.component_support,
@@ -213,6 +220,8 @@ impl TrainingRunner {
                 super::EvalFidelity::Full => "full",
             }
             .to_owned(),
+            // Descriptive constants of the sampling design in `runner_env::sampled_context`,
+            // not per-run configuration; keep them in sync with that function.
             shape_target_sampling: "episode-seeded: none/table/crown/both".to_owned(),
             full_fidelity_frac: self.cfg.full_fidelity_frac,
             lighting_sampling: "episode-seeded: iso/daylight/incandescent/ring/shop/tray/aset"

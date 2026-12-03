@@ -13,7 +13,7 @@ use super::{
         evaluate_objective_finished_under, evaluate_objective_with_tone_finished_under_cancellable,
         evaluate_objective_with_tone_finished_under_threaded,
     },
-    options::{OptimizeOptions, ShapeTarget},
+    options::{OptimizeOptions, PatternTerm, ShapeTarget},
     space::SearchSpace,
 };
 use crate::{
@@ -37,7 +37,7 @@ use pleochroma::{
 };
 use std::borrow::Cow;
 
-pub(super) use super::scored_stone::ScoredStone;
+pub(super) use super::{pattern_term::pattern_penalty, scored_stone::ScoredStone};
 #[path = "candidate_warnings.rs"]
 mod warnings;
 pub(super) use warnings::{BaselineWarningCounts, manufacturability_regressed};
@@ -419,6 +419,7 @@ pub(super) fn evaluate_candidate(
         guard,
         None,
         shape_target,
+        None,
         preform_volume,
         None,
         None,
@@ -463,6 +464,7 @@ pub(super) fn evaluate_candidate_controlled(
     guard: Option<&ShapeGuard>,
     look: Option<LookGate<'_>>,
     shape_target: Option<ShapeTarget>,
+    pattern_term: Option<PatternTerm>,
     preform_volume: Option<f64>,
     presolved: Option<Certified>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -541,6 +543,15 @@ pub(super) fn evaluate_candidate_controlled(
     if shape_target.is_some() {
         score += shape_penalty(shape_target, metrics.as_ref(), &mesh, &planes);
     }
+    if pattern_term.is_some() {
+        // A stopped trace is a cancelled search: the candidate is not scored.
+        let Some(penalty) =
+            pattern_penalty(pattern_term, stone.finished(), material, lighting, cancel)
+        else {
+            return CandidateOutcome::Rejected;
+        };
+        score += penalty;
+    }
     if !score.is_finite() {
         return CandidateOutcome::Rejected;
     }
@@ -575,6 +586,7 @@ pub(super) fn evaluate_in_context(design: &Design, ctx: &SearchContext) -> Candi
         ctx.guard,
         ctx.look_gate,
         ctx.shape_target,
+        ctx.pattern_term,
         ctx.preform_volume,
         presolved,
         ctx.cancel,
@@ -654,6 +666,9 @@ pub(super) struct SearchContext<'a> {
     /// The table size and ratio every score is penalised for drifting from, when the
     /// request asked for it.
     pub(super) shape_target: Option<ShapeTarget>,
+    /// The pattern term every score pays, when the request asked for one and its weight is
+    /// active ([`OptimizeOptions::active_pattern_term`]).
+    pub(super) pattern_term: Option<PatternTerm>,
     /// The starting design's preform volume ([`preform_volume`]), measured once per run: the
     /// search never writes `design.preform`, so every candidate shares it.
     pub(super) preform_volume: Option<f64>,

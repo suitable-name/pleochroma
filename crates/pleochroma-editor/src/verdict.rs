@@ -17,6 +17,11 @@
 //!   ([`FixPlan::confirm`]) to ask before it is applied.
 //! - [`judge_snap`] is the snap to meet points' safety rule, shared by its fix and the CLI.
 //!
+//! - [`pattern_note()`] is the note of Design Paths: when a caller hands in a stored sensing
+//!   result of the current design ([`VerdictInputs::with_sense`]), the most severe weakness of
+//!   a detector that feeds it becomes one note ([`ReasonKind::Pattern`]) with the action
+//!   [`FixAction::ExplorePaths`]. It is a note, never a Check, and it never changes the level.
+//!
 //! The optical figures (windowing, extinction, brilliance with the table up) take a few
 //! milliseconds to measure and so are an OPTIONAL input: a caller measures them off the UI
 //! thread and re-evaluates when they arrive.
@@ -34,6 +39,7 @@ mod fix_text;
 mod gather;
 mod measured;
 mod meets;
+mod pattern_note;
 mod snap;
 #[cfg(test)]
 mod tests;
@@ -50,6 +56,9 @@ pub use axis::{AxisFact, axis_fact};
 pub use fix::{FixPlan, QUICK_ADD_TABLE_MAST, plan_fix, steep_target_deg};
 pub use gather::gather;
 pub use meets::{FloatingTier, GirdleLevelFact, LostPick, MeetFacts};
+pub use pattern_note::{
+    PATTERN_NOTE_HEADLINE_TAIL, PATTERN_NOTE_KINDS, PatternNote, feeds_pattern_note, pattern_note,
+};
 pub use snap::{CutAway, SnapOutcome, SnapRefusal, judge_snap};
 pub use vanish_notice::{
     VanishEntry, VanishNotice, VanishSnapshot, vanish_notice, vanish_snapshot,
@@ -174,6 +183,9 @@ pub enum ReasonKind {
     /// How the crystal axis stands against the material's usual orientation: a note only
     /// ([`Level::Good`]), never a Check or a Problem.
     CrystalAxis,
+    /// What the sensing of Design Paths found about the pattern of the stone: a note only
+    /// ([`Level::Good`]), never a Check or a Problem, with the action to explore paths.
+    Pattern,
 }
 
 /// A change that can fix a [`Reason`]. Each is planned by [`plan_fix`] and applied as one
@@ -210,6 +222,9 @@ pub enum FixAction {
     /// to one, to the nearest point already on the stone when it is cut
     /// ([`pleochroma_cut_core::Design::snap_depths_to_meets`]).
     SnapToMeets,
+    /// Open the Paths mode and start from this design. It plans no edit: the desktop opens
+    /// the mode ([`FixAction::opens_paths`]) and [`plan_fix`] refuses it.
+    ExplorePaths,
 }
 
 /// One thing the verdict found.
@@ -218,7 +233,8 @@ pub struct Reason {
     /// What it is about.
     pub kind: ReasonKind,
     /// How serious it is ([`Level::Check`] or [`Level::Problem`]); [`Level::Good`] only for an
-    /// informational note ([`ReasonKind::CrystalAxis`]), which never changes the verdict.
+    /// informational note ([`ReasonKind::CrystalAxis`], [`ReasonKind::Pattern`]), which never
+    /// changes the verdict.
     pub level: Level,
     /// One plain sentence.
     pub text: String,
@@ -241,6 +257,22 @@ pub struct Verdict {
     pub headline: String,
     /// Every reason, the worst first.
     pub reasons: Vec<Reason>,
+}
+
+impl Verdict {
+    /// This verdict with the action of the pattern note taken off.
+    ///
+    /// While the guide locks the Advanced group the note shows without its action. The words,
+    /// the level and the headline stay.
+    #[must_use]
+    pub fn without_pattern_action(mut self) -> Self {
+        for reason in &mut self.reasons {
+            if reason.kind == ReasonKind::Pattern {
+                reason.fix = None;
+            }
+        }
+        self
+    }
 }
 
 /// Whether, and how well, the design solves.
@@ -324,6 +356,9 @@ pub struct VerdictInputs {
     /// How the crystal axis stands against the material's orientation rule, when the material
     /// has one: an informational note, see [`axis_fact`].
     pub axis: Option<AxisFact>,
+    /// The note about the pattern, when a stored sensing result of this design generation was
+    /// handed in and one of its weaknesses feeds the note ([`pattern_note()`]).
+    pub pattern: Option<PatternNote>,
     /// The tiers with no point to cut to, when the stone closes.
     pub meets: Option<MeetFacts>,
     /// The girdle, when it is not level.
@@ -688,12 +723,25 @@ fn windowing_reasons(inputs: &VerdictInputs) -> Vec<Reason> {
 }
 
 /// The headline for `level` and the sorted `reasons`.
+///
+/// A good verdict with the pattern note says so in one more sentence. Any other level keeps its
+/// headline, because a note is not a thing to check.
 fn headline_for(level: Level, reasons: &[Reason], with_optics: bool) -> String {
-    // A note at `Level::Good` (the crystal axis) is not a thing to check.
+    // A note at `Level::Good` (the crystal axis, the pattern) is not a thing to check.
     let things = reasons.iter().filter(|r| r.level != Level::Good).count();
     match level {
-        Level::Good if with_optics => "Looks good: closes, no warnings, little windowing.".into(),
-        Level::Good => "Looks good: closes, no warnings.".into(),
+        Level::Good => {
+            let base = if with_optics {
+                "Looks good: closes, no warnings, little windowing."
+            } else {
+                "Looks good: closes, no warnings."
+            };
+            if reasons.iter().any(|r| r.kind == ReasonKind::Pattern) {
+                format!("{base} {PATTERN_NOTE_HEADLINE_TAIL}")
+            } else {
+                base.to_string()
+            }
+        }
         Level::Check => format!("Check {things} thing{}.", plural(things)),
         Level::Problem => {
             if let Some(first) = reasons
@@ -787,7 +835,11 @@ pub fn evaluate(inputs: &VerdictInputs) -> Verdict {
             inputs.small_tilt_windowing_pct,
         ));
     }
-    // An informational note at `Level::Good`: sorted last, never the verdict's level.
+    // Informational notes at `Level::Good`: sorted last (the pattern note before the crystal
+    // axis note), never the verdict's level.
+    if let Some(note) = &inputs.pattern {
+        reasons.push(pattern_note::reason_of(note));
+    }
     if let Some(fact) = &inputs.axis {
         reasons.push(axis::reason_of(fact));
     }

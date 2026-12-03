@@ -8,7 +8,10 @@
 //! The row/option models are updated *in place* (`set_row_data`): replacing a `for` model
 //! mid-drag would recreate the delegates and cancel the slider drag in progress.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
@@ -27,8 +30,12 @@ use super::{
 };
 use crate::{
     MainWindow, PhysicsAddOption, PhysicsCheckReason, PhysicsFermiColumn, PhysicsFermiLevel,
-    PhysicsRow, PhysicsTreatment, PhysicscolorModel, ViewportModel,
+    PhysicsFound, PhysicsRow, PhysicsTreatment, PhysicscolorModel, ViewportModel,
     bridge::render_thread::RenderContext,
+    color_search::{
+        box_of_elements, elements_of_box, evals_of, items_of, parse_budget, store_budget,
+        store_max_elements, stored_budget, stored_max_elements,
+    },
 };
 
 type SharedState = Arc<Mutex<PhysicsState>>;
@@ -175,6 +182,8 @@ fn push_view(ui: &MainWindow, view: &PhysicsView, prefill: Option<&Prefill>) {
     model.set_reference_path_mm(view.reference_path_mm);
     model.set_path_hint(view.path_hint.clone().into());
     model.set_solving(view.solving);
+    model.set_solve_progress(view.progress_text.clone().into());
+    model.set_can_stop(view.can_stop);
     model.set_can_undo(view.can_undo);
     model.set_can_redo(view.can_redo);
     model.set_optics_locked(view.active && view.optics_locked);
@@ -279,7 +288,7 @@ fn push_chart(model: &PhysicscolorModel<'_>, g: &GrowthView) {
     model.set_check_reasons(ModelRc::new(VecModel::from(reasons)));
 }
 
-/// Pushes the host names, component rows, add options and treatments of `view`.
+/// Pushes the host names, component rows, add options, treatments and found recipes of `view`.
 fn push_lists(model: &PhysicscolorModel<'_>, view: &PhysicsView) {
     let host_names: Vec<SharedString> = view.host_names.iter().map(SharedString::from).collect();
     if model.get_host_names().row_count() != host_names.len() {
@@ -346,6 +355,23 @@ fn push_lists(model: &PhysicscolorModel<'_>, view: &PhysicsView) {
     ) {
         model.set_treatments(fresh);
     }
+    let found: Vec<PhysicsFound> = view
+        .found
+        .iter()
+        .map(|f| PhysicsFound {
+            label: f.label.clone().into(),
+            delta_text: f.delta_text.clone().into(),
+            current: f.current,
+        })
+        .collect();
+    if let Some(fresh) = sync_model(
+        &model.get_found(),
+        found,
+        |a, b| a.label == b.label,
+        |a, b| a != b,
+    ) {
+        model.set_found(fresh);
+    }
 }
 
 impl Ctrl {
@@ -367,6 +393,7 @@ impl Ctrl {
         };
         if let Some(job) = job {
             self.worker.submit(job);
+            start_progress_ticker(self);
         }
         push_view(&ui, &view, prefill.as_ref());
     }
@@ -379,6 +406,37 @@ impl Ctrl {
             .stone_width_mm;
         lock(&self.state).stone_width_mm = mm;
     }
+}
+
+/// How often the progress line of a running solve is refreshed.
+const PROGRESS_TICK: Duration = Duration::from_millis(250);
+
+thread_local! {
+    /// Refreshes the progress line while a solve runs (a timer of the UI thread).
+    static PROGRESS_TIMER: slint::Timer = slint::Timer::default();
+}
+
+/// Starts the ticker that refreshes the progress line of the solve just submitted. It stops
+/// itself once no solve runs; a finished solve's own push has emptied the line by then.
+fn start_progress_ticker(ctrl: &Ctrl) {
+    let state = Arc::clone(&ctrl.state);
+    let ui_weak = ctrl.ui.clone();
+    PROGRESS_TIMER.with(|timer| {
+        timer.start(slint::TimerMode::Repeated, PROGRESS_TICK, move || {
+            let (text, can_stop) = {
+                let state = lock(&state);
+                (state.progress_text(), state.can_stop())
+            };
+            if text.is_empty() {
+                PROGRESS_TIMER.with(slint::Timer::stop);
+            }
+            if let Some(ui) = ui_weak.upgrade() {
+                let model = ui.global::<PhysicscolorModel>();
+                model.set_solve_progress(text.into());
+                model.set_can_stop(can_stop);
+            }
+        });
+    });
 }
 
 /// The solver finished on the worker: apply it on the UI thread if it is still current.
@@ -424,10 +482,17 @@ fn open_dialog(ctrl: &Ctrl) {
             rgb.row_data(1).unwrap_or(0.0),
             rgb.row_data(2).unwrap_or(0.0),
         ];
-        let name = usize::try_from(vm.get_selected_material_index())
-            .ok()
-            .and_then(|i| vm.get_material_options().row_data(i))
-            .unwrap_or_default();
+        // The material the editor was opened on (the Material Reference's Edit Material... or
+        // Duplicate as Custom...), else the design's own.
+        let edited = vm.get_material_editor_edit_name();
+        let name = if edited.is_empty() {
+            usize::try_from(vm.get_selected_material_index())
+                .ok()
+                .and_then(|i| vm.get_material_options().row_data(i))
+                .unwrap_or_default()
+        } else {
+            edited
+        };
         (
             vm.get_selected_custom_material_color_recipe_json()
                 .to_string(),
@@ -448,9 +513,17 @@ fn open_dialog(ctrl: &Ctrl) {
         state.cancel_solves();
         let generation = state.generation;
         *state = PhysicsState::open(&json, rgb, &name, stone, cat, generation);
+        state.search_evals = evals_of(stored_budget());
+        state.search_max_items = items_of(stored_max_elements());
         (state.view(cat), None::<Prefill>)
     };
     push_view(&ui, &view, prefill.as_ref());
+    // The two search settings belong to the app: the fields show the stored ones at every
+    // open.
+    let model = ui.global::<PhysicscolorModel>();
+    model.set_search_budget(stored_budget().to_string().into());
+    model.set_search_budget_error(SharedString::new());
+    model.set_search_max_elements(box_of_elements(stored_max_elements()));
 }
 
 fn set_mode(ctrl: &Ctrl, physics: bool, preset_idx: i32) -> i32 {
@@ -475,10 +548,53 @@ fn host_selected(ctrl: &Ctrl, index: i32) {
 }
 
 fn pick_solve(ctrl: &Ctrl, c: slint::Color) {
+    let budget = read_search_budget(ctrl);
+    let most = read_max_elements(ctrl);
     ctrl.edit(|s, _| {
+        if let Some(evals) = budget {
+            s.search_evals = evals;
+        }
+        if let Some(items) = most {
+            s.search_max_items = items;
+        }
         s.is_physics()
             .then(|| s.pick([c.red(), c.green(), c.blue()]))
     });
+}
+
+/// Reads the Search Budget field for a pick. A budget that parses is stored (it is an app
+/// setting) and returned as the evaluations one search may spend; text that does not is reported
+/// under the field, and the pick keeps the budget it had.
+fn read_search_budget(ctrl: &Ctrl) -> Option<usize> {
+    let ui = ctrl.ui.upgrade()?;
+    let model = ui.global::<PhysicscolorModel>();
+    match parse_budget(model.get_search_budget().as_str()) {
+        Ok(budget) => {
+            if stored_budget() != budget {
+                store_budget(budget);
+            }
+            model.set_search_budget_error(SharedString::new());
+            Some(evals_of(budget))
+        }
+        Err(message) => {
+            model.set_search_budget_error(message.into());
+            None
+        }
+    }
+}
+
+/// Reads the Maximum Elements box for a pick: the count, kept within its range, is stored (it is
+/// an app setting) and returned as the most items one candidate of the search combines.
+fn read_max_elements(ctrl: &Ctrl) -> Option<usize> {
+    let ui = ctrl.ui.upgrade()?;
+    let model = ui.global::<PhysicscolorModel>();
+    let count = elements_of_box(model.get_search_max_elements());
+    if stored_max_elements() != count {
+        store_max_elements(count);
+    }
+    // A value outside the range shows as the one that is used.
+    model.set_search_max_elements(box_of_elements(count));
+    Some(items_of(count))
 }
 
 /// The fantasy picker: finds the nearest fantasy triple on a worker thread, then selects it.
@@ -779,10 +895,27 @@ fn register_growth_callbacks(m: &PhysicscolorModel<'_>, ctrl: &Ctrl) {
     });
 }
 
-/// The pick/solve, fantasy picker, data-update, undo/redo, template, conflict and hex callbacks.
+/// The pick/solve, stop and recipe choice, fantasy picker, data-update, undo/redo, template,
+/// conflict and hex callbacks.
 fn register_pick_callbacks(m: &PhysicscolorModel<'_>, ctrl: &Ctrl) {
     let c = ctrl.clone();
     m.on_pick_solve(move |col| pick_solve(&c, col));
+    let c = ctrl.clone();
+    m.on_stop_solve(move || {
+        c.edit(|s, _| {
+            s.stop_solve();
+            None
+        });
+    });
+    let c = ctrl.clone();
+    m.on_choose_found(move |index| {
+        c.edit(|s, cat| {
+            if let Ok(index) = usize::try_from(index) {
+                s.choose_found(index, cat);
+            }
+            None
+        });
+    });
     let c = ctrl.clone();
     m.on_fantasy_pick(move |col| fantasy_pick(&c, col));
     let c = ctrl.clone();

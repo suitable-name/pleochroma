@@ -425,7 +425,8 @@ impl RasterWorker {
     }
 
     /// Whether a full solve of `design` may run on the worker: the editor's rule for an
-    /// inline solve (few planes, no tier targets), or every tier pinned.
+    /// inline solve (few planes, no tier targets), or a design that plans without a solver
+    /// (every tier pinned and no tier target).
     fn full_solve_allowed(design: &Design) -> bool {
         plans_without_solver(design)
             || should_solve_synchronously_for(SolveCostEstimate::of(design), None)

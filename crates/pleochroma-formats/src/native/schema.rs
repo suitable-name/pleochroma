@@ -43,6 +43,10 @@ pub enum NativeMeetConstraint {
 /// lossless-mirror convention as [`NativeMeetConstraint`] -- "cut to 3.20 mm",
 /// "girdle 2.5% of width", "table 4.10 mm wide": girdle thickness and table
 /// size as authoring targets, not just readouts.
+///
+/// The three kinds `girdle_thickness_ratio`, `table_width_ratio` and `center_point` are
+/// written only into a file of version `DESIGN_VERSION_TARGET_KINDS` or later: an older
+/// build does not know them and refuses the file.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NativeTierTarget {
@@ -52,6 +56,12 @@ pub enum NativeTierTarget {
     GirdleThicknessMm { mm: f64 },
     /// Mirrors `TierTarget::TableWidthMm`.
     TableWidthMm { mm: f64 },
+    /// Mirrors `TierTarget::GirdleThicknessRatio`: `0.02` is 2 % of the stone's width.
+    GirdleThicknessRatio { ratio: f64 },
+    /// Mirrors `TierTarget::TableWidthRatio`: `0.55` is 55 % of the stone's width.
+    TableWidthRatio { ratio: f64 },
+    /// Mirrors `TierTarget::CenterPoint`: no number.
+    CenterPoint,
 }
 
 /// The on-disk mirror of a preform's shape.

@@ -203,16 +203,17 @@ fn overlay_pixels(overlay: &[u8], size: (u32, u32)) -> Option<Pixels> {
 
 /// What a solid report's overlay contributes on screen: the pixels (a full copy) iff
 /// the worker produced a layer (`overlay` is `Some` only when the request asked for
-/// one) AND the report belongs to the `current` view generation -- a stale report
-/// never shows, and is not even copied.
+/// one) AND the report describes the pair on screen (`fits`,
+/// `super::session::FrameBook::overlay_fits`) -- an older report never shows, and is
+/// not even copied.
 #[must_use]
 pub(super) fn overlay_for_frame(
     overlay: Option<Vec<u8>>,
-    current: bool,
+    fits: bool,
     size: (u32, u32),
 ) -> Option<Pixels> {
     overlay
-        .filter(|_| current)
+        .filter(|_| fits)
         .and_then(|layer| overlay_pixels(&layer, size))
 }
 

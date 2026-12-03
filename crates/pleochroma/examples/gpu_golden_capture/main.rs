@@ -56,6 +56,16 @@ const SHADER_SRC: &str = include_str!(concat!(
     "/spectral_transport.generated.wgsl"
 ));
 
+/// Generated WGSL source of the staged megakernel (`spectral_transport_staged.wgsl` behind the
+/// megakernel's prelude and bounce text), the unit the staged pipeline compiles.
+const STAGED_SHADER_SRC: &str = include_str!(concat!(
+    env!("OUT_DIR"),
+    "/spectral_transport_staged.generated.wgsl"
+));
+
+/// The one-thread kernel the staged pipeline runs between two stages.
+const STAGE_PREPARE_SRC: &str = include_str!("../../src/renderer/shaders/stage_prepare.wgsl");
+
 /// Fowler-Noll-Vo 1a 64-bit hash.
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -291,15 +301,29 @@ fn build_megakernel_renderer(adapter_info: &wgpu::AdapterInfo, staged: bool) -> 
     r
 }
 
-/// The hash `meta.json` records for the capture's pipeline. The megakernel pipelines record the
-/// hash of the generated megakernel source; the staged split's extra units are not part of it,
-/// so `meta.json` records the stage ends beside it.
+/// FNV-1a 64 of `sources` in order, each with `\r\n` read as `\n` (as `build.rs` does for its own
+/// hashes, so a checkout's line endings do not change it) and followed by one `\n`.
+fn sources_hash(sources: &[&str]) -> u64 {
+    let mut text = String::new();
+    for source in sources {
+        text.push_str(&source.replace("\r\n", "\n"));
+        text.push('\n');
+    }
+    fnv1a_64(text.as_bytes())
+}
+
+/// The hash `meta.json` records for the capture's pipeline. The `megakernel` pipeline records the
+/// hash of the generated megakernel source. The `staged` pipeline records the megakernel source
+/// (a class the staged kernel does not run, such as the optics tables or the tray variant, runs
+/// the single megakernel), the generated staged source and the stage-prepare kernel, in that
+/// order; `meta.json` records the stage ends beside it. The `event` pipeline records
+/// `KERNEL_SET_HASH`.
 fn pipeline_shader_hash(pipeline: Pipeline) -> u64 {
-    if pipeline == Pipeline::Event {
-        u64::from_str_radix(KERNEL_SET_HASH, 16)
-            .expect("build.rs writes KERNEL_SET_HASH as 16 hex digits")
-    } else {
-        fnv1a_64(SHADER_SRC.as_bytes())
+    match pipeline {
+        Pipeline::Event => u64::from_str_radix(KERNEL_SET_HASH, 16)
+            .expect("build.rs writes KERNEL_SET_HASH as 16 hex digits"),
+        Pipeline::Megakernel => sources_hash(&[SHADER_SRC]),
+        Pipeline::Staged => sources_hash(&[SHADER_SRC, STAGED_SHADER_SRC, STAGE_PREPARE_SRC]),
     }
 }
 
@@ -408,10 +432,11 @@ fn run_capture(out_dir: &Path, pipeline_kind_str: &str, date_arg: Option<String>
     let shader_hash = pipeline_shader_hash(pipeline);
     println!(
         "Shader hash ({}): 0x{:016x}",
-        if pipeline == Pipeline::Event {
-            "KERNEL_SET_HASH"
-        } else {
-            "SHADER_SRC FNV-1a 64"
+        match pipeline {
+            Pipeline::Event => "KERNEL_SET_HASH",
+            Pipeline::Megakernel => "SHADER_SRC FNV-1a 64, line endings normalized",
+            Pipeline::Staged =>
+                "SHADER_SRC + STAGED_SHADER_SRC + STAGE_PREPARE_SRC FNV-1a 64, line endings normalized",
         },
         shader_hash
     );

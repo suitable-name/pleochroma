@@ -395,7 +395,7 @@ fn apply_highlight_target(
             let _ = view.get_or_insert(StageView::Tiers);
             let _ = inspector_tab.get_or_insert(Some(1));
         }
-        "optimize_tab" | "tune_accept_button" => {
+        "optimize_tab" | "tune_accept_button" | "paths_mode" | "paths_explore_button" => {
             let _ = view.get_or_insert(StageView::Tiers);
             let _ = inspector_tab.get_or_insert(Some(2));
         }
@@ -433,6 +433,7 @@ fn apply_highlight_target(
         | "slice_pill"
         | "crystal_axis_toggle"
         | "tiers_tab"
+        | "paths_gallery"
         | "new_design_dialog" => {
             let _ = view.get_or_insert(StageView::Tiers);
         }

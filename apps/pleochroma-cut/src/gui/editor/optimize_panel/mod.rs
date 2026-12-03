@@ -13,11 +13,14 @@
 //! - [`show_run`] shows a finished run: the candidate rows, the first candidate picked.
 //! - [`apply_pending`] applies the picked candidate (angles and masts, relations folded in)
 //!   for `callbacks::solve_actions::optimize_outcome`.
+//! - `pattern_job` measures the pattern figures behind the result's pattern rows off the UI
+//!   thread; the "Explore Paths" offer and the note under those rows are set here.
 //!
 //! Picking a candidate makes it the pending Optimize outcome (`EditorState::pending_optimize`),
 //! which the Preview toggle, the compare window and Apply read. They find the candidate's masts
 //! through [`candidate_for_outcome`].
 
+mod pattern_job;
 mod rows;
 mod simple_mode;
 mod state;
@@ -27,7 +30,10 @@ pub(in crate::gui::editor) use state::{StoredRun, candidate_for_outcome, with_pa
 use super::{
     material_lookup::EditorMaterialLookup,
     state::{EditorState, TOOLTIP_LINE_CHARS, apply_proposed_angles, wrap_tooltip_text},
-    view::{optimize_change_rows, optimize_result_rows, result_row},
+    view::{
+        clear_explore_paths_offer, optimize_change_rows, optimize_result_rows, pattern_result_rows,
+        result_row, setup_explore_paths_offer, show_explore_paths_offer, show_pattern_rows_note,
+    },
 };
 use crate::{
     CompareModel, EditorModel, EditorTierItem, MainWindow, OptimizeCandidateRow, OptimizeChangeRow,
@@ -38,7 +44,7 @@ use pleochroma_cut_core::{
     CANONICAL_LIGHTING_PRESET, Design, OptimizeCandidate, OptimizeConfig, OptimizeOutcome,
     OptimizeResult,
     material::{BuiltinMaterials, MaterialLookup},
-    optimize::{effective_starts, inclusive_max_evaluations_for},
+    optimize::{LIVELY_PATTERN_WEIGHT_START, effective_starts, inclusive_max_evaluations_for},
 };
 use pleochroma_editor::{
     EditorSession,
@@ -46,12 +52,13 @@ use pleochroma_editor::{
         OPTIMIZE_CANDIDATE_PICKED, OPTIMIZE_PRESET_CHOSEN, OPTIMIZE_RANGES_OPENED,
     },
     optimize_view::{
-        DEFAULT_BUDGET, DEFAULT_CANDIDATES, DEFAULT_STARTS, RangeInput, RunForm, RunPlan,
-        apply_candidate, attach_look_badges, baseline_line, build_run_plan, candidate_lines,
-        default_vary_anchored, estimate_run_seconds, estimate_text, measured_ms_per_evaluation,
-        optimize_availability, parse_budget, parse_starts, preset_description, preset_labels,
-        range_rows, range_summary, signed_tone, tone_lighting_label, tone_result_rows,
-        tone_scale_note, weights_for_preset,
+        CUSTOM_PRESET_INDEX, DEFAULT_BUDGET, DEFAULT_CANDIDATES, DEFAULT_STARTS,
+        LIVELY_PRESET_INDEX, RangeInput, RunForm, RunPlan, apply_candidate, attach_look_badges,
+        baseline_line, build_run_plan, candidate_lines, default_vary_anchored,
+        estimate_pattern_run_seconds, estimate_pattern_text, estimate_run_seconds, estimate_text,
+        measured_ms_per_evaluation, optimize_availability, parse_budget, parse_starts,
+        preset_description, preset_labels, range_rows, range_summary, signed_tone,
+        tone_lighting_label, tone_result_rows, tone_scale_note, weights_for_preset,
     },
     retarget::plan::tier_display_names,
 };
@@ -96,6 +103,7 @@ pub(in crate::gui::editor) fn setup_optimize_panel(
 ) {
     let model = ui.global::<OptimizeModel>();
     setup_simple_mode(&model);
+    setup_explore_paths_offer(ui);
     model.set_preset_description(
         preset_description(usize::try_from(model.get_preset_index()).unwrap_or(0)).into(),
     );
@@ -252,12 +260,20 @@ fn setup_simple_mode(model: &OptimizeModel<'_>) {
 
 /// The preset combo changed: show what the preset favours, and copy its weights into the
 /// weight boxes so "Custom" starts from them.
+///
+/// The Lively slider follows too: "Lively" shows the pattern term's start weight, a preset shows
+/// 0, so a Custom picked next starts from the aim the cutter came from.
 fn on_preset_changed(ui: &MainWindow, index: i32) {
     let index = usize::try_from(index).unwrap_or(0);
     ui.global::<OptimizeModel>()
         .set_preset_description(preset_description(index).into());
     if let Some(weights) = weights_for_preset(index) {
         let editor = ui.global::<EditorModel>();
+        editor.set_optimize_weight_lively(if index == LIVELY_PRESET_INDEX {
+            LIVELY_PATTERN_WEIGHT_START
+        } else {
+            0.0
+        });
         editor.set_optimize_weight_windowing(weights.windowing.to_string().into());
         editor.set_optimize_weight_extinction(weights.extinction.to_string().into());
         editor.set_optimize_weight_tilt_brilliance(weights.tilt_brilliance.to_string().into());
@@ -334,6 +350,10 @@ fn refresh_with(ui: &MainWindow, state: &EditorState, rebuild_ranges: bool) {
     model.set_results_stale(results_outdated);
     if results_outdated {
         invalidate_inline_comparison(ui);
+        // The offer describes a stone that was edited away, and no measurement of it is wanted
+        // any more. The rows already on show go with the next pick, as the other rows do.
+        clear_explore_paths_offer(ui);
+        pattern_job::reset();
     }
     refresh_tone(ui, state);
 }
@@ -365,13 +385,7 @@ fn refresh_tone(ui: &MainWindow, state: &EditorState) {
 /// none is set), so [`tone_scale_note`] can tell a zoned stone from a plain one.
 fn tone_note_for(design: &Design, active: bool) -> String {
     let selection = &design.material;
-    let unknown_custom = selection.name.as_deref().is_some_and(|name| {
-        BuiltinMaterials.lookup(name).is_none()
-            && selection.body_color_override.is_none()
-            && selection.body_color_bands_override.is_none()
-            && selection.color_variant_override.is_none()
-    });
-    if !active || unknown_custom {
+    if !active || names_unknown_custom_material(design) {
         return String::new();
     }
     let width_mm = design
@@ -382,6 +396,29 @@ fn tone_note_for(design: &Design, active: bool) -> String {
     let material = selection.apply_overrides_at_width(resolved, width_mm);
     // The same rating conditions as the run (see `plan_from_ui`).
     tone_scale_note(design, &material, CANONICAL_LIGHTING_PRESET)
+}
+
+/// Whether `design` names a catalogue material this panel cannot resolve: the custom materials
+/// live on the render context and are not at hand, so such a design gets neither a tone note nor
+/// a pattern measurement rather than a wrong one.
+fn names_unknown_custom_material(design: &Design) -> bool {
+    let selection = &design.material;
+    selection.name.as_deref().is_some_and(|name| {
+        BuiltinMaterials.lookup(name).is_none()
+            && selection.body_color_override.is_none()
+            && selection.body_color_bands_override.is_none()
+            && selection.color_variant_override.is_none()
+    })
+}
+
+/// Whether the tab's aim scores a pattern term: the "Lively" tile, or "Custom" with a Lively
+/// weight above zero.
+fn pattern_term_active(ui: &MainWindow) -> bool {
+    match usize::try_from(ui.global::<OptimizeModel>().get_preset_index()).unwrap_or(0) {
+        LIVELY_PRESET_INDEX => true,
+        CUSTOM_PRESET_INDEX => ui.global::<EditorModel>().get_optimize_weight_lively() > 0.0,
+        _ => false,
+    }
 }
 
 /// Pushes the one-line summary above the ranges table, and rebuilds the table's rows when
@@ -463,20 +500,38 @@ fn set_estimate(ui: &MainWindow, design: &Design, vary: bool) {
     } else {
         inclusive_max_evaluations_for(&config, candidates, movable)
     };
+    // A rate measured under the other kind of aim (with or without the pattern term) does not
+    // carry over: the term adds a stack to every evaluation.
+    let pattern = pattern_term_active(ui);
     let measured = with_panel(|panel| {
         panel
             .measured
             .filter(|rate| rate.tier_count == design.tiers.len())
-    });
-    let seconds = estimate_run_seconds(
-        design.tiers.len(),
-        movable,
-        evaluations,
-        candidates,
-        starts,
-        measured.map(|rate| rate.ms_per_evaluation),
-    );
-    model.set_estimate_text(estimate_text(seconds, measured.is_some()).into());
+    })
+    .filter(|_| pattern_job::last_run_had_term() == pattern);
+    let rate = measured.map(|rate| rate.ms_per_evaluation);
+    let text = if pattern {
+        let seconds = estimate_pattern_run_seconds(
+            design.tiers.len(),
+            movable,
+            evaluations,
+            candidates,
+            starts,
+            rate,
+        );
+        estimate_pattern_text(seconds, rate.is_some())
+    } else {
+        let seconds = estimate_run_seconds(
+            design.tiers.len(),
+            movable,
+            evaluations,
+            candidates,
+            starts,
+            rate,
+        );
+        estimate_text(seconds, rate.is_some())
+    };
+    model.set_estimate_text(text.into());
 }
 
 /// The run the tab asks for, for `design`.
@@ -512,6 +567,7 @@ pub(in crate::gui::editor) fn plan_from_ui(
         weight_tilt_brilliance: boxes.tilt_brilliance,
         yield_weight: boxes.yield_weight,
         tone: boxes.tone,
+        weight_lively: editor.get_optimize_weight_lively(),
         vary_anchored: vary,
         keep_girdle: model.get_keep_girdle(),
         keep_look: model.get_keep_look(),
@@ -570,6 +626,16 @@ pub(in crate::gui::editor) fn show_run(
             });
         });
     }
+    // The pattern figures of the starting stone and of the first candidate are measured off this
+    // thread; the rows below wait for them (and the offer waits for no one).
+    pattern_job::begin(
+        ui,
+        &result,
+        &design,
+        selected,
+        stale,
+        pattern_term_active(ui),
+    );
     let stored = StoredRun {
         result,
         design,
@@ -577,16 +643,24 @@ pub(in crate::gui::editor) fn show_run(
         selected,
     };
     let outcome = stored.selected_outcome();
-    let (result_rows, change_rows) = outcome.as_ref().map_or_else(
-        || (Vec::new(), Vec::new()),
+    let (result_rows, change_rows, pattern_shown) = outcome.as_ref().map_or_else(
+        || (Vec::new(), Vec::new(), false),
         |picked| {
+            let (rows, pattern_shown) = picked_result_rows(picked, &stored.result, stored.selected);
             (
-                picked_result_rows(picked, &stored.result, stored.selected),
+                rows,
                 optimize_change_rows(picked, &stored.design),
+                pattern_shown,
             )
         },
     );
     push_result_tables(ui, result_rows, change_rows);
+    show_pattern_rows_note(ui, pattern_shown);
+    if stale {
+        clear_explore_paths_offer(ui);
+    } else {
+        show_explore_paths_offer(ui, &stored.result);
+    }
     model.set_tone_swatches(tone_swatches(&stored.result, stored.selected));
     let can_apply = outcome.is_some() && !stale;
     ui.global::<EditorModel>().set_optimize_can_apply(can_apply);
@@ -607,13 +681,16 @@ fn picked_candidate(
     selected.and_then(|position| result.candidates.get(position))
 }
 
-/// The result table of the picked candidate: the objective rows, then the tone rows when the
-/// run measured the color.
+/// The result table of the picked candidate: the objective rows, the tone rows when the run
+/// measured the color, then the pattern rows once the measurement has landed.
+///
+/// The flag says whether the table ends in the pattern rows, which is when the line under them
+/// shows.
 fn picked_result_rows(
     picked: &OptimizeOutcome,
     result: &OptimizeResult,
     selected: Option<usize>,
-) -> Vec<OptimizeResultRow> {
+) -> (Vec<OptimizeResultRow>, bool) {
     let mut rows = optimize_result_rows(picked);
     if let Some(candidate) = picked_candidate(result, selected) {
         rows.extend(
@@ -622,7 +699,31 @@ fn picked_result_rows(
                 .map(result_row),
         );
     }
-    rows
+    let pattern_rows = pattern_result_rows(pattern_job::figures_for(selected).as_ref());
+    let pattern_shown = !pattern_rows.is_empty();
+    rows.extend(pattern_rows);
+    (rows, pattern_shown)
+}
+
+/// Redraws the result table of the picked candidate after a pattern measurement has landed.
+///
+/// Does nothing while the result is stale (its table is cleared by the next pick) or when no
+/// candidate is picked.
+fn refresh_pattern_rows(ui: &MainWindow) {
+    if ui.global::<OptimizeModel>().get_results_stale() {
+        return;
+    }
+    let shown = with_panel(|panel| {
+        let run = panel.run.as_ref()?;
+        let picked = run.selected_outcome()?;
+        Some(picked_result_rows(&picked, &run.result, run.selected))
+    });
+    let Some((rows, pattern_shown)) = shown else {
+        return;
+    };
+    ui.global::<EditorModel>()
+        .set_optimize_result_rows(ModelRc::new(VecModel::from(rows)));
+    show_pattern_rows_note(ui, pattern_shown);
 }
 
 /// The before and after tone swatches of the picked candidate, as the screen shows the light.
@@ -665,9 +766,11 @@ fn select_candidate(ui: &MainWindow, state: &EditorState, index: i32) {
         run.selected = wanted.filter(|&candidate| candidate < run.result.candidates.len());
         let outcome = run.selected_outcome();
         let tables = outcome.as_ref().map(|picked| {
+            let (rows, pattern_shown) = picked_result_rows(picked, &run.result, run.selected);
             (
-                picked_result_rows(picked, &run.result, run.selected),
+                rows,
                 optimize_change_rows(picked, &run.design),
+                pattern_shown,
             )
         });
         let swatches = tone_swatches(&run.result, run.selected);
@@ -679,11 +782,16 @@ fn select_candidate(ui: &MainWindow, state: &EditorState, index: i32) {
     ui.global::<OptimizeModel>().set_tone_swatches(swatches);
     let current = generation == state.generation.load(Ordering::Relaxed);
     let outcome = outcome.filter(|_| current);
-    let (result_rows, change_rows) = tables.filter(|_| current).unwrap_or_default();
+    let (result_rows, change_rows, pattern_shown) = tables.filter(|_| current).unwrap_or_default();
     ui.global::<OptimizeModel>().set_selected_candidate(
         selected.map_or(-1, |candidate| i32::try_from(candidate).unwrap_or(-1)),
     );
     push_result_tables(ui, result_rows, change_rows);
+    show_pattern_rows_note(ui, pattern_shown);
+    // A candidate not measured yet is measured now; its rows appear when the figures land.
+    if let Some(candidate) = selected.filter(|_| current) {
+        pattern_job::request_candidate(ui, candidate);
+    }
     ui.global::<EditorModel>()
         .set_optimize_can_apply(outcome.is_some());
     *state
@@ -740,6 +848,10 @@ fn clear_results_ui(ui: &MainWindow) {
     )));
     model.set_progress(0.0);
     model.set_tone_swatches(OptimizeToneSwatches::default());
+    // The offer, the note under the pattern rows and the measurement go with the result.
+    clear_explore_paths_offer(ui);
+    show_pattern_rows_note(ui, false);
+    pattern_job::reset();
 }
 
 /// Clears the view-only session when its source/result goes away. The Preview handler

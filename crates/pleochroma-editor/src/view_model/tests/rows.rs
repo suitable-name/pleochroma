@@ -331,6 +331,25 @@ fn constraint_kind_and_text_prefers_a_target_over_the_scale_reference_placeholde
     );
 }
 
+#[test]
+fn constraint_kind_and_text_reads_a_center_point_and_the_shares() {
+    let placeholder = MeetConstraint::ScaleReference(0.0);
+    assert_eq!(
+        constraint_kind_and_text(&placeholder, Some(TierTarget::CenterPoint)),
+        (6, String::new())
+    );
+    for (ratio, text) in [(0.02, "2%"), (0.025, "2.5%"), (0.07, "7%"), (0.1, "10%")] {
+        assert_eq!(
+            constraint_kind_and_text(&placeholder, Some(TierTarget::GirdleThicknessRatio(ratio))),
+            (4, text.to_string())
+        );
+    }
+    assert_eq!(
+        constraint_kind_and_text(&placeholder, Some(TierTarget::TableWidthRatio(0.55))),
+        (5, "55%".to_string())
+    );
+}
+
 // --- index_chip_items ---
 
 #[test]

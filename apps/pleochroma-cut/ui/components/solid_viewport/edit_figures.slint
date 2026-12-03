@@ -33,6 +33,12 @@ export component EditFigures inherits Rectangle {
     // margin, and the top of its bottom row.
     in property <length> view_right: 0px;
     in property <length> view_bottom: 0px;
+    // The card's current height, for the viewport's framing of the stone
+    // (`DesignOverlays.top_cover`). Written from `changed`, not bound to `height`, so the card's own
+    // folding never feeds back into its layout.
+    in-out property <length> card_height: 0px;
+    init => { self.card_height = self.height; }
+    changed height => { self.card_height = self.height; }
 
     property <bool> wide_folded: ViewportModel.figures_folded;
     property <bool> narrow_open: false;

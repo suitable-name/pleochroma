@@ -90,11 +90,19 @@ pub(super) fn complete(
         );
     }
     files::regular_file(&directory.join("run.ckpt.json"))?;
+    // The check above needs action supervision somewhere in the run; the report should show
+    // the largest figure, not the last point's (which may be zero again).
+    let imitation_action_samples = stats
+        .metrics_history
+        .iter()
+        .map(|point| point.action_samples)
+        .max()
+        .unwrap_or(0);
     Ok(Completed {
         iterations: stats.total_iterations,
         steps: stats.total_steps,
         backend: stats.device,
         validation_designs: last.val_designs,
-        imitation_action_samples: last.action_samples,
+        imitation_action_samples,
     })
 }

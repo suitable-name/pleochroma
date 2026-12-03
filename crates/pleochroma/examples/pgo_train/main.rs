@@ -41,8 +41,8 @@
 //! - `train_ray`, `train_path_cache`, `train_zoned`, `train_inclusions`, `train_tools`,
 //!   `train_ground`, `train_nee_scatter`, `train_tables`, `train_optical_image`
 //!   (`stages_paths`): one compact stage per app path the stages above leave cold. Each runs one
-//!   to three scenes of `96x72` pixels at 8 samples (`PGO_SCALE=1`), about a hundredth of the
-//!   `[tracer]` stage's samples per scene. The stage tags are `ray` (the Ray-Traced engine),
+//!   to three scenes of `96x72` pixels at 8 samples (`PGO_SCALE=1`), far fewer samples per scene
+//!   than the `[tracer]` stage. The stage tags are `ray` (the Ray-Traced engine),
 //!   `path_cache`, `zoned` (zoned absorption), `inclusions` (oriented inclusions and Bragg
 //!   domains), `tools` (concave tools), `ground` (ground and rough facets, abraded edges), `nee`
 //!   (next-event estimation in a scattering stone), `tables` (the optics tables on) and `image`
@@ -57,9 +57,9 @@
 //! `pleochroma-net`'s `scene_roundtrip` test under instrumentation as a second training
 //! binary.
 //!
-//! Deterministic and self-contained. About 25 s at the default scale (`PGO_SCALE=1`,
-//! `--profile probe`). The `[tracer]` and `[solver]` stages dominate, the solver mostly
-//! from CrackOtto-Step's 205 facet-plane instances. Honours:
+//! Deterministic and self-contained. The runtime scales with `PGO_SCALE`; each stage prints
+//! its own time. The `[tracer]` and `[solver]` stages dominate, the solver mostly
+//! from CrackOtto-Step's many facet-plane instances. Honours:
 //!
 //! - `PLEOCHROMA_SIMD=scalar|avx2|avx512` so a portable (scalar) build can be trained on
 //!   an AVX machine -- see `simd::simd_level`.

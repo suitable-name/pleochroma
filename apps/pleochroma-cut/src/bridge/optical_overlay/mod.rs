@@ -3,6 +3,7 @@ pub mod export;
 mod hover;
 mod labels;
 mod lifecycle;
+mod pattern_layers;
 mod status;
 use status::Status;
 pub mod snapshot;
@@ -354,6 +355,7 @@ fn tick(ui: &MainWindow, ctx: &Arc<Mutex<RenderContext>>) {
             m.set_limitations(shown.into());
         }
         let style = presentation(ui);
+        pattern_layers::update(ui, &scene, [displayed.width, displayed.height], &style);
         let channels = Channels {
             fire: style.layers[3],
             scintillation: style.scintillation,
@@ -442,4 +444,5 @@ pub fn setup(ui: &MainWindow, ctx: &Arc<Mutex<RenderContext>>) {
             m.set_hover_text(hover::hover_text(map, scene, u, v).into());
         });
     });
+    pattern_layers::setup(ui);
 }

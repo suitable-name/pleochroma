@@ -166,6 +166,29 @@ fn metrics_takes_the_ri_range_flag_for_every_format() {
 }
 
 #[test]
+fn metrics_takes_the_pattern_flag_for_every_format() {
+    let Command::Metrics(plain) = parsed("metrics a.psdd") else {
+        panic!("expected metrics");
+    };
+    assert!(!plain.pattern);
+    for (flag, format) in [
+        ("", ReportFormat::Text),
+        ("--json", ReportFormat::Json),
+        ("--csv", ReportFormat::Csv),
+    ] {
+        let Command::Metrics(args) = parsed(&format!("metrics a.psdd --pattern {flag}")) else {
+            panic!("expected metrics");
+        };
+        assert!(args.pattern);
+        assert_eq!(args.format, format);
+    }
+    let Command::Metrics(both) = parsed("metrics a.psdd --tilt --pattern --aset-grid") else {
+        panic!("expected metrics");
+    };
+    assert!(both.pattern && both.tilt && both.aset_grid);
+}
+
+#[test]
 fn metrics_takes_the_tilt_range_flag_with_tilt_and_a_listed_value() {
     let Command::Metrics(plain) = parsed("metrics a.psdd --tilt") else {
         panic!("expected metrics");
@@ -876,7 +899,7 @@ fn the_help_pages_of_the_render_commands() {
     assert!(crate::help::text(Topic::TiltVideo).contains("--restart"));
     let message = error("frobnicate x");
     assert!(
-        message.contains("render, tilt-video or image-compare"),
+        message.contains("render, tilt-video, image-compare or sapphire"),
         "{message}"
     );
 }

@@ -304,7 +304,8 @@ mod materialize;
 mod multistart;
 pub use materialize::{MaterializeError, materialize_preserved_changes};
 mod objective;
-mod options;
+pub(crate) mod options;
+mod pattern_term;
 mod polish;
 mod pool;
 mod preset;
@@ -334,9 +335,15 @@ pub use objective::{
     evaluate_objective_finished_under_threaded, evaluate_objective_under,
     evaluate_objective_with_tone_finished_under_threaded,
 };
-pub use options::{MastChange, OptimizeCandidate, OptimizeOptions, OptimizeResult, ShapeTarget};
+pub use options::{
+    MastChange, OptimizeCandidate, OptimizeOptions, OptimizeResult, PatternGoal, PatternTerm,
+    ShapeTarget,
+};
 pub use pleochroma::color::metrics::FaceUpTone;
-pub use preset::ObjectivePreset;
+pub use preset::{
+    LIVELY_DESCRIPTION, LIVELY_HINT, LIVELY_LABEL, LIVELY_PATTERN_WEIGHT_START, ObjectivePreset,
+    lively_pattern_term, lively_tile_term, lively_weights,
+};
 pub use search::{
     AngleChange, OptimizeConfig, OptimizeOutcome, SearchHooks, SearchStage, StartProgress,
     effective_starts, inclusive_max_evaluations, inclusive_max_evaluations_for, optimize_design,

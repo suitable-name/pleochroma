@@ -133,6 +133,7 @@ fn hand_to_ri_range(job: &Job) {
 /// Runs `job` on a worker thread; the result comes back through [`finish`] on the UI thread.
 pub(super) fn spawn(job: Job) {
     hand_to_ri_range(&job);
+    let sense = crate::gui::editor::explore::current_sense();
     std::thread::spawn(move || {
         let Job {
             design,
@@ -147,13 +148,15 @@ pub(super) fn spawn(job: Job) {
         // A panic inside the geometry must not leave the badge on "out of date" for good; the
         // UI thread keeps what it showed.
         let outcome = catch_unwind(AssertUnwindSafe(|| {
+            // The pattern note: the sensing result stored for this design's generation.
             let inputs = compute(
                 &design,
                 solved.as_deref(),
                 n_d,
                 lighting,
                 custom.as_deref().map(Vec::as_slice),
-            );
+            )
+            .with_sense(sense.as_deref());
             let vanished = vanish_snapshot(&design, &inputs);
             (inputs, vanished)
         }));
@@ -198,7 +201,39 @@ pub(in crate::gui::editor) fn apply_small_tilt(ui: &MainWindow) {
         return;
     }
     let inputs = inputs.with_small_tilt_windowing(Some(range.own_small_tilt_windowing_pct()));
-    let verdict = evaluate(&inputs);
+    let verdict = present::locked_by_guide(ui, evaluate(&inputs));
+    let changed = SLOT.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.verdict.as_ref() == Some(&verdict) {
+            return false;
+        }
+        slot.verdict = Some(verdict.clone());
+        true
+    });
+    if changed {
+        present::push_verdict(ui, &verdict);
+    }
+}
+
+/// Adds the sensing result of the Paths mode to the verdict on screen (or takes it away, when the
+/// design changed) and shows the Check again when it changed. Called when a sensing lands and when
+/// the stored one is dropped.
+pub(in crate::gui::editor) fn apply_sense(ui: &MainWindow) {
+    let Some(inputs) = current_inputs() else {
+        return;
+    };
+    if inputs.solve != SolveFacts::Closed {
+        return;
+    }
+    let sense = crate::gui::editor::explore::current_sense();
+    let inputs = inputs.with_sense(sense.as_deref());
+    let serial = SLOT.with(|cell| cell.borrow().serial);
+    remember_inputs(serial, &inputs);
+    let inputs = match ri_range::latest() {
+        Some(range) => inputs.with_small_tilt_windowing(Some(range.own_small_tilt_windowing_pct())),
+        None => inputs,
+    };
+    let verdict = present::locked_by_guide(ui, evaluate(&inputs));
     let changed = SLOT.with(|cell| {
         let mut slot = cell.borrow_mut();
         if slot.verdict.as_ref() == Some(&verdict) {

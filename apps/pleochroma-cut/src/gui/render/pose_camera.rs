@@ -27,7 +27,8 @@ const POLE_HORIZONTAL: f32 = 1e-4;
 /// The world camera of `ctx`: its orbit, roll, distance and pan, as the drags change them.
 ///
 /// Orbit, roll, pan, zoom, Fit, the view presets and the settings read and write this one; the
-/// Solid raster draws with [`solid_camera`] instead.
+/// Solid raster draws with [`solid_camera`] instead, which also adds the app's framing shift
+/// ([`RenderContext::frame_shift`]) to the pan.
 #[must_use]
 pub const fn world_camera(ctx: &RenderContext) -> CameraPose {
     CameraPose {
@@ -47,7 +48,13 @@ pub const fn world_camera(ctx: &RenderContext) -> CameraPose {
 /// written back into the context or the settings.
 #[must_use]
 pub fn solid_camera(ctx: &RenderContext) -> CameraPose {
-    inverse_pose_camera(ctx.effective_stone_pose(), world_camera(ctx))
+    // The picture, and everything projected onto it, carries the app's framing shift too
+    // ([`RenderContext::view_pan`]); the world camera stays the cutter's own.
+    let world = CameraPose {
+        pan: ctx.view_pan(),
+        ..world_camera(ctx)
+    };
+    inverse_pose_camera(ctx.effective_stone_pose(), world)
 }
 
 /// The camera that draws the stone as designed the way `camera` sees it posed by `pose`: the
@@ -197,6 +204,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The app's framing shift moves the drawn camera down the picture (a smaller pan `y`), while
+    /// the world camera, which the cutter's gestures and the settings use, stays as it was.
+    #[test]
+    fn the_solid_camera_carries_the_framing_shift_and_the_world_camera_does_not() {
+        let camera = cameras()[1];
+        let mut ctx = context_of(camera, StonePose::IDENTITY);
+        ctx.frame_shift = 0.25;
+        assert_eq!(world_camera(&ctx), camera);
+        let drawn = solid_camera(&ctx);
+        assert_eq!(drawn.pan, [camera.pan[0], camera.pan[1] - 0.25]);
+        assert_eq!((drawn.yaw, drawn.distance), (camera.yaw, camera.distance));
     }
 
     /// An unposed stone is drawn with the world camera untouched, bit for bit; a pose beyond its

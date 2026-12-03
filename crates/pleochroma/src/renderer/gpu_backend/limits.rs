@@ -35,10 +35,12 @@ pub fn bragg_exceeds_gpu_cap(structure: &BraggStructure, longest_segment: f32) -
 
 thread_local! {
     /// The last stone measured by [`longest_interior_segment`] on this thread, as
-    /// `(hash_planes, longest segment)`. The arrangement enumerates every plane triple, while a
-    /// live view asks again on every pass for the same stone; the length is a pure function of the
-    /// planes, so reusing it changes no result.
-    static LAST_EXTENT: Cell<Option<(u64, Option<f32>)>> = const { Cell::new(None) };
+    /// `(hash_planes, plane count, longest segment)`. The arrangement enumerates every plane
+    /// triple, while a live view asks again on every pass for the same stone; the length is a pure
+    /// function of the planes, so reusing it changes no result. The plane count corroborates the
+    /// 64-bit hash, so a hash collision between stones of different plane counts cannot reuse a
+    /// length.
+    static LAST_EXTENT: Cell<Option<(u64, usize, Option<f32>)>> = const { Cell::new(None) };
 }
 
 /// The length no interior segment of the stone bounded by `planes` exceeds, in the planes' own
@@ -46,11 +48,15 @@ thread_local! {
 /// holds every vertex. `None` when the planes bound no measurable solid.
 fn longest_interior_segment(planes: &[GpuFacetPlane]) -> Option<f32> {
     let key = hash_planes(planes);
-    if let Some((_, length)) = LAST_EXTENT.with(Cell::get).filter(|&(hash, _)| hash == key) {
+    let count = planes.len();
+    if let Some((_, _, length)) = LAST_EXTENT
+        .with(Cell::get)
+        .filter(|&(hash, planes_seen, _)| hash == key && planes_seen == count)
+    {
         return length;
     }
     let length = measure_longest_interior_segment(planes);
-    LAST_EXTENT.with(|last| last.set(Some((key, length))));
+    LAST_EXTENT.with(|last| last.set(Some((key, count, length))));
     length
 }
 

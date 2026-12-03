@@ -42,6 +42,7 @@ pub(crate) fn harness_seams_active() -> bool {
 pub(crate) const fn harness_seams_active() -> bool {
     false
 }
+mod color_search;
 mod locate_io;
 mod mesh_io;
 mod plan_limit;

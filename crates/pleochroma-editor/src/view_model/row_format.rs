@@ -17,6 +17,7 @@ use pleochroma_cut_core::{Design, OrbitUnit, TierTarget};
 ///
 /// `target` wins whenever it is `Some`. A target-bearing tier stores a `ScaleReference(0.0)`
 /// placeholder as its constraint, so reading the constraint would show a meaningless "0".
+/// A center point is kind `6` with no text; a share is kind `4` or `5` with a text ending in `%`.
 pub(super) fn constraint_kind_and_text(
     constraint: &MeetConstraint,
     target: Option<TierTarget>,
@@ -26,6 +27,13 @@ pub(super) fn constraint_kind_and_text(
             TierTarget::DepthMm(mm) => (3, tidy_text(mm)),
             TierTarget::GirdleThicknessMm(mm) => (4, tidy_text(mm)),
             TierTarget::TableWidthMm(mm) => (5, tidy_text(mm)),
+            // A share prints as a percentage (`0.07 * 100.0` is `7.000000000000001`;
+            // `tidy_text` drops that noise), which the form reads back through its `%`.
+            TierTarget::GirdleThicknessRatio(ratio) => {
+                (4, format!("{}%", tidy_text(ratio * 100.0)))
+            }
+            TierTarget::TableWidthRatio(ratio) => (5, format!("{}%", tidy_text(ratio * 100.0))),
+            TierTarget::CenterPoint => (6, String::new()),
         };
     }
     match constraint {
@@ -198,7 +206,9 @@ pub fn apply_multi_selection(
 /// does not resolve against `design`'s current tiers.
 ///
 /// Uses the same [`MeetNameResolver`] as the solver, so a name the solver would silently drop
-/// is caught when the tier is saved.
+/// is caught when the tier is saved. A name that is the code the tier table shows a tier by
+/// (`crate::tier_save::tier_shown_as`) is no unknown name either: the save reads it as that
+/// tier (`crate::tier_save::meets_as_stored`).
 ///
 /// `None` when every name resolves to a tier or is a meet-point word or connective
 /// (`TokenResolution::Ignorable`).
@@ -208,7 +218,10 @@ pub fn first_unresolved_meet_name(design: &Design, names: &[String]) -> Option<S
     let resolver = MeetNameResolver::new(&inputs);
     names
         .iter()
-        .find(|name| matches!(resolver.resolve_token(name), TokenResolution::Unresolved))
+        .find(|name| {
+            crate::tier_save::tier_shown_as(design, name).is_none()
+                && matches!(resolver.resolve_token(name), TokenResolution::Unresolved)
+        })
         .cloned()
 }
 

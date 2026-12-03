@@ -34,7 +34,7 @@ use crate::{
             },
             sampling::{
                 FLUORESCENCE_DIR_U_STREAM, FLUORESCENCE_DIR_V_STREAM, FLUORESCENCE_DISTANCE_STREAM,
-                FLUORESCENCE_EMITTER_STREAM, FLUORESCENCE_EXCITATION_STREAM, hash_u32,
+                FLUORESCENCE_EMITTER_STREAM, FLUORESCENCE_EXCITATION_STREAM, discrete_draw,
             },
             scattering::{NeeContext, ScatterStepOutcome, try_scatter_step},
             surface::EdgeBand,
@@ -76,7 +76,7 @@ const HERO_IDX: usize = 0;
 /// A `[0, 1]` draw from `rng_seed`'s stream `stream` at `bounce`, in the same form every
 /// other per-bounce draw of this module tree uses.
 fn unit_draw(rng_seed: u32, bounce: u32, stream: u32) -> f32 {
-    (hash_u32(rng_seed ^ hash_u32(bounce ^ stream)) as f32) / 4_294_967_295.0
+    (discrete_draw(rng_seed, bounce, stream) as f32) / 4_294_967_295.0
 }
 
 /// Sets every channel's Stokes vector to unpolarized light of `weight` times its

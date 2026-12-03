@@ -46,6 +46,7 @@ fn the_help_documents_every_flag_and_not_the_removed_one() {
         "--label-every",
         "--label-h",
         "--label-capacity",
+        "--label-memory-mib",
         "--explore-std",
         "--line-search",
         "--objectives",
@@ -55,6 +56,8 @@ fn the_help_documents_every_flag_and_not_the_removed_one() {
         "--action-coeff",
         "--gain-coeff",
         "--max-grad-norm",
+        "--weight-decay",
+        "--lr-floor",
         "--lr",
         "--max-step-deg",
         "--entropy-coeff",
@@ -382,6 +385,26 @@ fn the_weight_decay_flag_reaches_the_shared_optimizer_setting() {
     // The parser refuses a negative or non-finite penalty before the trainer sees it.
     assert!(parse(&["--weight-decay", "-1"]).is_err());
     assert!(parse(&["--weight-decay", "NaN"]).is_err());
+}
+
+#[test]
+fn the_lr_floor_flag_reaches_both_algorithms() {
+    // Off by default: the historical decay-to-zero behavior is unchanged.
+    assert_eq!(build_config(&run_args(&[])).ppo.lr_floor, 0.0);
+    assert_eq!(build_config(&run_args(&[])).imitation.lr_floor, 0.0);
+    // The flag applies to both algorithms, including the accepted edges.
+    let config = build_config(&run_args(&["--lr-floor", "0.1"]));
+    assert!((config.ppo.lr_floor - 0.1).abs() < 1e-12);
+    assert!((config.imitation.lr_floor - 0.1).abs() < 1e-12);
+    assert_eq!(build_config(&run_args(&["--lr-floor", "0"])).ppo.lr_floor, 0.0);
+    assert_eq!(build_config(&run_args(&["--lr-floor", "1"])).imitation.lr_floor, 1.0);
+    let ppo = build_config(&run_args(&["--algo", "ppo", "--lr-floor", "0.25"]));
+    assert!((ppo.ppo.lr_floor - 0.25).abs() < 1e-12);
+    // The parser refuses a fraction outside [0, 1] before the trainer sees it.
+    assert!(parse(&["--lr-floor", "1.5"]).is_err());
+    assert!(parse(&["--lr-floor", "-0.1"]).is_err());
+    assert!(parse(&["--lr-floor", "NaN"]).is_err());
+    assert!(parse(&["--lr-floor", "inf"]).is_err());
 }
 
 #[test]

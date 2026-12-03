@@ -38,6 +38,24 @@ export struct TrialRow {
     cells: [TrialCellItem],
 }
 
+// One line of the selected trial's figures block: a value and its change.
+export struct TrialFigureRow {
+    label: string,
+    // The value with its unit, e.g. "12 %".
+    value: string,
+    // The signed change, "same" inside the noise band; empty when there is nothing to read it against.
+    change: string,
+    // 0 about the same, 1 better, 2 worse.
+    tone: int,
+    tooltip: string,
+}
+
+// A captioned group of rows of the figures block.
+export struct TrialFigureGroup {
+    title: string,
+    rows: [TrialFigureRow],
+}
+
 export global TrialsModel {
     // The trials in the order of `sort_index`.
     in property <[TrialRow]> rows;
@@ -64,6 +82,12 @@ export global TrialsModel {
     in property <bool> rescore_needed: false;
     // Trials are being scored.
     in property <bool> rescoring: false;
+    // The figures block of the selected trial's detail; empty without a selection.
+    in property <[TrialFigureGroup]> selected_figures;
+    // The selected trial carries no pattern figures: "Pattern not measured." and the link.
+    in property <bool> pattern_missing: false;
+    // The pattern of the selected trial is being measured.
+    in property <bool> pattern_measuring: false;
 
     // Selects the trial with this number and previews it on the stone; the selected one again
     // clears the selection and puts the real design back.
@@ -91,4 +115,6 @@ export global TrialsModel {
     // Scores the trials that were scored in another material, or not at all, under the design's
     // material.
     callback rescore();
+    // Traces the pattern of the selected trial (and of the Baseline's design) under the grading tray.
+    callback measure_pattern();
 }

@@ -6,6 +6,8 @@
 //!   the request allows them), and keeps the best candidate by `cost = dE00^2 + kappa*|S|`
 //!   (`kappa = 1`; garnet end members are exempt from the item count and constrained by
 //!   `sum x <= 1`). The search stops after the first stage whose best `dE00 <= 1`.
+//!   A request can ask for fewer or more stages ([`SolveRequest::max_items`], 1 to 8); the
+//!   stages after the third use grids of 5, 4 and then 3 points per dimension.
 //! - Per-item unit spectra are precomputed per subset, so one forward evaluation is
 //!   `alpha_m(lambda) = base + sum_i c_i * S_i,m(lambda)` plus `exp` and the XYZ weighting (IVCT
 //!   pairs are evaluated through their pairing law). Items start on a coarse log grid
@@ -16,10 +18,27 @@
 //!   up part of it). The returned recipe is passed through [`ColorRecipe::clamp_amounts`].
 //! - The winner is re-scored through [`resolve`] (WYSIWYG); if the band budget moved `dE00` by
 //!   more than 0.5, up to 5 further LM iterations use the budgeted tensor as the forward model.
+//! - With growth chemistry and the Fermi level following the dopants the search runs in rounds
+//!   ([`FERMI_ROUNDS`] at most): amounts at a frozen Fermi level, then the Fermi level of those
+//!   amounts. Every round has the evaluation budget of one search, and the round whose recipe
+//!   renders closest (by the same cost) is the answer.
+//! - A color those rounds do not reach gets one more search, with a co-dopant. A co-dopant has
+//!   no color of its own: it moves the Fermi level, and with it the charge states of the
+//!   dopants. So a candidate of that search has the Fermi level as one more unknown beside its
+//!   amounts, and the co-dopant amount that holds the level there is worked out afterwards. The
+//!   co-dopant is one of the candidate's items.
+//! - Beside its answer a solve lists a few other recipes that come about as close
+//!   ([`SolveResult::alternatives`], [`MAX_ALTERNATIVES`] at the most): the best candidates of its
+//!   searches by the same cost, each of a different set of items and none of them a better one
+//!   with something added. They are scored by the color they render, cost no evaluation and
+//!   change nothing about the answer.
 //! - Ties (`|dcost| < 1e-9`): fewer items, then lexicographic ids. No wall clock in the decision
 //!   path; the result is bit-identical for identical input on one platform.
 //! - A cancellation flag is polled between evaluations; a cancelled solve returns
 //!   [`Cancelled`] and never a truncated result.
+//! - A request can carry a [`SolveProgress`]: the search writes how far it is into it, and its
+//!   caller can end the search there ([`SolveProgress::stop`]). A stopped solve answers with the
+//!   closest recipe it has found, a cancelled one with nothing.
 
 #![expect(
     clippy::suboptimal_flops,
@@ -31,7 +50,7 @@
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use super::{
@@ -57,7 +76,11 @@ const fn f32_of(value: f64) -> f32 {
     value as f32
 }
 
-/// Maximum forward evaluations per solve before capping.
+/// The evaluations one search may spend before it is cut short, unless the request asks for
+/// another budget ([`SolveRequest::max_evals`]).
+///
+/// A growth-chemistry solve with the Fermi level following the dopants runs up to
+/// [`FERMI_ROUNDS`] searches, and each of them has the budget of its own.
 pub const MAX_EVALS: usize = 40_000;
 
 /// Item-count penalty `kappa` of the cost `dE00^2 + kappa*|S|`.
@@ -68,18 +91,36 @@ const ACCEPT_DE: f64 = 1.0;
 const LM_ITERS: usize = 20;
 /// Further LM iterations on the budgeted forward model (the final re-score).
 const RESCORE_ITERS: usize = 5;
-/// Coarse log-grid points per dimension for subset sizes 1, 2, 3.
-const GRID_POINTS: [usize; 3] = [24, 8, 6];
+/// Coarse log-grid points per dimension for subset sizes 1 to [`MAX_DEEP_SUBSET`]: fewer a
+/// dimension as the dimensions grow (24, 64, 216, 625, 1024, 729, 2187 and 6561 points).
+const GRID_POINTS: [usize; MAX_DEEP_SUBSET] = [24, 8, 6, 5, 4, 3, 3, 3];
 /// Lower search bound relative to `conc_max`.
 const C_MIN_FRAC: f64 = 1e-3;
-/// Largest subset size.
+/// Largest subset size of the usual search.
 const MAX_SUBSET: usize = 3;
+/// Largest subset size a request can ask for.
+const MAX_DEEP_SUBSET: usize = 8;
+/// The most free items one candidate combines unless the request says otherwise
+/// ([`SolveRequest::max_items`]).
+pub const DEFAULT_MAX_ITEMS: usize = MAX_SUBSET;
+/// The most free items a request can ask one candidate to combine.
+pub const MAX_ITEMS_LIMIT: usize = MAX_DEEP_SUBSET;
 /// Wavelength samples, 380..=780 nm at 1 nm.
 const N: usize = 401;
 /// Treatments combined at once by the search.
 const MAX_TREATMENTS: usize = 2;
 /// Color temperature of the optional second target (the Incandescent preset).
 const A_TEMP_K: f32 = 3200.0;
+/// The most other recipes a solve lists beside its answer ([`SolveResult::alternatives`]).
+pub const MAX_ALTERNATIVES: usize = 5;
+/// Another recipe is listed while its color difference is at most this much above the answer's,
+/// or [`ALTERNATIVE_SHARE`] of the answer's above it where that is more.
+const ALTERNATIVE_MARGIN_DE: f64 = 2.0;
+/// The share of the answer's color difference another recipe may lie above it.
+const ALTERNATIVE_SHARE: f64 = 0.1;
+/// The candidates a search keeps for the list of other recipes: its best and
+/// [`MAX_ALTERNATIVES`] more.
+const SHORTLIST: usize = MAX_ALTERNATIVES + 1;
 
 /// The solve was cancelled through its cancellation flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +167,18 @@ pub struct SolveRequest<'a> {
     /// Fermi level of those amounts ([`FERMI_ROUNDS`] rounds at most); a fixed Fermi level is
     /// solved in one pass. `None`: the fixed valence split, as for every other host.
     pub fermi: Option<FermiInput>,
+    /// The evaluations one search may spend before it is cut short: [`MAX_EVALS`] unless the
+    /// caller sets another budget, `usize::MAX` for no limit. With growth chemistry and the
+    /// Fermi level following the dopants every round is a search with this budget.
+    pub max_evals: usize,
+    /// The most free items one candidate combines, which is the last stage of the search:
+    /// [`DEFAULT_MAX_ITEMS`] unless the caller asks for fewer or more, kept between 1 and
+    /// [`MAX_ITEMS_LIMIT`]. Every further item multiplies the candidates, so the later stages
+    /// are reached only with a budget to match.
+    pub max_items: usize,
+    /// Where the solve reports how far it is, and where its caller can end it early
+    /// ([`SolveProgress`]); `None` for a solve nobody watches.
+    pub progress: Option<&'a SolveProgress>,
 }
 
 /// Rounds of the alternating growth-chemistry solve (plan D9).
@@ -146,6 +199,128 @@ impl<'a> SolveRequest<'a> {
             locked: &[],
             treatments: TreatmentPolicy::NaturalOnly,
             fermi: None,
+            max_evals: MAX_EVALS,
+            max_items: DEFAULT_MAX_ITEMS,
+            progress: None,
+        }
+    }
+}
+
+/// How far a running solve is, and its caller's way to end it early: shared between the thread
+/// that solves and the one that shows it.
+///
+/// The solver writes the counters as it goes and decides nothing by them, so a watched solve
+/// gives the result of an unwatched one. [`Self::stop`] is the one thing that changes a solve:
+/// the search ends where it is and answers with the closest recipe it has found.
+#[derive(Debug)]
+pub struct SolveProgress {
+    search: AtomicUsize,
+    with_co_dopant: AtomicBool,
+    stage_items: AtomicUsize,
+    stage_done: AtomicUsize,
+    stage_total: AtomicUsize,
+    evals: AtomicUsize,
+    /// The bits of the smallest accept metric a search has held (infinite before the first).
+    closest: AtomicU64,
+    stop: AtomicBool,
+}
+
+/// What a [`SolveProgress`] held when it was read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProgressSnapshot {
+    /// The search the solve is in, counted from 1 (0: none has begun).
+    ///
+    /// A solve without growth chemistry is one search; one whose Fermi level follows the dopants
+    /// runs a search a round and, for a color the rounds do not reach, one more with a co-dopant.
+    pub search: usize,
+    /// Whether that search is the one with a co-dopant.
+    pub with_co_dopant: bool,
+    /// The items one recipe of the running stage combines (0: no stage has begun).
+    pub stage_items: usize,
+    /// The combinations of the stage that are done.
+    pub stage_done: usize,
+    /// All combinations of the stage.
+    pub stage_total: usize,
+    /// The evaluations the solve has spent.
+    pub evals: usize,
+    /// The smallest color difference a search has held so far, `None` before the first.
+    ///
+    /// It is the accept metric: with a second target the weighted combination of the two.
+    pub closest_delta_e: Option<f64>,
+}
+
+impl Default for SolveProgress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SolveProgress {
+    /// The progress of a solve that has not begun.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            search: AtomicUsize::new(0),
+            with_co_dopant: AtomicBool::new(false),
+            stage_items: AtomicUsize::new(0),
+            stage_done: AtomicUsize::new(0),
+            stage_total: AtomicUsize::new(0),
+            evals: AtomicUsize::new(0),
+            closest: AtomicU64::new(f64::INFINITY.to_bits()),
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    /// Asks the solve to end where it is and answer with the closest recipe it has found.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`Self::stop`] was called.
+    #[must_use]
+    pub fn stop_requested(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    /// The counters as they are now.
+    #[must_use]
+    pub fn snapshot(&self) -> ProgressSnapshot {
+        let closest = f64::from_bits(self.closest.load(Ordering::Relaxed));
+        ProgressSnapshot {
+            search: self.search.load(Ordering::Relaxed),
+            with_co_dopant: self.with_co_dopant.load(Ordering::Relaxed),
+            stage_items: self.stage_items.load(Ordering::Relaxed),
+            stage_done: self.stage_done.load(Ordering::Relaxed),
+            stage_total: self.stage_total.load(Ordering::Relaxed),
+            evals: self.evals.load(Ordering::Relaxed),
+            closest_delta_e: closest.is_finite().then_some(closest),
+        }
+    }
+
+    /// A search begins: one more, with no stage yet.
+    fn begin_search(&self, with_co_dopant: bool) {
+        self.search.fetch_add(1, Ordering::Relaxed);
+        self.with_co_dopant.store(with_co_dopant, Ordering::Relaxed);
+        self.begin_stage(0, 0);
+    }
+
+    /// A stage begins: recipes of `items` items, `total` combinations of them.
+    fn begin_stage(&self, items: usize, total: usize) {
+        self.stage_items.store(items, Ordering::Relaxed);
+        self.stage_done.store(0, Ordering::Relaxed);
+        self.stage_total.store(total, Ordering::Relaxed);
+    }
+
+    /// One combination of the stage is done, after `evals` evaluations of the whole solve.
+    fn combination_done(&self, evals: usize) {
+        self.stage_done.fetch_add(1, Ordering::Relaxed);
+        self.evals.store(evals, Ordering::Relaxed);
+    }
+
+    /// A search holds a recipe whose accept metric is `metric`.
+    fn found(&self, metric: f64) {
+        if metric < f64::from_bits(self.closest.load(Ordering::Relaxed)) {
+            self.closest.store(metric.to_bits(), Ordering::Relaxed);
         }
     }
 }
@@ -164,10 +339,34 @@ pub struct SolveResult {
     /// Whether the target was reachable: the accept metric (`dE_D65`, or
     /// `sqrt(dE_D65^2 + w_A*dE_A^2)` with a second target) is `<= 1.0`.
     pub reachable: bool,
-    /// Whether the search was truncated by the evaluation cap.
+    /// Whether the search (any round of a growth-chemistry solve) was truncated by the
+    /// evaluation cap.
     pub capped: bool,
     /// Forward evaluations spent.
     pub evals: usize,
+    /// Other recipes that come about as close, each of a different set of items, in the order
+    /// of the search's cost ([`Alternative`]); [`MAX_ALTERNATIVES`] at the most.
+    pub alternatives: Vec<Alternative>,
+}
+
+/// Another recipe of a solve: a different set of items that comes about as close to the target.
+///
+/// A solve lists the best candidates of its searches beside its answer: each of another set of
+/// items, none of them the answer or a better-ranked recipe with something added, and only while
+/// the color difference stays near the answer's (within 2, or within a tenth of the answer's own
+/// where that is more). The numbers are those of the color the recipe renders.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Alternative {
+    /// The recipe (strength = 1.0), with its resolved bands.
+    pub recipe: ColorRecipe,
+    /// The body color it renders (D65, unpolarised).
+    pub achieved: BodyColor,
+    /// Its color difference Delta E 2000 under D65 from the target.
+    pub delta_e: f64,
+    /// Its Delta E 2000 under 3200 K from the second target, when one was given.
+    pub delta_e_a: Option<f64>,
+    /// Whether it reaches the target: the accept metric is `<= 1.0`.
+    pub reachable: bool,
 }
 
 /// Solves for element amounts in `host_id` matching `target_d65_lab` (natural stones only, not
@@ -222,6 +421,7 @@ pub fn solve_physics_with(
             reachable: false,
             capped: false,
             evals: 0,
+            alternatives: Vec::new(),
         });
     };
     let ctx = Ctx::new(
@@ -241,9 +441,16 @@ pub fn solve_physics_with(
 
 /// The growth-chemistry solve with the Fermi level following the dopants: solve the amounts
 /// at a frozen Fermi level (a linear problem, as without growth chemistry), move the Fermi level
-/// to the one those amounts give, and repeat until it settles or [`FERMI_ROUNDS`] are spent. The
-/// result is re-scored with the Fermi level following its own amounts, so its color and
-/// `reachable` are what the stone renders.
+/// to the one those amounts give, and repeat until it settles or [`FERMI_ROUNDS`] are spent.
+///
+/// Every round is a search of its own with its own evaluation budget, and every round's recipe is
+/// scored with the Fermi level following its own amounts, which is the color the stone renders.
+/// The answer is the round with the lowest cost by that score (the later one on a tie), so a round
+/// that the cap cut short, or that the moved Fermi level made worse, never replaces a better one.
+///
+/// A color the rounds do not reach gets one more search, with a co-dopant
+/// ([`Search::run_with_co_dopant`]). Its recipe is scored like a round's and is the answer only
+/// where it costs less: the co-dopant is one more item.
 fn solve_following_the_fermi_level(
     catalogue: &ChromophoreCatalogue,
     host: &HostData,
@@ -264,7 +471,13 @@ fn solve_following_the_fermi_level(
     };
     let mut ef =
         ef_of(locked).unwrap_or_else(|| host.fermi.as_ref().map_or(0.0, |f| f.reference_ef_ev));
-    let mut last: Option<SolveResult> = None;
+    // Scores the recipe of a search as it renders; it runs no search of its own.
+    let judge = Search::new(catalogue, host, req, ctx);
+    let stopped = || req.progress.is_some_and(SolveProgress::stop_requested);
+    let mut best: Option<(SolveResult, f64)> = None;
+    let mut capped = false;
+    // The best candidates of every search, as the recipes they are with the level following.
+    let mut pool: Vec<Scored> = Vec::new();
     for _ in 0..FERMI_ROUNDS {
         let frozen = SolveRequest {
             fermi: Some(FermiInput {
@@ -273,31 +486,45 @@ fn solve_following_the_fermi_level(
             }),
             ..*req
         };
-        let res = Search::new(catalogue, host, &frozen, ctx).run()?;
+        let found = Search::new(catalogue, host, &frozen, ctx).run_counted()?;
+        pool.extend(found.listed.iter().filter_map(|cand| judge.scored(cand)));
+        let (mut res, counted) = (found.result, found.counted);
+        capped |= res.capped;
         let next = ef_of(res.recipe.clone()).unwrap_or(ef);
         let settled = (next - ef).abs() < FERMI_SETTLED_EV;
-        last = Some(res);
+        res.recipe = following(res.recipe);
+        let cost = judge.rescore(&mut res, counted);
+        if best.as_ref().is_none_or(|(_, held)| cost <= *held) {
+            best = Some((res, cost));
+        }
         ef = next;
-        if settled {
+        if settled || stopped() {
             break;
         }
     }
-    let Some(mut res) = last else {
+    if best.as_ref().is_some_and(|(res, _)| !res.reachable)
+        && !stopped()
+        && let Some(levels) = judge.co_dopant_range(&input)
+    {
+        let with = Search::new(catalogue, host, req, ctx);
+        let found = with.run_with_co_dopant(input, levels)?;
+        pool.extend(found.listed.iter().filter_map(|cand| judge.scored(cand)));
+        let (mut res, counted) = (found.result, found.counted);
+        capped |= res.capped;
+        let cost = judge.rescore(&mut res, counted);
+        if best.as_ref().is_none_or(|(_, held)| cost < *held) {
+            best = Some((res, cost));
+        }
+    }
+    let Some((mut res, _)) = best else {
         return Search::new(catalogue, host, req, ctx).run();
     };
-    res.recipe = following(res.recipe);
-    let search = Search::new(catalogue, host, req, ctx);
     if let Ok((tensor, _)) = resolve(&res.recipe, catalogue) {
         res.recipe.resolved_bands = ResolvedBands::from_tensor(&tensor);
     }
-    if let Some((r, d65)) = search.exact_residual(&res.recipe) {
-        let (de, de_a, metric) = ctx.metrics(&r);
-        res.delta_e = de;
-        res.delta_e_a = de_a;
-        res.reachable = metric <= ACCEPT_DE;
-        res.achieved = d65;
-    }
+    res.capped = capped;
     res.evals = ctx.evals();
+    res.alternatives = judge.alternatives(&res, pool);
     Ok(res)
 }
 
@@ -560,9 +787,17 @@ fn dot(r: &Resid) -> f64 {
 // Levenberg-Marquardt in log space
 // ---------------------------------------------------------------------------------------------
 
-/// Solves the symmetric `n x n` system `a x = b` (`n <= 3`) by Gaussian elimination with partial
-/// pivoting; `None` when singular.
-fn solve_small(n: usize, mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 3]> {
+/// The most free items of a candidate: the size the Levenberg-Marquardt arrays are made for.
+const LM_DIM: usize = MAX_DEEP_SUBSET;
+
+/// Solves the symmetric `n x n` system `a x = b` (`n <= LM_DIM`: the leading block of the
+/// arrays) by Gaussian elimination with partial pivoting; `None` when singular.
+fn solve_small(
+    n: usize,
+    matrix: &[[f64; LM_DIM]; LM_DIM],
+    mut b: [f64; LM_DIM],
+) -> Option<[f64; LM_DIM]> {
+    let mut a = *matrix;
     for col in 0..n {
         let piv = (col..n).max_by(|&i, &j| a[i][col].abs().total_cmp(&a[j][col].abs()))?;
         if a[piv][col].abs() < 1e-300 {
@@ -578,7 +813,7 @@ fn solve_small(n: usize, mut a: [[f64; 3]; 3], mut b: [f64; 3]) -> Option<[f64; 
             b[row] -= f * b[col];
         }
     }
-    let mut x = [0.0; 3];
+    let mut x = [0.0; LM_DIM];
     for row in (0..n).rev() {
         let mut s = b[row];
         for k in (row + 1)..n {
@@ -613,7 +848,7 @@ where
         if cost < 1e-10 {
             break;
         }
-        let mut jac = [[0.0; 6]; 3];
+        let mut jac = [[0.0; 6]; LM_DIM];
         for j in 0..n {
             let mut up = u.clone();
             let h = if u[j] + H > hi[j] { -H } else { H };
@@ -623,8 +858,8 @@ where
                 jac[j][k] = (rp[k] - r[k]) / h;
             }
         }
-        let mut jtj = [[0.0; 3]; 3];
-        let mut jtr = [0.0; 3];
+        let mut jtj = [[0.0; LM_DIM]; LM_DIM];
+        let mut jtr = [0.0; LM_DIM];
         for i in 0..n {
             for j in 0..n {
                 jtj[i][j] = (0..6).map(|k| jac[i][k] * jac[j][k]).sum();
@@ -639,8 +874,8 @@ where
             for i in 0..n {
                 a[i][i] += lambda * jtj[i][i].max(1e-9);
             }
-            let rhs = [-jtr[0], -jtr[1], -jtr[2]];
-            if let Some(delta) = solve_small(n, a, rhs) {
+            let rhs = jtr.map(|v| -v);
+            if let Some(delta) = solve_small(n, &a, rhs) {
                 let mut un = u.clone();
                 for j in 0..n {
                     un[j] = (u[j] + delta[j].clamp(-MAX_STEP, MAX_STEP)).clamp(lo[j], hi[j]);
@@ -689,6 +924,8 @@ struct Candidate {
     cost: f64,
     /// `1e-6 * sum ln(c_i / c_max,i)` (smaller concentrations preferred within one size).
     tiebreak: f64,
+    /// The items the cost counts: the free ones that are not end members.
+    counted: usize,
 }
 
 impl Candidate {
@@ -708,6 +945,59 @@ impl Candidate {
         }
         (&self.ids, &self.treatments) < (&other.ids, &other.treatments)
     }
+
+    /// Whether `self` is `other` with something added: it holds every item of `other` (or the
+    /// same items) under the same treatments.
+    fn adds_to(&self, other: &Self) -> bool {
+        self.treatments == other.treatments && other.ids.iter().all(|id| self.ids.contains(id))
+    }
+}
+
+/// The best candidates of a search, the best first, each of a different set of items.
+///
+/// A candidate that only adds items to a better one of the list is not kept: it is that recipe
+/// with something more in it, which nobody would choose over it.
+#[derive(Debug, Default)]
+struct Shortlist {
+    kept: Vec<Candidate>,
+}
+
+impl Shortlist {
+    /// Takes `cand` into the list where it ranks, if it ranks among the first [`SHORTLIST`].
+    fn offer(&mut self, cand: &Candidate) {
+        let at = self
+            .kept
+            .iter()
+            .position(|held| cand.beats(held))
+            .unwrap_or(self.kept.len());
+        if at >= SHORTLIST || self.kept[..at].iter().any(|better| cand.adds_to(better)) {
+            return;
+        }
+        let mut behind = self.kept.split_off(at);
+        behind.retain(|worse| !worse.adds_to(cand));
+        self.kept.push(cand.clone());
+        self.kept.append(&mut behind);
+        self.kept.truncate(SHORTLIST);
+    }
+}
+
+/// What a search found.
+struct Found {
+    /// Its answer.
+    result: SolveResult,
+    /// The items the cost of the answer counts: its free items that are not end members.
+    counted: usize,
+    /// Its best candidates, the answer's own first: what the other recipes are made of.
+    listed: Vec<Candidate>,
+}
+
+/// A candidate as the recipe it stands for, scored by the color that recipe renders.
+struct Scored {
+    alternative: Alternative,
+    /// The accept metric of the rendered color.
+    metric: f64,
+    /// `metric^2 + kappa*counted`, the cost the searches rank by.
+    cost: f64,
 }
 
 struct Search<'a> {
@@ -719,6 +1009,10 @@ struct Search<'a> {
     /// Unit spectra of single chromophores per (treatment key, chromophore index).
     unit_cache: RefCell<BTreeMap<(String, usize), Vec<f64>>>,
     locked: BTreeMap<String, f64>,
+    /// The evaluations the context had counted when this search was made. Its budget (the
+    /// request's `max_evals`) counts from there, so every round of a growth-chemistry solve
+    /// has one.
+    started: usize,
 }
 
 impl<'a> Search<'a> {
@@ -749,13 +1043,15 @@ impl<'a> Search<'a> {
             modes,
             unit_cache: RefCell::new(BTreeMap::new()),
             locked,
+            started: ctx.evals(),
         }
     }
 
     /// Whether the search may add `id`: on a host with a Fermi model, a recipe without growth
     /// chemistry keeps to the elements of the fixed split and the compensators (the Fermi-only
-    /// elements are dark there), and one with growth chemistry leaves the co-dopants out (they act
-    /// through the Fermi level).
+    /// elements are dark there), and one with growth chemistry leaves the co-dopants out: they
+    /// have no color and act through the Fermi level, which the search with a co-dopant covers
+    /// ([`Self::run_with_co_dopant`]).
     fn searched(&self, id: &str) -> bool {
         let Some(fermi) = &self.host.fermi else {
             return true;
@@ -770,31 +1066,104 @@ impl<'a> Search<'a> {
     }
 
     fn run(&self) -> Result<SolveResult, Cancelled> {
-        let free: Vec<String> = self
-            .cat
-            .selectable_elements(&self.host.id)
-            .into_iter()
-            .filter(|id| !self.locked.contains_key(id) && self.host.element_conc_max(id) > 0.0)
-            .filter(|id| self.searched(id))
+        let found = self.run_counted()?;
+        let scored = found
+            .listed
+            .iter()
+            .filter_map(|cand| self.scored(cand))
             .collect();
+        let mut result = found.result;
+        result.alternatives = self.alternatives(&result, scored);
+        Ok(result)
+    }
+
+    /// The candidate as the recipe it stands for with this request, scored by the color that
+    /// recipe renders ([`Self::exact_residual`]). `None` when the recipe does not resolve.
+    fn scored(&self, cand: &Candidate) -> Option<Scored> {
+        let mut recipe = self.make_recipe(&cand.ids, &cand.amounts, &cand.treatments);
+        let (r, achieved) = self.exact_residual(&recipe)?;
+        let (delta_e, delta_e_a, metric) = self.ctx.metrics(&r);
+        if let Ok((tensor, _)) = resolve(&recipe, self.cat) {
+            recipe.resolved_bands = ResolvedBands::from_tensor(&tensor);
+        }
+        Some(Scored {
+            alternative: Alternative {
+                recipe,
+                achieved,
+                delta_e,
+                delta_e_a,
+                reachable: metric <= ACCEPT_DE,
+            },
+            metric,
+            cost: metric * metric + KAPPA * cand.counted as f64,
+        })
+    }
+
+    /// The other recipes of a solve whose answer is `best`, chosen from the scored candidates of
+    /// its searches ([`near_alternatives`]).
+    fn alternatives(&self, best: &SolveResult, scored: Vec<Scored>) -> Vec<Alternative> {
+        let second = best.delta_e_a.unwrap_or(0.0);
+        let metric = (best.delta_e * best.delta_e + self.ctx.w_a * second * second).sqrt();
+        near_alternatives(&best.recipe, metric, scored)
+    }
+
+    /// The search: its answer, the number of items the cost of the answer counts (its free items
+    /// that are not end members) and its best candidates ([`Found`]).
+    fn run_counted(&self) -> Result<Found, Cancelled> {
+        let free = self.free_ids();
+        let progress = self.req.progress;
+        if let Some(progress) = progress {
+            progress.begin_search(false);
+        }
 
         let mut best = self.baseline()?;
+        let mut listed = Shortlist::default();
+        listed.offer(&best);
+        if let Some(progress) = progress {
+            progress.found(best.metric);
+        }
         let mut capped = false;
+        let budget = self.req.max_evals;
+        // The last stage: the most items the request lets one candidate combine.
+        let deepest = self.req.max_items.clamp(1, MAX_DEEP_SUBSET);
+        let reserve = finalise_reserve(deepest);
         if best.metric > ACCEPT_DE {
-            'stages: for size in 1..=MAX_SUBSET.min(free.len()) {
-                for subset in subsets(free.len(), size) {
+            'stages: for size in 1..=deepest.min(free.len()) {
+                if let Some(progress) = progress {
+                    progress.begin_stage(size, binomial(free.len(), size));
+                }
+                // The usual stages list their subsets as they always did; a stage of more
+                // items can have too many to hold at once.
+                let all: Box<dyn Iterator<Item = Vec<usize>>> = if size <= MAX_SUBSET {
+                    Box::new(subsets(free.len(), size).into_iter())
+                } else {
+                    Box::new(Combinations::new(free.len(), size))
+                };
+                for subset in all {
                     let ids: Vec<&String> = subset.iter().map(|&i| &free[i]).collect();
                     for combo in self.treatment_combos(&ids) {
+                        // The caller ended the search: the best so far is the answer.
+                        if self.stop_requested() {
+                            capped = true;
+                            break 'stages;
+                        }
                         // Never start a candidate that could overrun the cap (the worst case of
-                        // one candidate plus the final re-scoring is bounded).
-                        if self.ctx.evals() + candidate_bound(size) + FINALISE_RESERVE > MAX_EVALS {
+                        // one candidate plus the final re-scoring is bounded). The budget is
+                        // this search's own: it counts from where the search began.
+                        let spent = self.ctx.evals() - self.started;
+                        if spent + candidate_bound(size) + reserve > budget {
                             capped = true;
                             break 'stages;
                         }
                         let cand = self.optimise(&ids, &combo)?;
+                        listed.offer(&cand);
                         if cand.beats(&best) {
                             best = cand;
                         }
+                    }
+                    if let Some(progress) = progress {
+                        progress.found(best.metric);
+                        progress.combination_done(self.ctx.evals());
                     }
                 }
                 if best.metric <= ACCEPT_DE {
@@ -802,7 +1171,270 @@ impl<'a> Search<'a> {
                 }
             }
         }
-        self.finalise(&best, capped)
+        Ok(Found {
+            result: self.finalise(&best, capped)?,
+            counted: best.counted,
+            listed: listed.kept,
+        })
+    }
+
+    /// The ids the search may add, in the catalogue's order: selectable, not locked, with room
+    /// in the host, and searched ([`Self::searched`]).
+    fn free_ids(&self) -> Vec<String> {
+        self.cat
+            .selectable_elements(&self.host.id)
+            .into_iter()
+            .filter(|id| !self.locked.contains_key(id) && self.host.element_conc_max(id) > 0.0)
+            .filter(|id| self.searched(id))
+            .collect()
+    }
+
+    /// Whether the caller asked the solve to end with what it has ([`SolveProgress::stop`]).
+    fn stop_requested(&self) -> bool {
+        self.req.progress.is_some_and(SolveProgress::stop_requested)
+    }
+
+    /// Whether the search may add the co-dopant `id` or raise its amount: it is not a locked
+    /// entry, and the host gives it room.
+    fn addable_co_dopant(&self, id: &str) -> bool {
+        !self.locked.contains_key(id) && self.host.element_conc_max(id) > 0.0
+    }
+
+    /// The Fermi levels a co-dopant can hold a recipe of this request at: from the lowest (an
+    /// acceptor at its bound) to the highest (a donor at its bound), worked out for the locked
+    /// entries alone.
+    ///
+    /// `None` on a host without a Fermi model, and where no co-dopant may be added or none moves
+    /// the level.
+    fn co_dopant_range(&self, input: &FermiInput) -> Option<(f64, f64)> {
+        let gap = self.host.fermi.as_ref()?.band_gap_ev;
+        let addable = |id: &str| self.addable_co_dopant(id);
+        let towards = |target: f64| {
+            fermi::co_dopant_towards(self.host, &self.locked, input, &[], target, &addable)
+                .map(|moved| moved.ef_ev)
+        };
+        let (lowest, highest) = (towards(0.0)?, towards(gap)?);
+        (highest - lowest > FERMI_SETTLED_EV).then_some((lowest, highest))
+    }
+
+    /// The search with a co-dopant, for a recipe whose Fermi level follows its dopants.
+    ///
+    /// A co-dopant has no color of its own: it moves the Fermi level, and with it the charge
+    /// states of the dopants. So a candidate here has the Fermi level as one more unknown beside
+    /// its amounts, searched between `levels` ([`Self::co_dopant_range`]), and the co-dopant that
+    /// holds the level there is worked out afterwards ([`Self::realise`]). The co-dopant is one
+    /// of the candidate's items: the stage of `size` items tries the subsets of `size - 1`
+    /// dopants. Budget, staging and the answer are those of [`Self::run_counted`].
+    fn run_with_co_dopant(
+        &self,
+        input: FermiInput,
+        levels: (f64, f64),
+    ) -> Result<Found, Cancelled> {
+        let free = self.free_ids();
+        let progress = self.req.progress;
+        if let Some(progress) = progress {
+            progress.begin_search(true);
+        }
+        // The locks alone, at the Fermi level they give.
+        let own = fermi::natural_ef(self.host, &self.locked, &input, &[]).unwrap_or(levels.0);
+        let mut best = {
+            let mut model = self.build_model_at(&[], &[], Some(fixed_at(input, own)));
+            let r = model.eval(self.ctx, &[])?;
+            self.candidate(&model, &r, &[], Vec::new())
+        };
+        let mut listed = Shortlist::default();
+        listed.offer(&best);
+        if let Some(progress) = progress {
+            progress.found(best.metric);
+        }
+        let mut capped = false;
+        let budget = self.req.max_evals;
+        let deepest = self.req.max_items.clamp(1, MAX_DEEP_SUBSET);
+        let reserve = finalise_reserve(deepest) + REALISE_EVALS;
+        if best.metric > ACCEPT_DE {
+            'stages: for size in 1..=deepest.min(free.len() + 1) {
+                let dopants = size - 1;
+                if let Some(progress) = progress {
+                    progress.begin_stage(size, binomial(free.len(), dopants));
+                }
+                let all: Box<dyn Iterator<Item = Vec<usize>>> = if dopants <= MAX_SUBSET {
+                    Box::new(subsets(free.len(), dopants).into_iter())
+                } else {
+                    Box::new(Combinations::new(free.len(), dopants))
+                };
+                for subset in all {
+                    let ids: Vec<&String> = subset.iter().map(|&i| &free[i]).collect();
+                    for combo in self.treatment_combos(&ids) {
+                        if self.stop_requested() {
+                            capped = true;
+                            break 'stages;
+                        }
+                        let spent = self.ctx.evals() - self.started;
+                        if spent + candidate_bound(size) + reserve > budget {
+                            capped = true;
+                            break 'stages;
+                        }
+                        let found = self.optimise_with_level(&ids, &combo, input, levels, &best)?;
+                        if let Some(cand) = found {
+                            listed.offer(&cand);
+                            if cand.beats(&best) {
+                                best = cand;
+                            }
+                        }
+                    }
+                    if let Some(progress) = progress {
+                        progress.found(best.metric);
+                        progress.combination_done(self.ctx.evals());
+                    }
+                }
+                if best.metric <= ACCEPT_DE {
+                    break;
+                }
+            }
+        }
+        Ok(Found {
+            result: self.finalise(&best, capped)?,
+            counted: best.counted,
+            listed: listed.kept,
+        })
+    }
+
+    /// Coarse grid, then LM, over the amounts of `ids` and the Fermi level between `levels`, for
+    /// one (subset, treatments) of the search with a co-dopant.
+    ///
+    /// The optimum becomes a recipe through [`Self::realise`]. `None` when even the optimum,
+    /// counted without a co-dopant, costs more than `best` (a recipe whose own dopants put it
+    /// outside `levels` is the business of the rounds, not of this search).
+    fn optimise_with_level(
+        &self,
+        ids: &[&String],
+        combo: &[String],
+        input: FermiInput,
+        levels: (f64, f64),
+        best: &Candidate,
+    ) -> Result<Option<Candidate>, Cancelled> {
+        let n = ids.len();
+        let points = GRID_POINTS[n];
+        let mut model = LevelModel {
+            search: self,
+            ids,
+            combo,
+            input,
+            held: None,
+        };
+        // The bounds do not move with the Fermi level: its split leaves no species empty.
+        let (lo, hi, end_members, allowed) = {
+            let first = model.at(levels.0);
+            let lo: Vec<f64> = first.items.iter().map(|i| i.c_min.ln()).collect();
+            let hi: Vec<f64> = first.items.iter().map(|i| i.c_max.ln()).collect();
+            let end_members: Vec<bool> = first.items.iter().map(|i| i.end_member).collect();
+            (lo, hi, end_members, (1.0 - first.locked_em_sum).max(0.0))
+        };
+
+        // Coarse grid over the Fermi level and the log amounts: the best cell is the LM start.
+        let mut start = lo.clone();
+        start.push(levels.0 / LEVEL_UNIT_EV);
+        let mut start_cost = f64::INFINITY;
+        for step in 0..points {
+            let level = levels.0 + (levels.1 - levels.0) * step as f64 / (points - 1) as f64;
+            let at_level = model.at(level);
+            let mut idx = vec![0usize; n];
+            'grid: loop {
+                let u: Vec<f64> = (0..n)
+                    .map(|j| lo[j] + (hi[j] - lo[j]) * idx[j] as f64 / (points - 1) as f64)
+                    .collect();
+                let em_sum: f64 = end_members
+                    .iter()
+                    .zip(&u)
+                    .filter(|(e, _)| **e)
+                    .map(|(_, x)| x.exp())
+                    .sum();
+                if em_sum <= allowed + 1e-12 {
+                    let c: Vec<f64> = u.iter().map(|x| x.exp()).collect();
+                    let cost = dot(&at_level.eval(self.ctx, &c)?);
+                    if cost < start_cost {
+                        start_cost = cost;
+                        start = u;
+                        start.push(level / LEVEL_UNIT_EV);
+                    }
+                }
+                for j in (0..n).rev() {
+                    idx[j] += 1;
+                    if idx[j] < points {
+                        continue 'grid;
+                    }
+                    idx[j] = 0;
+                }
+                break;
+            }
+        }
+
+        // The refinement takes the Fermi level as its last unknown.
+        let mut lo_x = lo;
+        lo_x.push(levels.0 / LEVEL_UNIT_EV);
+        let mut hi_x = hi;
+        hi_x.push(levels.1 / LEVEL_UNIT_EV);
+        let ctx = self.ctx;
+        let (x, _) = {
+            let project = |x: &mut [f64]| project_end_members(&end_members, allowed, x);
+            let mut f = |x: &[f64]| {
+                let c: Vec<f64> = x[..n].iter().map(|v| v.exp()).collect();
+                model.at(x[n] * LEVEL_UNIT_EV).eval(ctx, &c)
+            };
+            lm_log(start, &lo_x, &hi_x, LM_ITERS, &project, &mut f)?
+        };
+        let c: Vec<f64> = x[..n].iter().map(|v| v.exp()).collect();
+        let level = x[n] * LEVEL_UNIT_EV;
+        let r = model.at(level).eval(self.ctx, &c)?;
+        let metric = self.ctx.metrics(&r).2;
+        let counted = end_members.iter().filter(|e| !**e).count();
+        if metric * metric + KAPPA * counted as f64 > best.cost + 1e-6 {
+            return Ok(None);
+        }
+        self.realise(&mut model, &c, level).map(Some)
+    }
+
+    /// The recipes that can have the amounts `c` of the model's items near the Fermi level
+    /// `level`, as candidates, and the better of the two.
+    ///
+    /// Without a co-dopant the recipe sits at the level its amounts give. With the co-dopant that
+    /// moves the level towards `level` it sits there, or as near as the co-dopant's bound brings
+    /// it. Each is scored at the level it really has, and the co-dopant is one more item.
+    fn realise(
+        &self,
+        model: &mut LevelModel<'_, 'a>,
+        c: &[f64],
+        level: f64,
+    ) -> Result<Candidate, Cancelled> {
+        let (ids, combo, input) = (model.ids, model.combo, model.input);
+        let mut amounts = self.locked.clone();
+        for (id, &amount) in ids.iter().zip(c) {
+            amounts.insert((*id).clone(), amount);
+        }
+        let addable = |id: &str| self.addable_co_dopant(id);
+        let moved = fermi::co_dopant_towards(self.host, &amounts, &input, combo, level, &addable);
+        let own = moved.as_ref().map_or(level, |m| m.natural_ef_ev);
+        let plain = {
+            let at_own = model.at(own);
+            let r = at_own.eval(self.ctx, c)?;
+            self.candidate(at_own, &r, c, combo.to_vec())
+        };
+        let Some((co, held)) = moved.and_then(|m| m.co_dopant.map(|co| (co, m.ef_ev))) else {
+            return Ok(plain);
+        };
+        let with = {
+            let at_held = model.at(held);
+            let r = at_held.eval(self.ctx, c)?;
+            let mut cand = self.candidate(at_held, &r, c, combo.to_vec());
+            let bound = self.host.element_conc_max(&co.element).max(co.amount);
+            cand.tiebreak += 1e-6 * (co.amount / bound).max(1e-300).ln();
+            cand.ids.push(co.element);
+            cand.amounts.push(co.amount);
+            cand.counted += 1;
+            cand.cost += KAPPA;
+            cand
+        };
+        Ok(if with.beats(&plain) { with } else { plain })
     }
 
     /// The locks alone (size 0).
@@ -829,6 +1461,7 @@ impl<'a> Search<'a> {
             de_a,
             metric,
             cost: metric * metric + KAPPA * counted as f64,
+            counted,
             tiebreak: 1e-6
                 * model
                     .items
@@ -886,17 +1519,32 @@ impl<'a> Search<'a> {
         v
     }
 
-    /// Builds the linear model of `ids` under the treatment combination `combo`.
+    /// Builds the linear model of `ids` under the treatment combination `combo`, with the
+    /// request's growth chemistry.
+    fn build_model(&self, ids: &[&String], combo: &[String]) -> Model<'a> {
+        self.build_model_at(ids, combo, self.req.fermi)
+    }
+
+    /// Builds the linear model of `ids` under the treatment combination `combo` and the growth
+    /// chemistry `fermi`.
+    ///
+    /// The model is linear in the amounts where `fermi` holds the Fermi level fixed (or is
+    /// `None`): a level that follows the amounts would move with them.
     #[expect(
         clippy::too_many_lines,
         reason = "one pass assembling the base, pair and per-element spectra of a model"
     )]
-    fn build_model(&self, ids: &[&String], combo: &[String]) -> Model<'a> {
+    fn build_model_at(
+        &self,
+        ids: &[&String],
+        combo: &[String],
+        fermi: Option<FermiInput>,
+    ) -> Model<'a> {
         let host = self.host;
         let key = combo.join("+");
         let mut stub = ColorRecipe::new(&host.id, self.cat.data_version);
         stub.treatments = combo.to_vec();
-        stub.fermi = self.req.fermi;
+        stub.fermi = fermi;
         let len = self.modes * N;
 
         // Elements present: free subset and non-zero locks.
@@ -1180,6 +1828,23 @@ impl<'a> Search<'a> {
         Some((self.ctx.residual(d65.lab, lab_a), d65))
     }
 
+    /// Scores `res` by the color its recipe renders ([`Self::exact_residual`]) and writes that
+    /// color and its distances into it.
+    ///
+    /// Returns the cost the search ranks candidates by, for `counted` items; infinite when the
+    /// recipe does not resolve (`res` then keeps the score it came with).
+    fn rescore(&self, res: &mut SolveResult, counted: usize) -> f64 {
+        let Some((r, d65)) = self.exact_residual(&res.recipe) else {
+            return f64::INFINITY;
+        };
+        let (de, de_a, metric) = self.ctx.metrics(&r);
+        res.delta_e = de;
+        res.delta_e_a = de_a;
+        res.reachable = metric <= ACCEPT_DE;
+        res.achieved = d65;
+        metric * metric + KAPPA * counted as f64
+    }
+
     /// Re-scores the best candidate through [`resolve`] (what is rendered) and assembles the
     /// result.
     fn finalise(&self, best: &Candidate, capped: bool) -> Result<SolveResult, Cancelled> {
@@ -1264,7 +1929,123 @@ impl<'a> Search<'a> {
             reachable: metric <= ACCEPT_DE,
             capped,
             evals: self.ctx.evals(),
+            alternatives: Vec::new(),
         })
+    }
+}
+
+/// The other recipes a solve lists beside its answer `best`, whose accept metric is
+/// `best_metric`.
+///
+/// Out of `scored`, in the order of their cost: up to [`MAX_ALTERNATIVES`] recipes whose color
+/// difference is near the answer's and that are not the answer, or a closer listed recipe, with
+/// something added. That also leaves out the answer's own set of items where another round of a
+/// growth-chemistry solve found it again.
+fn near_alternatives(
+    best: &ColorRecipe,
+    best_metric: f64,
+    mut scored: Vec<Scored>,
+) -> Vec<Alternative> {
+    if !best_metric.is_finite() {
+        return Vec::new();
+    }
+    scored.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+    let near = best_metric + ALTERNATIVE_MARGIN_DE.max(ALTERNATIVE_SHARE * best_metric);
+    let mut kept: Vec<Alternative> = Vec::new();
+    for entry in scored {
+        if kept.len() == MAX_ALTERNATIVES {
+            break;
+        }
+        let recipe = &entry.alternative.recipe;
+        if entry.metric.is_nan()
+            || entry.metric > near
+            || recipe_adds_to(recipe, best)
+            || kept
+                .iter()
+                .any(|closer| recipe_adds_to(recipe, &closer.recipe))
+        {
+            continue;
+        }
+        kept.push(entry.alternative);
+    }
+    kept
+}
+
+/// Whether `recipe` is `other` with something added: it holds every item of `other` (or the same
+/// items) under the same treatments.
+fn recipe_adds_to(recipe: &ColorRecipe, other: &ColorRecipe) -> bool {
+    recipe.treatments == other.treatments
+        && other
+            .entries
+            .iter()
+            .filter(|e| e.amount > 0.0)
+            .all(|e| recipe.amount(&e.id) > 0.0)
+}
+
+/// The Fermi level is searched in units of this many eV, so that a step of the refinement and
+/// its finite difference have the size they have for a log amount.
+const LEVEL_UNIT_EV: f64 = 0.1;
+/// Evaluations [`Search::realise`] adds to a candidate of the search with a co-dopant.
+const REALISE_EVALS: usize = 2;
+
+/// The growth chemistry `input` with its Fermi level held at `ef_ev`.
+const fn fixed_at(input: FermiInput, ef_ev: f64) -> FermiInput {
+    FermiInput {
+        mode: FermiMode::Fixed { ef_ev },
+        ..input
+    }
+}
+
+/// Scales the end-member fractions among the log amounts `u` down together where they add up to
+/// more than `allowed` (the projection of the refinement).
+fn project_end_members(end_members: &[bool], allowed: f64, u: &mut [f64]) {
+    let sum: f64 = end_members
+        .iter()
+        .zip(u.iter())
+        .filter(|(e, _)| **e)
+        .map(|(_, &x)| x.exp())
+        .sum();
+    if sum > allowed && sum > 0.0 {
+        let shift = (allowed.max(1e-12) / sum).ln();
+        for (e, x) in end_members.iter().zip(u.iter_mut()) {
+            if *e {
+                *x += shift;
+            }
+        }
+    }
+}
+
+/// `n` choose `k`: the subsets of `k` a stage over `n` ids has.
+fn binomial(n: usize, k: usize) -> usize {
+    if k > n {
+        return 0;
+    }
+    (0..k).fold(1, |acc: usize, i| acc.saturating_mul(n - i) / (i + 1))
+}
+
+/// The linear model of one subset at the Fermi level it was last asked for.
+struct LevelModel<'s, 'a> {
+    search: &'s Search<'a>,
+    ids: &'s [&'s String],
+    combo: &'s [String],
+    input: FermiInput,
+    /// The bits of the level, and the model built for it.
+    held: Option<(u64, Model<'a>)>,
+}
+
+impl<'a> LevelModel<'_, 'a> {
+    /// The model at the Fermi level `ef_ev`, built again only when the level changed.
+    fn at(&mut self, ef_ev: f64) -> &mut Model<'a> {
+        let key = ef_ev.to_bits();
+        if self.held.as_ref().is_some_and(|(held, _)| *held != key) {
+            self.held = None;
+        }
+        let (search, ids, combo, input) = (self.search, self.ids, self.combo, self.input);
+        let (_, model) = self.held.get_or_insert_with(|| {
+            let fermi = Some(fixed_at(input, ef_ev));
+            (key, search.build_model_at(ids, combo, fermi))
+        });
+        model
     }
 }
 
@@ -1277,8 +2058,11 @@ const fn candidate_bound(size: usize) -> usize {
     GRID_POINTS[size - 1].pow(size as u32) + 2 + LM_ITERS * (size + 4)
 }
 
-/// Evaluations reserved for the final re-scoring (WYSIWYG) after the last candidate.
-const FINALISE_RESERVE: usize = 1 + RESCORE_ITERS * (MAX_SUBSET + 4) + 8;
+/// Evaluations reserved for the final re-scoring (WYSIWYG) after the last candidate, when a
+/// candidate has `deepest` items at the most.
+const fn finalise_reserve(deepest: usize) -> usize {
+    1 + RESCORE_ITERS * (deepest + 4) + 8
+}
 
 /// `dst += k * src`.
 fn add_scaled(dst: &mut [f64], src: &[f64], k: f64) {
@@ -1361,6 +2145,46 @@ fn subsets(n: usize, size: usize) -> Vec<Vec<usize>> {
     let mut out = Vec::new();
     rec(0, n, size, &mut Vec::new(), &mut out);
     out
+}
+
+/// The `size`-element index subsets of `0..n` in the order of [`subsets`], made one at a time: a
+/// stage of many items can have too many to hold at once.
+struct Combinations {
+    n: usize,
+    following: Option<Vec<usize>>,
+}
+
+impl Combinations {
+    fn new(n: usize, size: usize) -> Self {
+        Self {
+            n,
+            following: (size > 0 && size <= n).then(|| (0..size).collect()),
+        }
+    }
+}
+
+impl Iterator for Combinations {
+    type Item = Vec<usize>;
+
+    fn next(&mut self) -> Option<Vec<usize>> {
+        let current = self.following.take()?;
+        let size = current.len();
+        // The rightmost index that can still move right, with the ones after it close behind.
+        let mut at = size;
+        while at > 0 {
+            at -= 1;
+            if current[at] < self.n - (size - at) {
+                let mut moved = current.clone();
+                moved[at] += 1;
+                for later in at + 1..size {
+                    moved[later] = moved[later - 1] + 1;
+                }
+                self.following = Some(moved);
+                break;
+            }
+        }
+        Some(current)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1899,6 +2723,623 @@ mod tests {
         assert!(res.reachable, "dE {}", res.delta_e);
         let sum: f64 = res.recipe.entries.iter().map(|e| e.amount).sum();
         assert!(sum <= 1.0 + 1e-9, "end-member sum {sum}");
+    }
+
+    /// The growth chemistry of a new corundum recipe set to Flux: the Fermi level follows the
+    /// dopants.
+    fn following_the_dopants() -> FermiInput {
+        FermiInput {
+            mode: FermiMode::FromDopants,
+            atmosphere: fermi::Atmosphere::Neutral,
+            growth: fermi::Growth::Flux,
+        }
+    }
+
+    #[test]
+    fn every_search_has_an_evaluation_budget_of_its_own() {
+        // The rounds of a growth-chemistry solve share one context. A search that starts after an
+        // earlier one has spent a whole budget must still search, not return the locks alone.
+        let mut r = ColorRecipe::new("corundum", cat().data_version);
+        r.set_amount("Cr", 0.3);
+        let lab = forward(&r);
+        let cancel = AtomicBool::new(false);
+        let req = SolveRequest::new("corundum", lab, 5.0);
+        let ctx = Ctx::new(&cancel, lab, None, 1.0, 5.0);
+        ctx.evals.set(MAX_EVALS);
+        let host = cat().host("corundum").expect("corundum");
+        let res = Search::new(cat(), host, &req, &ctx)
+            .run()
+            .expect("not cancelled");
+        assert!(res.reachable && !res.capped, "dE {}", res.delta_e);
+        let ids: Vec<&str> = res.recipe.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["Cr"]);
+        assert!(res.evals > MAX_EVALS, "the count goes on: {}", res.evals);
+    }
+
+    #[test]
+    fn the_budget_of_a_search_is_the_one_the_request_asks_for() {
+        // A color no corundum recipe reaches makes every stage run, so the budget decides where
+        // the search ends.
+        let hard = [60.0, -70.0, 70.0];
+        let never = AtomicBool::new(false);
+        let small = SolveRequest {
+            max_evals: 1_500,
+            ..SolveRequest::new("corundum", hard, 5.0)
+        };
+        let cut = solve_physics_with(cat(), &small, &never).expect("not cancelled");
+        assert!(cut.capped, "{} evaluations", cut.evals);
+        assert!(cut.evals <= 1_500, "{} evaluations", cut.evals);
+        let open = SolveRequest {
+            max_evals: usize::MAX,
+            ..SolveRequest::new("corundum", hard, 5.0)
+        };
+        let whole = solve_physics_with(cat(), &open, &never).expect("not cancelled");
+        assert!(!whole.capped, "{} evaluations", whole.evals);
+        assert!(whole.evals > cut.evals, "{} vs {}", whole.evals, cut.evals);
+        // The usual budget is enough for the five elements of the fixed split.
+        let usual = solve_physics(cat(), "corundum", hard, None, 5.0, &[]);
+        assert_eq!(usual.evals, whole.evals);
+    }
+
+    #[test]
+    fn the_lazy_subsets_come_in_the_same_order() {
+        for (n, size) in [(1, 1), (4, 2), (5, 3), (6, 4), (8, 8), (9, 5), (3, 4)] {
+            let lazy: Vec<Vec<usize>> = Combinations::new(n, size).collect();
+            assert_eq!(lazy, subsets(n, size), "{size} of {n}");
+        }
+        assert_eq!(Combinations::new(11, 4).count(), binomial(11, 4));
+    }
+
+    #[test]
+    fn the_small_system_solver_takes_more_than_three_unknowns() {
+        // A symmetric, diagonally dominant 5 x 5 system with a known answer.
+        let n = 5;
+        let x = [1.0, -2.0, 0.5, 3.0, -1.5];
+        let mut a = [[0.0; LM_DIM]; LM_DIM];
+        let mut b = [0.0; LM_DIM];
+        for i in 0..n {
+            for j in 0..n {
+                a[i][j] = if i == j {
+                    4.0 + i as f64
+                } else {
+                    1.0 / (1.0 + (i + j) as f64)
+                };
+            }
+        }
+        for i in 0..n {
+            b[i] = (0..n).map(|j| a[i][j] * x[j]).sum();
+        }
+        let got = solve_small(n, &a, b).expect("not singular");
+        for i in 0..n {
+            assert!((got[i] - x[i]).abs() < 1e-12, "{i}: {} vs {}", got[i], x[i]);
+        }
+    }
+
+    #[test]
+    fn a_candidate_of_eight_items_is_searched_and_refined() {
+        // The deepest stage: a grid of 3^8 points and the refinement in eight dimensions.
+        let cancel = AtomicBool::new(false);
+        let lab_target = [45.0, 30.0, -40.0];
+        let fixed = FermiInput {
+            mode: FermiMode::Fixed { ef_ev: 4.0 },
+            ..following_the_dopants()
+        };
+        let req = SolveRequest {
+            fermi: Some(fixed),
+            ..SolveRequest::new("corundum", lab_target, 5.0)
+        };
+        let ctx = Ctx::new(&cancel, lab_target, None, 1.0, 5.0);
+        let host = cat().host("corundum").expect("corundum");
+        let search = Search::new(cat(), host, &req, &ctx);
+        let names = ["Co", "Cr", "Cu", "Fe", "Mn", "Ni", "Ti", "V"].map(String::from);
+        let ids: Vec<&String> = names.iter().collect();
+        let found = search.optimise(&ids, &[]).expect("not cancelled");
+        assert_eq!(found.ids.len(), MAX_DEEP_SUBSET);
+        assert_eq!(found.counted, MAX_DEEP_SUBSET);
+        assert!(found.metric.is_finite() && found.cost.is_finite());
+        assert!(ctx.evals() > 6_561, "the whole grid: {}", ctx.evals());
+        assert!(
+            ctx.evals() <= candidate_bound(MAX_DEEP_SUBSET),
+            "{} evaluations",
+            ctx.evals()
+        );
+    }
+
+    #[test]
+    fn a_request_can_ask_for_fewer_or_more_items_a_recipe() {
+        // A color no corundum recipe reaches makes every stage the request allows run.
+        let hard = [60.0, -70.0, 70.0];
+        let never = AtomicBool::new(false);
+        let usual = solve_physics(cat(), "corundum", hard, None, 5.0, &[]);
+        assert!(!usual.capped && !usual.reachable, "dE {}", usual.delta_e);
+        let solve = |max_items: usize| {
+            let req = SolveRequest {
+                max_items,
+                max_evals: usize::MAX,
+                ..SolveRequest::new("corundum", hard, 5.0)
+            };
+            solve_physics_with(cat(), &req, &never).expect("not cancelled")
+        };
+        // One item: the first stage alone.
+        let single = solve(1);
+        assert!(
+            single.recipe.entries.len() <= 1,
+            "{:?}",
+            single.recipe.entries
+        );
+        assert!(single.evals < usual.evals);
+        // The usual three, asked for by number, are the usual search.
+        assert_eq!(solve(MAX_SUBSET).evals, usual.evals);
+        // Eight: the same three stages first, then every subset of four and more.
+        let deep = solve(MAX_DEEP_SUBSET);
+        assert!(!deep.capped);
+        let n = cat().fixed_split_elements("corundum").len();
+        let more: usize = (MAX_SUBSET + 1..=MAX_DEEP_SUBSET.min(n))
+            .map(|size| binomial(n, size) * candidate_bound(size))
+            .sum();
+        assert!(
+            deep.evals > usual.evals,
+            "{} vs {}",
+            deep.evals,
+            usual.evals
+        );
+        assert!(
+            deep.evals <= usual.evals + more + finalise_reserve(MAX_DEEP_SUBSET),
+            "{} evaluations, {} of them in the first three stages",
+            deep.evals,
+            usual.evals
+        );
+        // A request beyond the limit is the limit, and one for nothing is one item.
+        assert_eq!(solve(100).evals, deep.evals);
+        assert_eq!(solve(0).evals, single.evals);
+    }
+
+    #[test]
+    fn a_pick_out_of_reach_keeps_its_dopants_with_growth_chemistry() {
+        // A saturated purple over 15 mm, which corundum does not reach: every stage runs, so the
+        // first round of the alternating solve spends its whole budget. The rounds after it used
+        // to find that budget spent and return the pure host, and the last round was the answer.
+        let target = crate::color::body_color::srgb_to_lab([106.0, 27.0, 154.0].map(|c| c / 255.0));
+        let never = AtomicBool::new(false);
+        let req = SolveRequest {
+            fermi: Some(following_the_dopants()),
+            ..SolveRequest::new("corundum", target, 15.0)
+        };
+        let res = solve_physics_with(cat(), &req, &never).expect("not cancelled");
+        let mut pure = ColorRecipe::new("corundum", cat().data_version);
+        pure.reference_path_mm = 15.0;
+        pure.fermi = Some(following_the_dopants());
+        let pure_de = delta_e_2000(target, forward(&pure));
+        assert!(
+            !res.recipe.entries.is_empty(),
+            "the pure host, dE {}",
+            res.delta_e
+        );
+        assert!(
+            res.delta_e + 5.0 < pure_de,
+            "dE {} against the pure host's {pure_de}",
+            res.delta_e
+        );
+        // The answer is the color the recipe renders with the Fermi level following its dopants.
+        assert_eq!(res.recipe.fermi, Some(following_the_dopants()));
+        let rendered = delta_e_2000(target, forward(&res.recipe));
+        assert!(
+            (rendered - res.delta_e).abs() < 1e-6,
+            "{rendered} vs {}",
+            res.delta_e
+        );
+        // Every round has a budget, and so has the search with a co-dopant after them.
+        assert!(
+            res.evals <= (FERMI_ROUNDS + 1) * MAX_EVALS,
+            "{} evaluations",
+            res.evals
+        );
+    }
+
+    #[test]
+    fn a_watched_solve_reports_its_stages_and_changes_nothing() {
+        // A color no corundum recipe reaches: every stage runs.
+        let hard = [60.0, -70.0, 70.0];
+        let never = AtomicBool::new(false);
+        let unwatched = solve_physics(cat(), "corundum", hard, None, 5.0, &[]);
+        let progress = SolveProgress::new();
+        assert_eq!(progress.snapshot().search, 0);
+        assert_eq!(progress.snapshot().closest_delta_e, None);
+        assert!(!progress.stop_requested());
+        let req = SolveRequest {
+            progress: Some(&progress),
+            ..SolveRequest::new("corundum", hard, 5.0)
+        };
+        let watched = solve_physics_with(cat(), &req, &never).expect("not cancelled");
+        assert_eq!(watched, unwatched);
+        let seen = progress.snapshot();
+        assert_eq!(seen.search, 1);
+        assert!(!seen.with_co_dopant);
+        assert_eq!(seen.stage_items, MAX_SUBSET);
+        assert!(seen.stage_total >= 1, "{seen:?}");
+        assert_eq!(seen.stage_done, seen.stage_total);
+        assert!(seen.evals > 0 && seen.evals <= watched.evals, "{seen:?}");
+        let closest = seen.closest_delta_e.expect("a search ran");
+        assert!(closest.is_finite() && closest > 0.0, "{closest}");
+        assert_eq!(binomial(5, 3), 10);
+        assert_eq!(binomial(11, 0), 1);
+        assert_eq!(binomial(3, 4), 0);
+    }
+
+    #[test]
+    fn a_stopped_solve_answers_with_the_closest_recipe_so_far() {
+        let hard = [60.0, -70.0, 70.0];
+        let never = AtomicBool::new(false);
+        let progress = SolveProgress::new();
+        progress.stop();
+        assert!(progress.stop_requested());
+        // Stopped before its first candidate, the search holds the pure host and says that it
+        // was cut short. That is an answer, not a cancellation.
+        let req = SolveRequest {
+            progress: Some(&progress),
+            ..SolveRequest::new("corundum", hard, 5.0)
+        };
+        let res = solve_physics_with(cat(), &req, &never).expect("stopped, not cancelled");
+        assert!(res.capped);
+        assert!(res.recipe.entries.is_empty(), "{:?}", res.recipe.entries);
+        assert_eq!(progress.snapshot().stage_done, 0);
+        // With growth chemistry the first round ends the solve: no further round, and no search
+        // with a co-dopant.
+        let growing = SolveRequest {
+            fermi: Some(following_the_dopants()),
+            ..req
+        };
+        let res = solve_physics_with(cat(), &growing, &never).expect("stopped, not cancelled");
+        assert!(res.capped);
+        assert!(res.recipe.entries.is_empty(), "{:?}", res.recipe.entries);
+        let seen = progress.snapshot();
+        assert_eq!(seen.search, 2, "one search for each solve");
+        assert!(!seen.with_co_dopant);
+    }
+
+    /// Grown from the melt in air, the Fermi level following the dopants.
+    fn from_the_melt_in_air() -> FermiInput {
+        FermiInput {
+            mode: FermiMode::FromDopants,
+            atmosphere: fermi::Atmosphere::Oxidizing,
+            growth: fermi::Growth::Melt,
+        }
+    }
+
+    /// Nickel with magnesium from the melt in air, and its color through 5 mm.
+    ///
+    /// The magnesium takes the Fermi level from 3.40 eV down to 3.17 eV and with it more of the
+    /// nickel to Ni3+: a deeper yellow than nickel alone (the twin: dE00 8.9 apart).
+    fn nickel_with_magnesium() -> [f64; 3] {
+        let mut stone = ColorRecipe::new("corundum", cat().data_version);
+        stone.reference_path_mm = 5.0;
+        stone.set_amount("Ni", 5.0);
+        stone.set_amount("Mg", 100.0);
+        stone.fermi = Some(from_the_melt_in_air());
+        forward(&stone)
+    }
+
+    #[test]
+    fn a_co_dopant_holds_the_fermi_level_where_the_color_is() {
+        let input = from_the_melt_in_air();
+        let target = nickel_with_magnesium();
+        let cancel = AtomicBool::new(false);
+        let req = SolveRequest {
+            fermi: Some(input),
+            ..SolveRequest::new("corundum", target, 5.0)
+        };
+        let ctx = Ctx::new(&cancel, target, None, 1.0, 5.0);
+        let host = cat().host("corundum").expect("corundum");
+        let search = Search::new(cat(), host, &req, &ctx);
+        // The twin: 2.79 eV with magnesium at its bound, 4.98 eV with silicon at its.
+        let levels = search
+            .co_dopant_range(&input)
+            .expect("co-dopants move the level");
+        assert!(
+            (levels.0 - 2.79).abs() < 0.05 && (levels.1 - 4.98).abs() < 0.05,
+            "{levels:?}"
+        );
+        let pure = search.baseline().expect("not cancelled");
+        let nickel = "Ni".to_string();
+        let found = search
+            .optimise_with_level(&[&nickel], &[], input, levels, &pure)
+            .expect("not cancelled")
+            .expect("closer than the pure host");
+        // The twin: the refinement ends on the stone itself (5.0009 ppma Ni at 3.168 eV), and
+        // nickel alone at the level it gives is dE00 8.9 away, so the co-dopant is worth its item.
+        assert_eq!(found.ids.len(), 2, "{:?}", found.ids);
+        assert_eq!(found.ids[0], "Ni");
+        assert!(
+            matches!(found.ids[1].as_str(), "Mg" | "Be"),
+            "{:?}",
+            found.ids
+        );
+        assert_eq!(found.counted, 2);
+        assert_eq!(found.amounts.len(), 2);
+        assert!(found.metric < 1.0, "dE {}", found.metric);
+        assert!((found.amounts[0] - 5.0).abs() < 0.5, "{:?}", found.amounts);
+        assert!(
+            ctx.evals() <= 1 + candidate_bound(2) + REALISE_EVALS,
+            "{} evaluations",
+            ctx.evals()
+        );
+        // The recipe renders as the search says: its Fermi level follows its amounts there.
+        let res = search.finalise(&found, false).expect("not cancelled");
+        assert!(res.delta_e < 1.0, "dE {}", res.delta_e);
+        assert_eq!(res.recipe.fermi, Some(input));
+        assert!(res.recipe.amount(&found.ids[1]) > 0.0);
+        let state = fermi::recipe_state(cat(), &res.recipe).expect("growth chemistry");
+        assert!(
+            (state.natural_ef_ev - 3.17).abs() < 0.05,
+            "{}",
+            state.natural_ef_ev
+        );
+    }
+
+    #[test]
+    fn a_pick_that_takes_a_co_dopant_is_solved_with_growth_chemistry() {
+        let input = from_the_melt_in_air();
+        let target = nickel_with_magnesium();
+        let never = AtomicBool::new(false);
+        let progress = SolveProgress::new();
+        let req = SolveRequest {
+            fermi: Some(input),
+            progress: Some(&progress),
+            ..SolveRequest::new("corundum", target, 5.0)
+        };
+        let res = solve_physics_with(cat(), &req, &never).expect("not cancelled");
+        // Either the rounds reach the color with dopants alone (dE00 1 at most), or the search
+        // with a co-dopant runs and finds nickel with an acceptor, which costs 2 items and next
+        // to no color difference; whatever is the answer costs no more than that.
+        assert!(res.delta_e < 2.0, "dE {}", res.delta_e);
+        assert_ne!(
+            res.recipe.entries,
+            [] as [crate::optics::chromophore::recipe::RecipeEntry; 0]
+        );
+        assert_eq!(res.recipe.fermi, Some(input));
+        let rendered = delta_e_2000(target, forward(&res.recipe));
+        assert!(
+            (rendered - res.delta_e).abs() < 1e-6,
+            "{rendered} vs {}",
+            res.delta_e
+        );
+        let seen = progress.snapshot();
+        assert!(
+            seen.search >= 1 && seen.search <= FERMI_ROUNDS + 1,
+            "{seen:?}"
+        );
+        // The search with a co-dopant is the last one, and it runs only for a color the rounds
+        // did not reach.
+        if seen.with_co_dopant {
+            assert!(seen.search >= 2, "{seen:?}");
+        }
+    }
+
+    #[test]
+    fn locked_co_dopants_leave_nothing_to_add() {
+        let input = from_the_melt_in_air();
+        let lab = [60.0, 10.0, 30.0];
+        let cancel = AtomicBool::new(false);
+        let ctx = Ctx::new(&cancel, lab, None, 1.0, 5.0);
+        let host = cat().host("corundum").expect("corundum");
+        let locked: Vec<(String, f64)> = ["Mg", "Be", "Si", "Ge"]
+            .iter()
+            .map(|id| ((*id).to_string(), 1.0))
+            .collect();
+        let req = SolveRequest {
+            fermi: Some(input),
+            locked: &locked,
+            ..SolveRequest::new("corundum", lab, 5.0)
+        };
+        let search = Search::new(cat(), host, &req, &ctx);
+        assert_eq!(search.co_dopant_range(&input), None);
+        // One free acceptor is a range again, downwards only.
+        let req = SolveRequest {
+            locked: &locked[1..],
+            ..req
+        };
+        let search = Search::new(cat(), host, &req, &ctx);
+        let (lowest, highest) = search
+            .co_dopant_range(&input)
+            .expect("magnesium may be added");
+        let own = fermi::natural_ef(host, &search.locked, &input, &[]).expect("a Fermi model");
+        assert!(lowest < own, "{lowest} against {own}");
+        assert!((highest - own).abs() < 1e-12, "{highest} against {own}");
+    }
+
+    /// A candidate of the items `ids` whose accept metric is `metric`.
+    fn candidate_of(ids: &[&str], metric: f64) -> Candidate {
+        Candidate {
+            ids: ids.iter().map(|id| (*id).to_string()).collect(),
+            amounts: vec![1.0; ids.len()],
+            treatments: Vec::new(),
+            de: metric,
+            de_a: None,
+            metric,
+            cost: metric * metric + KAPPA * ids.len() as f64,
+            tiebreak: 0.0,
+            counted: ids.len(),
+        }
+    }
+
+    #[test]
+    fn the_shortlist_keeps_the_best_candidates_of_different_item_sets() {
+        let sets = |list: &Shortlist| -> Vec<String> {
+            list.kept.iter().map(|held| held.ids.join("+")).collect()
+        };
+        let mut list = Shortlist::default();
+        // The costs: 900 for the locks alone, 145 for chromium, 170 for iron.
+        list.offer(&candidate_of(&[], 30.0));
+        list.offer(&candidate_of(&["Cr"], 12.0));
+        list.offer(&candidate_of(&["Fe"], 13.0));
+        // Closer by enough to be worth its second item (143.61): it leads, and chromium stays.
+        list.offer(&candidate_of(&["Cr", "Fe"], 11.9));
+        // Chromium with something that does not pay for itself (146) is not kept.
+        list.offer(&candidate_of(&["Cr", "Ti"], 12.0));
+        list.offer(&candidate_of(&["V"], 12.5));
+        assert_eq!(sets(&list), ["Cr+Fe", "Cr", "V", "Fe", ""]);
+        list.offer(&candidate_of(&["Fe", "Ti"], 12.9));
+        assert_eq!(sets(&list), ["Cr+Fe", "Cr", "V", "Fe+Ti", "Fe", ""]);
+        // Titanium alone ranks before iron with titanium, which is then titanium with
+        // something added and goes.
+        list.offer(&candidate_of(&["Ti"], 12.6));
+        assert_eq!(sets(&list), ["Cr+Fe", "Cr", "V", "Ti", "Fe", ""]);
+        // The list is full: one more pushes the last one out.
+        list.offer(&candidate_of(&["Mn"], 12.55));
+        assert_eq!(sets(&list), ["Cr+Fe", "Cr", "V", "Mn", "Ti", "Fe"]);
+        // One that ranks behind all of them is not taken.
+        list.offer(&candidate_of(&["Ni"], 20.0));
+        assert_eq!(sets(&list), ["Cr+Fe", "Cr", "V", "Mn", "Ti", "Fe"]);
+        assert_eq!(list.kept.len(), SHORTLIST);
+    }
+
+    /// A scored corundum recipe of `items`, whose accept metric is `metric`.
+    fn scored_of(items: &[&str], metric: f64) -> Scored {
+        let mut recipe = ColorRecipe::new("corundum", cat().data_version);
+        for id in items {
+            recipe.set_amount(id, 1.0);
+        }
+        Scored {
+            alternative: Alternative {
+                recipe,
+                achieved: BodyColor {
+                    xyz: [0.0; 3],
+                    lab: [0.0; 3],
+                    srgb: [0; 3],
+                    out_of_gamut: false,
+                },
+                delta_e: metric,
+                delta_e_a: None,
+                reachable: metric <= ACCEPT_DE,
+            },
+            metric,
+            cost: metric * metric + KAPPA * items.len() as f64,
+        }
+    }
+
+    #[test]
+    fn the_other_recipes_are_near_the_answer_and_nothing_with_something_added() {
+        let sets = |list: &[Alternative]| -> Vec<String> {
+            list.iter()
+                .map(|alt| {
+                    let ids: Vec<&str> = alt.recipe.entries.iter().map(|e| e.id.as_str()).collect();
+                    ids.join("+")
+                })
+                .collect()
+        };
+        // The answer: chromium with iron at dE00 12, so what is listed lies within 14.
+        let best = scored_of(&["Cr", "Fe"], 12.0).alternative.recipe;
+        let pool = vec![
+            scored_of(&["Cr"], 13.0),
+            // The answer's own items, found again in another round.
+            scored_of(&["Cr", "Fe"], 12.0),
+            // The answer with something added.
+            scored_of(&["Cr", "Fe", "Ti"], 11.99),
+            scored_of(&["V"], 12.5),
+            // Too far.
+            scored_of(&["Mn"], 14.5),
+            // Vanadium, which is listed before it, with something added.
+            scored_of(&["Ti", "V"], 12.6),
+            scored_of(&["Cr", "V"], 12.4),
+        ];
+        // In the order of the cost: 155.76, 157.25, 170.
+        assert_eq!(
+            sets(&near_alternatives(&best, 12.0, pool)),
+            ["Cr+V", "V", "Cr"]
+        );
+        // A far answer takes a wider margin, a tenth of its own: 33 for dE00 30.
+        let far = vec![scored_of(&["Mn"], 32.9), scored_of(&["V"], 33.1)];
+        assert_eq!(sets(&near_alternatives(&best, 30.0, far)), ["Mn"]);
+        // No more than the list holds.
+        let many: Vec<Scored> = ["Co", "Cu", "Mn", "Mo", "Ni", "Pd", "Ru"]
+            .iter()
+            .enumerate()
+            .map(|(at, id)| scored_of(&[*id], 12.1 + 0.1 * at as f64))
+            .collect();
+        assert_eq!(
+            sets(&near_alternatives(&best, 12.0, many)),
+            ["Co", "Cu", "Mn", "Mo", "Ni"]
+        );
+        // A recipe without a number is not listed.
+        let blank = vec![scored_of(&["V"], f64::NAN)];
+        assert_eq!(
+            near_alternatives(&best, 12.0, blank),
+            [] as [Alternative; 0]
+        );
+    }
+
+    #[test]
+    fn a_recipe_nearly_as_close_is_listed_beside_the_answer() {
+        // A faint pink: chromium just above its smallest amount. The twin: the pure host misses
+        // it by dE00 1.74, which is no match and yet nearly as close. Every other element alone
+        // stays farther away than the pure host (1.74 to 2.05), so it is the pure host with
+        // something added and is not listed.
+        let mut stone = ColorRecipe::new("corundum", cat().data_version);
+        stone.set_amount("Cr", 0.0022);
+        let target = forward(&stone);
+        let res = solve_physics(cat(), "corundum", target, None, 5.0, &[]);
+        assert!(res.reachable, "dE {}", res.delta_e);
+        let ids: Vec<&str> = res.recipe.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["Cr"]);
+        assert_eq!(res.alternatives.len(), 1, "{:?}", res.alternatives);
+        let pure = &res.alternatives[0];
+        assert!(pure.recipe.entries.is_empty(), "{:?}", pure.recipe.entries);
+        assert!(!pure.reachable);
+        assert!((pure.delta_e - 1.74).abs() < 0.05, "dE {}", pure.delta_e);
+        let rendered = delta_e_2000(target, forward(&pure.recipe));
+        assert!(
+            (rendered - pure.delta_e).abs() < 1e-6,
+            "{rendered} vs {}",
+            pure.delta_e
+        );
+    }
+
+    /// What every list of other recipes holds, whatever is in it.
+    fn check_alternatives(res: &SolveResult, target: [f64; 3]) {
+        assert!(res.alternatives.len() <= MAX_ALTERNATIVES);
+        let near = res.delta_e + ALTERNATIVE_MARGIN_DE.max(ALTERNATIVE_SHARE * res.delta_e);
+        for (at, alt) in res.alternatives.iter().enumerate() {
+            let rendered = delta_e_2000(target, forward(&alt.recipe));
+            assert!(
+                (rendered - alt.delta_e).abs() < 1e-6,
+                "{rendered} vs {}",
+                alt.delta_e
+            );
+            assert!(alt.delta_e <= near + 1e-9, "{} beyond {near}", alt.delta_e);
+            assert_eq!(alt.reachable, alt.delta_e <= ACCEPT_DE);
+            assert_eq!(alt.recipe.fermi, res.recipe.fermi);
+            assert!(
+                !recipe_adds_to(&alt.recipe, &res.recipe),
+                "{:?}",
+                alt.recipe.entries
+            );
+            assert!(
+                res.alternatives[..at]
+                    .iter()
+                    .all(|closer| !recipe_adds_to(&alt.recipe, &closer.recipe)),
+                "{:?}",
+                alt.recipe.entries
+            );
+        }
+    }
+
+    #[test]
+    fn the_other_recipes_of_a_solve_are_what_they_say() {
+        // Without growth chemistry, a color out of reach: every stage runs.
+        let hard = [60.0, -70.0, 70.0];
+        let res = solve_physics(cat(), "corundum", hard, None, 5.0, &[]);
+        check_alternatives(&res, hard);
+        // With it and the Fermi level following the dopants: the candidates of every round and
+        // of the search with a co-dopant, each as the recipe it is with the level following.
+        let purple = crate::color::body_color::srgb_to_lab([106.0, 27.0, 154.0].map(|c| c / 255.0));
+        let never = AtomicBool::new(false);
+        let req = SolveRequest {
+            fermi: Some(following_the_dopants()),
+            ..SolveRequest::new("corundum", purple, 15.0)
+        };
+        let res = solve_physics_with(cat(), &req, &never).expect("not cancelled");
+        assert_eq!(res.recipe.fermi, Some(following_the_dopants()));
+        check_alternatives(&res, purple);
     }
 
     #[test]

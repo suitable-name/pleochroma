@@ -25,9 +25,9 @@ use pleochroma_net::{
     framing::{FramingError, IDLE_READ_TIMEOUT},
     messages::{
         BatchRenderRequest, BeamTileRequest, ClientMessage, ErrorMsg, FinalImageRequest,
-        JobRequest, LivePassRequest, NetError, PayloadEncoding, RenderRequest, RequestIntent,
-        RiRangeRequest, StreamEvent, TiltCurvesRequest, TransferMode, adaptive::PeerLink,
-        error_codes,
+        JobRequest, LivePassRequest, NetError, PatternScoreRequest, PayloadEncoding, RenderRequest,
+        RequestIntent, RiRangeRequest, StreamEvent, TiltCurvesRequest, TransferMode,
+        adaptive::PeerLink, error_codes,
     },
 };
 use std::{
@@ -167,9 +167,11 @@ fn render_start(next: &NextRequest, ctx: &RequestContext<'_>) -> Option<ActiveRe
                 served: lane,
             }
         }
-        // `RiRange` is not a picture: a design's RI range is traced and answered at once, and
-        // the status list (`RenderKind`) has no entry for it.
-        NextRequest::Job(_) | NextRequest::RiRange(_) => return None,
+        // `RiRange` and `PatternScore` are not pictures: a design's RI range or pattern figures are
+        // measured and answered at once, and the status list (`RenderKind`) has no entry for them.
+        NextRequest::Job(_) | NextRequest::RiRange(_) | NextRequest::PatternScore(_) => {
+            return None;
+        }
     };
     if !facts.served {
         return None;
@@ -433,6 +435,16 @@ fn serve_next<S: Read + Write + TimeoutRead + TimeoutWrite>(
             crate::serve::handle_ri_range_request(stream, &ri_request)?;
             None
         }
+        // The final scoring of one Design Paths candidate: the same single request/response shape,
+        // on the own lane or (a coordinator without one) a joined worker.
+        (NextRequest::PatternScore(score_request), Some(session)) => {
+            coordinator::serve_pattern_score(stream, &score_request, session)?;
+            None
+        }
+        (NextRequest::PatternScore(score_request), None) => {
+            crate::serve::handle_pattern_score_request(stream, &score_request)?;
+            None
+        }
         // A batch of finished pictures, served on the own lane (a coordinator without one
         // refuses it, and the viewer falls back to single requests). It keeps serving
         // later batches that arrive while it runs, so it returns only once none is
@@ -503,6 +515,7 @@ fn attach_zoning_on_coordinator<S: Write>(
         NextRequest::BeamTiles(r) => (r.request_id, &mut r.scene),
         NextRequest::TiltCurves(_)
         | NextRequest::RiRange(_)
+        | NextRequest::PatternScore(_)
         | NextRequest::Batch(_)
         | NextRequest::Job(_) => {
             return Ok(true);
@@ -704,6 +717,7 @@ fn prepare_hdr<S: Read + Write + TimeoutRead + TimeoutWrite>(
         NextRequest::Batch(_)
         | NextRequest::TiltCurves(_)
         | NextRequest::RiRange(_)
+        | NextRequest::PatternScore(_)
         | NextRequest::Job(_)
         | NextRequest::LivePass(_)
         | NextRequest::BeamTiles(_) => {
@@ -786,6 +800,7 @@ enum NextRequest {
     Render(RenderRequest),
     TiltCurves(TiltCurvesRequest),
     RiRange(RiRangeRequest),
+    PatternScore(PatternScoreRequest),
     FinalImage(FinalImageRequest),
     Batch(BatchRenderRequest),
     Job(Box<JobRequest>),
@@ -796,7 +811,7 @@ enum NextRequest {
 impl NextRequest {
     /// Whether the reply is a run of `StreamEvent`s (a render stream, a final image, a batch,
     /// a live pass, beam tiles), as opposed to one response message (tilt curves, an RI range,
-    /// a job).
+    /// pattern figures, a job).
     const fn is_answered_with_events(&self) -> bool {
         match self {
             Self::Render(_)
@@ -804,7 +819,7 @@ impl NextRequest {
             | Self::Batch(_)
             | Self::LivePass(_)
             | Self::BeamTiles(_) => true,
-            Self::TiltCurves(_) | Self::RiRange(_) | Self::Job(_) => false,
+            Self::TiltCurves(_) | Self::RiRange(_) | Self::PatternScore(_) | Self::Job(_) => false,
         }
     }
 }
@@ -861,6 +876,7 @@ fn read_next_message<S: Read + Write + TimeoutRead>(
                 return Ok(Some(NextRequest::TiltCurves(*r)));
             }
             ClientMessage::RiRangeRequest(r) => return Ok(Some(NextRequest::RiRange(*r))),
+            ClientMessage::PatternScore(r) => return Ok(Some(NextRequest::PatternScore(*r))),
             ClientMessage::FinalImageRequest(r) => {
                 return Ok(Some(NextRequest::FinalImage(*r)));
             }

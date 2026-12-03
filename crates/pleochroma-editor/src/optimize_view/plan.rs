@@ -16,12 +16,18 @@ use pleochroma_cut_core::{
     Design, DesignSolveError, ObjectivePreset, ObjectiveWeights, OptimizeConfig, OptimizeOptions,
     design::tier_hinge_points,
     free_tier_indices,
-    optimize::{effective_starts, inclusive_max_evaluations_for},
+    optimize::{
+        LIVELY_DESCRIPTION, LIVELY_LABEL, effective_starts, inclusive_max_evaluations_for,
+        lively_pattern_term, lively_tile_term, lively_weights,
+    },
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// The combo box position of "Custom", after the presets.
-pub const CUSTOM_PRESET_INDEX: usize = ObjectivePreset::ALL.len();
+/// The combo box position of "Lively", after the presets.
+pub const LIVELY_PRESET_INDEX: usize = ObjectivePreset::ALL.len();
+
+/// The combo box position of "Custom", after the presets and "Lively".
+pub const CUSTOM_PRESET_INDEX: usize = ObjectivePreset::ALL.len() + 1;
 
 /// How many candidates a run keeps unless the cutter changes it.
 pub const DEFAULT_CANDIDATES: usize = 3;
@@ -57,13 +63,27 @@ const SMALL_DESIGN_TIERS: f64 = 12.0;
 /// Measured cost of one search evaluation on a small design (12 tiers), in milliseconds.
 const SMALL_DESIGN_EVALUATION_MS: f64 = 7.0;
 
+/// The guessed extra cost of one evaluation that also traces the screening stack (5 U of about
+/// 2 ms each), in milliseconds. A start value until the calibration.
+const PATTERN_SCREENING_EVALUATION_MS: f64 = 10.0;
+
 /// Measured cost of one full-quality scoring, in seconds. A run pays it once for the
 /// starting stone and once per candidate.
 const FULL_SCORING_SECONDS: f64 = 1.3;
 
-/// The names of the combo box entries: the presets, then "Custom".
+/// The names of the combo box entries: the presets, "Lively", then "Custom".
 #[must_use]
 pub fn preset_labels() -> Vec<&'static str> {
+    ObjectivePreset::ALL
+        .into_iter()
+        .map(ObjectivePreset::label)
+        .chain([LIVELY_LABEL, "Custom"])
+        .collect()
+}
+
+/// The combo box entries of an app that does not offer "Lively": the presets, then "Custom".
+#[must_use]
+pub fn preset_labels_without_lively() -> Vec<&'static str> {
     ObjectivePreset::ALL
         .into_iter()
         .map(ObjectivePreset::label)
@@ -71,20 +91,52 @@ pub fn preset_labels() -> Vec<&'static str> {
         .collect()
 }
 
+/// The [`RunForm::preset_index`] that a position in [`preset_labels_without_lively`] stands for.
+///
+/// Positions below [`LIVELY_PRESET_INDEX`] are themselves; every later one is "Custom".
+#[must_use]
+pub const fn preset_index_without_lively(position: usize) -> usize {
+    if position < LIVELY_PRESET_INDEX {
+        position
+    } else {
+        CUSTOM_PRESET_INDEX
+    }
+}
+
+/// The position in [`preset_labels_without_lively`] of a preset index; `None` for "Lively".
+#[must_use]
+pub const fn position_without_lively(preset_index: usize) -> Option<usize> {
+    if preset_index < LIVELY_PRESET_INDEX {
+        Some(preset_index)
+    } else if preset_index == LIVELY_PRESET_INDEX {
+        None
+    } else {
+        Some(LIVELY_PRESET_INDEX)
+    }
+}
+
 /// The one-line description under the combo box for the entry at `index`.
 #[must_use]
 pub const fn preset_description(index: usize) -> &'static str {
-    if index < CUSTOM_PRESET_INDEX {
+    if index < LIVELY_PRESET_INDEX {
         ObjectivePreset::from_index(index).description()
+    } else if index == LIVELY_PRESET_INDEX {
+        LIVELY_DESCRIPTION
     } else {
         "Custom: set the three weights, the yield weight and the tone yourself."
     }
 }
 
-/// The weights of the preset at `index`; `None` for "Custom", whose weights are typed.
+/// The weights of the entry at `index`: a preset's, or the Balanced weights of "Lively".
+///
+/// `None` for "Custom", whose weights are typed.
 #[must_use]
-pub fn weights_for_preset(index: usize) -> Option<ObjectiveWeights> {
-    (index < CUSTOM_PRESET_INDEX).then(|| ObjectivePreset::from_index(index).weights())
+pub const fn weights_for_preset(index: usize) -> Option<ObjectiveWeights> {
+    match index {
+        LIVELY_PRESET_INDEX => Some(lively_weights()),
+        _ if index < LIVELY_PRESET_INDEX => Some(ObjectivePreset::from_index(index).weights()),
+        _ => None,
+    }
 }
 
 /// Whether "Vary anchored tiers" starts ticked for `design`.
@@ -175,7 +227,7 @@ pub fn parse_seed(text: &str) -> Result<u64, String> {
     reason = "the check boxes are independent facts of the Optimize tab's state, read as plain values"
 )]
 pub struct RunForm<'a> {
-    /// The combo box position: a preset, or [`CUSTOM_PRESET_INDEX`].
+    /// The combo box position: a preset, [`LIVELY_PRESET_INDEX`] or [`CUSTOM_PRESET_INDEX`].
     pub preset_index: usize,
     /// The windowing weight box (read only for "Custom").
     pub weight_windowing: &'a str,
@@ -188,6 +240,9 @@ pub struct RunForm<'a> {
     /// The tone slider, signed `-3..=3`: negative lighter, positive deeper, `0` off
     /// (read only for "Custom"; see [`parse_optimize_weights`]).
     pub tone: f32,
+    /// The "Lively" weight slider, in objective points per unit of severity (read only for
+    /// "Custom"; `0` leaves the pattern term out).
+    pub weight_lively: f32,
     /// "Vary anchored tiers": move tiers that are pinned to a scale value too.
     pub vary_anchored: bool,
     /// "Keep the girdle": reject a candidate that thins the girdle below half.
@@ -278,6 +333,13 @@ pub fn build_run_plan(
         // The design's look is kept by the keep-look gates (`with_look_mode`), not by a score
         // penalty.
         shape_target: None,
+        // Only "Lively" and a Custom weight above zero carry the pattern term; every other
+        // aim scores bit for bit as it did.
+        pattern_term: match form.preset_index {
+            LIVELY_PRESET_INDEX => lively_tile_term(),
+            CUSTOM_PRESET_INDEX => lively_pattern_term(form.weight_lively),
+            _ => None,
+        },
         ..OptimizeOptions::default()
     }
     .with_look_mode(form.keep_look);
@@ -412,6 +474,52 @@ pub fn estimate_run_seconds(
     starts: usize,
     measured_ms_per_evaluation: Option<f64>,
 ) -> f64 {
+    estimate_seconds(
+        tier_count,
+        free_tiers,
+        evaluations,
+        candidates,
+        starts,
+        measured_ms_per_evaluation,
+        0.0,
+    )
+}
+
+/// [`estimate_run_seconds`] for a run whose score carries a pattern term ("Lively").
+///
+/// Each evaluation also traces the screening stack (5 U), which adds
+/// [`PATTERN_SCREENING_EVALUATION_MS`] to the guessed cost of an evaluation. A measured rate is
+/// used as it is: it came from the run it measured, which paid the same cost.
+#[must_use]
+pub fn estimate_pattern_run_seconds(
+    tier_count: usize,
+    free_tiers: usize,
+    evaluations: usize,
+    candidates: usize,
+    starts: usize,
+    measured_ms_per_evaluation: Option<f64>,
+) -> f64 {
+    estimate_seconds(
+        tier_count,
+        free_tiers,
+        evaluations,
+        candidates,
+        starts,
+        measured_ms_per_evaluation,
+        PATTERN_SCREENING_EVALUATION_MS,
+    )
+}
+
+/// The estimate behind [`estimate_run_seconds`], with the extra guessed cost of one evaluation.
+fn estimate_seconds(
+    tier_count: usize,
+    free_tiers: usize,
+    evaluations: usize,
+    candidates: usize,
+    starts: usize,
+    measured_ms_per_evaluation: Option<f64>,
+    extra_evaluation_ms: f64,
+) -> f64 {
     let scale = (tier_count as f64 / SMALL_DESIGN_TIERS).max(1.0);
     let scorings = (candidates.clamp(1, MAX_CANDIDATES) + 1) as f64;
     let config = OptimizeConfig {
@@ -428,8 +536,9 @@ pub fn estimate_run_seconds(
     } else {
         (evaluations, 1)
     };
-    let per_evaluation_ms = measured_ms_per_evaluation
-        .unwrap_or(SMALL_DESIGN_EVALUATION_MS * scale * scale / lanes as f64);
+    let per_evaluation_ms = measured_ms_per_evaluation.unwrap_or_else(|| {
+        SMALL_DESIGN_EVALUATION_MS.mul_add(scale * scale, extra_evaluation_ms) / lanes as f64
+    });
     (searched as f64).mul_add(per_evaluation_ms / 1000.0, scorings * FULL_SCORING_SECONDS)
 }
 
@@ -504,6 +613,19 @@ pub fn estimate_text(seconds: f64, measured: bool) -> String {
         format!(
             "Estimated time: {duration} (a rough guess from the design size; the next run is estimated from this one)."
         )
+    }
+}
+
+/// [`estimate_text`] for a run with a pattern term: it also says that each try rocks the stone.
+#[must_use]
+pub fn estimate_pattern_text(seconds: f64, measured: bool) -> String {
+    let duration = format_duration(seconds);
+    if measured {
+        format!(
+            "Estimated time: {duration} (from your last run on this design; each try also rocks the stone)."
+        )
+    } else {
+        format!("Estimated time: {duration} (each try also rocks the stone).")
     }
 }
 

@@ -127,7 +127,7 @@ impl SolidRasterizer {
         self.edge_hidden = edge_hidden;
         self.draw_facet_labels(&label_spots, style);
         if style.show_orientation_marker {
-            self.draw_orientation_marker(mesh, camera, style.orientation_caption_bottom);
+            self.draw_orientation_marker(mesh, camera, style.orientation_caption_bottom_inset);
         }
     }
 
@@ -222,7 +222,7 @@ impl SolidRasterizer {
         self.edge_hidden = edge_hidden;
         self.draw_facet_labels(&label_spots, style);
         if style.show_orientation_marker {
-            self.draw_orientation_marker(mesh, camera, style.orientation_caption_bottom);
+            self.draw_orientation_marker(mesh, camera, style.orientation_caption_bottom_inset);
         }
     }
 

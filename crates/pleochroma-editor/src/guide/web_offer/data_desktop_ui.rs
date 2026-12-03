@@ -106,8 +106,8 @@ fn add_a_tier() -> GuideOverlay {
 fn edit_a_tier() -> GuideOverlay {
     GuideOverlay::new("tiers-edit-a-tier")
         .edit(TextEdit::line(
-            "the detail line under P1's indices reads meets Girdle, and the status strip says: Pavilion has no anchor: add a tier with an exact scale value.",
-            "P1's Meets column reads meets Girdle, and the status strip says: Pavilion has no anchor: add a tier with an exact scale value.",
+            "the detail line under P1's indices reads meets Girdle, and the status strip says: Pavilion has no anchor: set one of its tiers to Center Point, or give one a depth or a girdle thickness.",
+            "P1's Meets column reads meets Girdle, and the status strip says: Pavilion has no anchor: set one of its tiers to Center Point, or give one a depth or a girdle thickness.",
         ))
         .edit(TextEdit::line(
             "the detail line under P1's indices shows its pinned scale value again, and the status strip no longer says the pavilion has no anchor.",
@@ -134,8 +134,8 @@ fn edit_a_tier() -> GuideOverlay {
             "the form title then says Add Tier.",
         ))
         .edit(TextEdit::sub(
-            "changes you have not applied when you pick another row",
-            "unsaved changes when you pick another row",
+            "If you pick another row while the form holds a change, the change is applied first. The form asks only when the design cannot take the value, or when a new tier has not been added yet.",
+            "If the form holds unsaved changes when you pick another row, it asks whether to keep the draft.",
         ))
         .edit(enter_is_save())
         .edit(then_enter_is_save())

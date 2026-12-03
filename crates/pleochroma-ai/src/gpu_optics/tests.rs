@@ -162,7 +162,7 @@ fn native_cuda_supplied_fan_extent_equals_the_measured_one() {
         .map(GpuFacetPlane::to_halfspace_f64)
         .collect();
     let measured = solid
-        .measure_extent(&widened)
+        .measure_extent(&widened, &std::sync::atomic::AtomicBool::new(false))
         .unwrap_or_else(|e| panic!("{e}"))
         .unwrap_or_else(|| panic!("box is bounded"));
     let extent = FanExtent {

@@ -23,7 +23,8 @@ use super::{
 use crate::{design::Design, meet_preservation::PreservationPolicy};
 use glam::DVec3;
 use pleochroma::{
-    color::metrics::FaceUpTone, geometry::meet_solver::MeetConstraint,
+    color::metrics::{FaceUpTone, PATTERN_MODEL_VERSION, PatternRequest},
+    geometry::meet_solver::MeetConstraint,
     optics::raytracer::LightingPreset,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -145,6 +146,82 @@ pub struct OptimizeOptions {
     /// so does a baseline with another number of tiers than the design. Part of the scoring
     /// identity when a look guard is set.
     pub look_baseline: Option<std::sync::Arc<super::look::LookBaseline>>,
+    /// A pattern term: when `Some`, every measured candidate also gets the screening stack of
+    /// the term's request, and `weight * severity(goal)` is added to its score where the shape
+    /// penalty is added. The starting design pays the same term, so scores stay comparable.
+    ///
+    /// `None` (the default) adds nothing and every result, provenance string and golden is bit
+    /// for bit what it was before this field existed. A term whose weight is not positive and
+    /// finite adds nothing either and counts as `None` everywhere, the run's provenance
+    /// included. Part of the scoring identity when active.
+    pub pattern_term: Option<PatternTerm>,
+}
+
+/// What a pattern term pulls toward: the weakness whose severity it adds to the score.
+///
+/// The severity of each goal is read from one screening stack by
+/// `crate::explore::sense::goal_severity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PatternGoal {
+    /// The share of the center that shows the viewer's own reflection.
+    CenterObserver,
+    /// How unevenly the light zones are spread over the center.
+    CenterEvenness,
+    /// How much of the center stays the same under a small rock.
+    CenterStatic,
+    /// How weak the sparkle of the whole face is.
+    FaceSparkle,
+    /// How quickly the windowing grows with a small tilt.
+    SmallTiltWindow,
+    /// The size of the largest dark pocket of the face.
+    DarkPocket,
+    /// The mean of the center's reflection, one-note, static and face-sparkle severities.
+    Lively,
+}
+
+/// A data-only pattern term of an optimizer run.
+///
+/// It stays `Clone + PartialEq` data, so [`OptimizeOptions`] does too and the scoring identity
+/// stays honest. Every threshold behind a goal's severity is a start value until the owner's
+/// calibration sessions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PatternTerm {
+    /// Which weakness the term pulls on.
+    pub goal: PatternGoal,
+    /// Score points per unit of severity (a severity lies in `0.0..=1.0`).
+    pub weight: f32,
+    /// The screening stack every measured candidate is traced with.
+    pub request: PatternRequest,
+}
+
+impl PatternTerm {
+    /// Whether the weight is positive and finite, so the term can add anything but zero.
+    ///
+    /// A term that is not active is the same request as no term at all, see
+    /// [`OptimizeOptions::pattern_term`].
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.weight.is_finite() && self.weight > 0.0
+    }
+
+    /// The term as the text its run's scoring identity carries: the goal, the weight's bits,
+    /// the request's fields (floats by their bits) and the pattern model version, in a fixed
+    /// order.
+    pub(super) fn identity(&self) -> String {
+        let request = &self.request;
+        format!(
+            "{:?}/w{:08x}/g{}/r{:08x},{:08x},{:08x}/a{:08x},{:08x}/h{}/v{PATTERN_MODEL_VERSION}",
+            self.goal,
+            self.weight.to_bits(),
+            request.grid,
+            request.rock_deg[0].to_bits(),
+            request.rock_deg[1].to_bits(),
+            request.rock_deg[2].to_bits(),
+            request.rock_axes_deg[0].to_bits(),
+            request.rock_axes_deg[1].to_bits(),
+            u8::from(request.half_cell_shift),
+        )
+    }
 }
 
 /// The table size and crown-to-pavilion ratio a search should stay near, and how hard.
@@ -226,6 +303,7 @@ impl Default for OptimizeOptions {
             row_search: None,
             look_badges: false,
             look_baseline: None,
+            pattern_term: None,
         }
     }
 }
@@ -338,6 +416,14 @@ impl OptimizeOptions {
     /// and its provenance treat it as `None`.
     pub(super) fn active_shape_target(&self) -> Option<ShapeTarget> {
         self.shape_target.filter(ShapeTarget::is_active)
+    }
+
+    /// [`Self::pattern_term`] unless its weight is not positive and finite.
+    ///
+    /// That switches the term off, so the request is `None` and the search, its scores and its
+    /// provenance treat it as `None`.
+    pub(super) fn active_pattern_term(&self) -> Option<PatternTerm> {
+        self.pattern_term.filter(PatternTerm::is_active)
     }
 }
 

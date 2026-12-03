@@ -5,6 +5,7 @@ import { GuideModel } from "../../models/guide.slint";
 import { SurfaceModel } from "../../models/surface.slint";
 import { KitIcons } from "../kit/icons.slint";
 import { TierMenuSurface, TierMenuItem, TierMenuCaption, TierMenuSeparator } from "tier_menu_parts.slint";
+import { TierBuilderPanel } from "../tier_builder_popover.slint";
 
 // The "..." menu of one tier row (it also opens on a right-click of the row): everything a row
 // used to carry as buttons -- Adopt, Pin, Add Anchor, Complete orbit, Detach and Reattach, move,
@@ -19,6 +20,11 @@ import { TierMenuSurface, TierMenuItem, TierMenuCaption, TierMenuSeparator } fro
 // While the worked-example guide locks the tier table (`GuideModel.allows_tier_table()`) every item
 // is disabled and its tooltip explains the lock. The Simple interface leaves out Adopt, Pin,
 // Detach and Complete orbit (their state is untouched).
+//
+// "Split Tier..." and "Merge with..." (flat rows) open the windows of the manual Design Paths
+// commands (`tier_builder_popover.slint`). They follow the lock of Add Tier
+// (`GuideModel.allows_tier_form()`), since they add or remove tiers. "Merge with..." is off, with a
+// tooltip, once Rust has found that the row's tier has no partner (`EditorModel.builder_probe_*`).
 export component TierRowActions inherits Rectangle {
     in property <EditorTierItem> item;
     // Fired by "Add Anchor" and by Surface Finish > Custom: reports which tier to select.
@@ -36,10 +42,27 @@ export component TierRowActions inherits Rectangle {
         EditorModel.row_menu_item = root.item;
         root.pop_x = max(0px, min(px, root.width - 210px));
         root.pop_y = py;
+        // Asks Rust whether "Merge with..." has a partner; the answer arrives a moment later.
+        EditorModel.builder_probe(root.item.index);
         menu.show();
     }
     property <length> pop_x: 0px;
     property <length> pop_y: 0px;
+
+    // A command run from the palette asks for its window on this row (`EditorModel.builder_request_*`).
+    property <int> builder_request: EditorModel.builder_request_count;
+    changed builder_request => {
+        if EditorModel.builder_request_tier == root.item.index && (EditorModel.builder_request_kind == 3 || EditorModel.builder_request_kind == 4) {
+            EditorModel.row_menu_item = root.item;
+            root.pop_x = max(0px, min(root.width - 380px, 40px));
+            root.pop_y = 0px;
+            if EditorModel.builder_request_kind == 3 {
+                split_popup.show();
+            } else {
+                merge_popup.show();
+            }
+        }
+    }
 
     menu := PopupWindow {
         // The tier the menu acts on, and its derived flags.
@@ -52,12 +75,17 @@ export component TierRowActions inherits Rectangle {
         property <bool> anchor_shown: self.tier.needs_anchor;
         property <bool> orbit_shown: self.advanced && self.flat && self.tier.orbit_incomplete && !self.tier.is_detached;
         property <bool> detach_shown: self.advanced && self.flat && self.tier.orbit_status != "";
+        // Split Tier and Merge with follow the lock of Add Tier. Only a pavilion tier can be split; a
+        // crown or pavilion tier can merge, once the probe has not found it without a partner.
+        property <bool> form_unlocked: GuideModel.allows_tier_form();
+        property <bool> merge_known: EditorModel.builder_probe_tier == self.tier.index;
+        property <bool> merge_possible: self.tier.block != "Girdle" && (!self.merge_known || EditorModel.builder_probe_partners > 0);
         // 0 the actions, 1 the Surface Finish grades. A fresh popup starts at 0.
         property <int> page: 0;
         property <int> n_actions: (self.adopt_shown ? 1 : 0) + (self.pin_shown ? 1 : 0) + (self.anchor_shown ? 1 : 0)
             + (self.orbit_shown ? 1 : 0) + (self.detach_shown ? 1 : 0);
         property <length> main_height: 8px + self.n_actions * 28px + (self.n_actions > 0 ? 9px : 0px)
-            + 3 * 28px + (self.flat ? 2 * 28px : 0px) + 9px + 28px;
+            + 3 * 28px + (self.flat ? 2 * 28px : 0px) + (self.flat ? 9px + 2 * 28px : 0px) + 9px + 28px;
         property <length> surface_height: 8px + 28px + 9px + 8 * 28px + 9px + 3 * 28px;
 
         x: root.pop_x;
@@ -163,6 +191,36 @@ export component TierRowActions inherits Rectangle {
                     submenu: true;
                     activated => { menu.page = 1; }
                 }
+                if menu.flat: TierMenuSeparator { }
+                if menu.flat: TierMenuItem {
+                    text: "Split Tier\u{2026}";
+                    label: "Split Tier";
+                    hint: !menu.form_unlocked ? GuideModel.locked_hint
+                        : (menu.tier.block == "Pavilion"
+                            ? "Each facet of this tier becomes two, turned apart by a tooth offset;\nboth keep the tier's meet. Opens a window with the offset and the angle,\nand shows the result as a ghost on the stone."
+                            : "Only a pavilion tier can be split.");
+                    enabled: menu.form_unlocked && menu.tier.block == "Pavilion";
+                    activated => {
+                        EditorModel.builder_open(3, menu.tier.index);
+                        menu.close();
+                        split_popup.show();
+                    }
+                }
+                if menu.flat: TierMenuItem {
+                    text: "Merge with\u{2026}";
+                    label: "Merge with";
+                    hint: !menu.form_unlocked ? GuideModel.locked_hint
+                        : (menu.merge_possible
+                            ? "Merge a neighbouring tier of this block into this one: one tier with\nboth index sets and the mean angle. Opens a window with the tiers\nyou can merge with, and shows the result as a ghost on the stone."
+                            : (menu.tier.block == "Girdle" ? "Only a crown or a pavilion tier can be merged." : "No neighbouring tier of this block is within 2.5\u{b0} on interleaving indices."));
+                    enabled: menu.form_unlocked && menu.merge_possible;
+                    submenu: true;
+                    activated => {
+                        EditorModel.builder_open(4, menu.tier.index);
+                        menu.close();
+                        merge_popup.show();
+                    }
+                }
                 TierMenuSeparator { }
                 TierMenuItem {
                     text: "Delete";
@@ -214,6 +272,38 @@ export component TierRowActions inherits Rectangle {
                     }
                 }
             }
+        }
+    }
+
+    // The windows of Split Tier and Merge with. They stay open when the stone is clicked, because the
+    // ghost of the result shows on it; Cancel, Split, Merge, Escape in the angle field, or opening
+    // another command closes them (`TierBuilderPanel.closed`).
+    split_popup := PopupWindow {
+        x: max(0px, min(root.pop_x, root.width - 360px));
+        y: root.pop_y;
+        width: 360px;
+        height: split_panel.height;
+        close-policy: no-auto-close;
+        split_panel := TierBuilderPanel {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            kind: 3;
+            closed => { split_popup.close(); }
+        }
+    }
+    merge_popup := PopupWindow {
+        x: max(0px, min(root.pop_x, root.width - 360px));
+        y: root.pop_y;
+        width: 360px;
+        height: merge_panel.height;
+        close-policy: no-auto-close;
+        merge_panel := TierBuilderPanel {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            kind: 4;
+            closed => { merge_popup.close(); }
         }
     }
 }

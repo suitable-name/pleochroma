@@ -199,7 +199,22 @@ fn push_selected_custom_material_fields(
 /// `material_editor_dialog.slint` may also invoke the same callback directly right
 /// before opening, to force a refresh against whatever is currently selected without
 /// requiring the selection to have actually changed since the last one.
+///
+/// Also wires `ViewportModel::material_editor_prefill_for`, the same push for a material named by
+/// the caller: the Material Reference opens the editor on a material that is not the design's
+/// (`gui::material_reference`), and calls it before it opens the dialog. A name that is no saved
+/// material but a built-in one fills the Simple optics from the built-in's own data.
 fn setup_selected_material_prefill_callback(ui: &MainWindow, db: &Arc<Mutex<Database>>) {
+    let named_db = Arc::clone(db);
+    let named_weak = ui.as_weak();
+    ui.global::<ViewportModel>()
+        .on_material_editor_prefill_for(move |name: SharedString| {
+            if let Some(ui) = named_weak.upgrade() {
+                push_selected_custom_material_fields(&ui, &named_db, name.as_str());
+                // A name that is no saved material but a built-in one: its Simple optics.
+                crate::gui::material_reference::push_built_in_simple_optics(&ui, name.as_str());
+            }
+        });
     let db = Arc::clone(db);
     let ui_weak = ui.as_weak();
     ui.global::<ViewportModel>()

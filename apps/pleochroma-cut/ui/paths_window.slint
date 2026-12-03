@@ -1,0 +1,43 @@
+// The pop-out window of Design Paths ("Pop Out" in the gallery's header, blueprint 6.1 rule 6).
+//
+// A separate top-level `Window`, created, shown and hidden from Rust (the glue,
+// `gui::editor::explore`), titled "Design Paths". Like `CompareWindow` it has its OWN instance of
+// `PathsModel`: the glue keeps that instance in step with the main window's and answers its
+// callbacks (selection, preview, apply, "Dock" and the rest) the same way. Closing the window, or
+// its "Dock" button, brings the gallery back inline.
+//
+// Sizing: the whole content hangs off an x/y-positioned wrapper, so no layout constraint inside it
+// reaches the window (a window's minimum and maximum size come from its content tree otherwise);
+// the window's own `min-width` and `min-height` are the only limits. It opens at 1,100 x 760 (three
+// columns), may be as narrow as one column (`card_min` + `chrome` = 372 px) and as low as 480 px, and
+// follows the gallery's column rule.
+import { Theme } from "theme.slint";
+import { PathsModel } from "models/paths.slint";
+import { PathsGallery } from "components/paths_gallery.slint";
+
+export component PathsWindow inherits Window {
+    title: "Design Paths";
+    // See `MainWindow`'s `icon` (app.slint) for why every window sets it.
+    icon: @image-url("../assets/icon.png");
+    preferred-width: 1100px;
+    preferred-height: 760px;
+    min-width: 372px;
+    min-height: 480px;
+    background: Theme.bg-darkest;
+    default-font-family: "Segoe UI";
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.width;
+        height: root.height;
+
+        PathsGallery {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            window_mode: true;
+        }
+    }
+}

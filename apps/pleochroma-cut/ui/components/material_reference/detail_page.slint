@@ -80,6 +80,12 @@ export component DetailPage inherits Rectangle {
                 alignment: center;
                 HorizontalLayout {
                     spacing: 8px;
+                    if MaterialReferenceModel.header.custom: KitButton {
+                        text: "Edit Material...";
+                        h: 30px;
+                        hint: "Open the Material Editor on this material of yours.";
+                        clicked => { MaterialReferenceModel.edit_material(MaterialReferenceModel.header.name); }
+                    }
                     KitButton {
                         text: "Duplicate as Custom...";
                         h: 30px;

@@ -33,7 +33,7 @@
 //! hybrid passes (the tile split of the export thread) keep the host path.
 
 use std::sync::{
-    Mutex,
+    Mutex, TryLockError,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -64,7 +64,8 @@ static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 /// One adaptive render whose sums live on the GPU; see the module documentation.
 ///
-/// Dropping the run frees the resident buffers.
+/// Dropping the run frees the resident buffers and never waits for the renderer: they are freed
+/// at once when it is free, and at its next lock when another render holds it.
 pub struct GpuResidentRun<'a> {
     backend: &'a GpuBackend,
     owner: u64,
@@ -80,6 +81,9 @@ pub struct GpuResidentRun<'a> {
     kept: Option<(KeptBufferSet, u32)>,
     /// Set by the first pass or check that did not complete; the run is unusable after it.
     failed: bool,
+    /// Set once the run freed its buffers under a lock it already held (the final readback);
+    /// the drop then has nothing left to free.
+    released: bool,
 }
 
 /// The start value the tile-error kernel reads as "this tile has no beam part".
@@ -173,6 +177,7 @@ impl GpuBackend {
             #[cfg(feature = "beam")]
             kept: None,
             failed: false,
+            released: false,
         })
     }
 
@@ -469,10 +474,13 @@ impl GpuResidentRun<'_> {
         if backend.lost.load(Ordering::Acquire) {
             return None;
         }
-        let renderer = backend.lock_renderer(mutex)?;
+        let mut renderer = backend.lock_renderer(mutex)?;
         let result = renderer.read_resident(self.owner);
+        // The run ends here, so its sums are freed under the lock the readback already holds.
+        renderer.release_resident(self.owner);
         drop(renderer);
         self.failed = true;
+        self.released = true;
         match result {
             Ok(images) => Some(images),
             Err(error) => {
@@ -501,10 +509,13 @@ impl GpuResidentRun<'_> {
         if backend.lost.load(Ordering::Acquire) {
             return None;
         }
-        let renderer = backend.lock_renderer(mutex)?;
+        let mut renderer = backend.lock_renderer(mutex)?;
         let result = renderer.read_resident_rows(self.owner, rows);
+        // As in `finish`: freed under the lock the readback already holds.
+        renderer.release_resident(self.owner);
         drop(renderer);
         self.failed = true;
+        self.released = true;
         match result {
             Ok(images) => Some(images),
             Err(error) => {
@@ -517,13 +528,22 @@ impl GpuResidentRun<'_> {
 
 impl Drop for GpuResidentRun<'_> {
     fn drop(&mut self) {
+        if self.released {
+            return;
+        }
         let Some(mutex) = &self.backend.renderer else {
             return;
         };
-        // A poisoned renderer is replaced on recovery and takes the run's buffers with it, so
-        // nothing is freed in a state a panic left unknown.
-        if let Ok(mut renderer) = mutex.lock() {
-            renderer.release_resident(self.owner);
+        // Never waits: another render may hold the renderer for a whole turn, and for minutes
+        // while it compiles a kernel. A busy renderer is handed the run instead.
+        match mutex.try_lock() {
+            Ok(mut renderer) => renderer.release_resident(self.owner),
+            Err(TryLockError::WouldBlock) => {
+                self.backend.defer_resident_release(mutex, self.owner);
+            }
+            // A poisoned renderer is replaced on recovery and takes the run's buffers with it,
+            // so nothing is freed in a state a panic left unknown.
+            Err(TryLockError::Poisoned(_)) => {}
         }
     }
 }

@@ -165,7 +165,9 @@ fn check_tier(row: usize, tier: &TierTable) -> Result<(), DesignFileError> {
     if let Some(
         NativeTierTarget::DepthMm { mm }
         | NativeTierTarget::GirdleThicknessMm { mm }
-        | NativeTierTarget::TableWidthMm { mm },
+        | NativeTierTarget::TableWidthMm { mm }
+        | NativeTierTarget::GirdleThicknessRatio { ratio: mm }
+        | NativeTierTarget::TableWidthRatio { ratio: mm },
     ) = tier.target
     {
         finite_in("tiers.target", row, mm)?;

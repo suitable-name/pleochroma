@@ -7,7 +7,10 @@ use super::{
     ExactExtra, R_UNPOL_PDF_MAX, R_UNPOL_PDF_MIN,
     context::{BounceContext, BounceRay, BounceState, ExitEvent, narrow_compat},
     direction_matches, exit_leaves_via_floor,
-    exit_split::{ChannelTransmissionInputs, compute_channel_transmission, try_split_exit_channel},
+    exit_split::{
+        ChannelTransmissionInputs, channel_unpol_reflectance, compute_channel_transmission,
+        try_split_exit_channel,
+    },
     geometry::BounceRefractionGeometry,
     tir::tir_phase_delta,
 };
@@ -518,21 +521,23 @@ fn apply_channel_chromatic_termination(
             refr_wave_dir_k,
         );
     if exit.enabled && !floor_bound {
-        let (transmitted, r_unpol_k) = compute_channel_transmission(
-            &ChannelTransmissionInputs {
-                n1k,
-                n2k,
-                cos_i,
-                cos_t_k,
-                r_unpol,
-                entering_anisotropic,
-                entry_mode_azimuth2,
-                incident_stokes_k: original_stokes_k,
-            },
-            tables,
-        );
-        *path_pdf_k = prefix_path_pdf_k * (1.0 - r_unpol_k);
+        // Only an exit event with light on the channel reads the transmitted state. Every other
+        // mismatch needs the channel's own transmit density alone, the same `r_unpol_k`.
         if is_exit_event && original_stokes_k.intensity() > 0.0 {
+            let (transmitted, r_unpol_k) = compute_channel_transmission(
+                &ChannelTransmissionInputs {
+                    n1k,
+                    n2k,
+                    cos_i,
+                    cos_t_k,
+                    r_unpol,
+                    entering_anisotropic,
+                    entry_mode_azimuth2,
+                    incident_stokes_k: original_stokes_k,
+                },
+                tables,
+            );
+            *path_pdf_k = prefix_path_pdf_k * (1.0 - r_unpol_k);
             try_split_exit_channel(
                 exit,
                 hit_point,
@@ -541,6 +546,9 @@ fn apply_channel_chromatic_termination(
                 refr_wave_dir_k,
                 transmitted.intensity(),
             );
+        } else {
+            let r_unpol_k = channel_unpol_reflectance(tables, n1k, n2k, cos_i, cos_t_k);
+            *path_pdf_k = prefix_path_pdf_k * (1.0 - r_unpol_k);
         }
     }
 }

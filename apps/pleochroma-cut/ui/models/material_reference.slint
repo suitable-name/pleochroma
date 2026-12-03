@@ -244,6 +244,8 @@ export global MaterialReferenceModel {
     callback preview_as(string);
     // Duplicate as Custom...: the material's name.
     callback duplicate_as_custom(string);
+    // Edit Material...: the name of a custom material. Opens the Material Editor on it.
+    callback edit_material(string);
     // A variant row was clicked.
     callback variant_selected(int);
     callback use_variant(int);

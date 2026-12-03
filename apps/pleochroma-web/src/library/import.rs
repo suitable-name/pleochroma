@@ -124,7 +124,8 @@ async fn ask_for_persistence() {
     let _ = library::request_persistence().await;
 }
 
-/// The solid of `design`: solved on the page when that is cheap, else in the analysis Worker.
+/// The solid of `design`: solved on the page when that is cheap (a design that plans without a
+/// solver, or a small one), else in the analysis Worker.
 /// `None` when it could not be solved at all (no Worker, superseded, timed out).
 #[expect(clippy::future_not_send, reason = "wasm is single-threaded")]
 async fn solid_of(design: &Design) -> Option<SolvedSolid> {

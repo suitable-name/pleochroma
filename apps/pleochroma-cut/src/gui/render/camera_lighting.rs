@@ -41,6 +41,27 @@ pub const fn device_pixels(extent: f32) -> u32 {
     pixels
 }
 
+/// The logical height, in px, the Cut To slider covers at the bottom of the viewport: the
+/// `CutSlider` (52 px) plus its 12 px bottom margin (`solid_viewport/toolbar.slint`).
+const CUT_SLIDER_COVER_LOGICAL: f32 = 52.0 + 12.0;
+
+/// The logical gap, in px, kept between the CROWN/PAVILION caption and the slider.
+const CAPTION_GAP_LOGICAL: f32 = 8.0;
+
+/// The raster pixels the Cut To slider, its margin and the caption gap cover at the bottom
+/// edge of a picture drawn at `scale` (the window's scale factor). The slider is counted
+/// whether or not it is shown right now, so the caption never jumps when it appears.
+pub fn caption_inset_px(scale: f32) -> u32 {
+    device_pixels(((CUT_SLIDER_COVER_LOGICAL + CAPTION_GAP_LOGICAL) * scale).ceil())
+}
+
+/// Tells `preview_state` how much of the raster's bottom the viewport's controls cover at
+/// the window's current scale factor. Called wherever a redraw is requested, so the value
+/// is current for every frame the render worker draws afterwards.
+pub fn publish_caption_inset(ui: &MainWindow, preview_state: &SolidPreviewState) {
+    preview_state.set_caption_inset(caption_inset_px(ui.window().scale_factor()));
+}
+
 /// Re-issues the planes of `ctx` at its just-updated camera pose to `preview_state`.
 ///
 /// Sized to the Solid viewport's logical size. Camera-follow only: same planes, new pose,
@@ -80,6 +101,7 @@ pub fn resubmit_at_current_pose(
     }
     let view_mode = view_mode_index(ui.global::<SolidPreviewModel>().get_view_mode());
     let stone = active_stone(ctx);
+    publish_caption_inset(ui, preview_state);
     let scale = ui.window().scale_factor();
     let viewport_size = (
         device_pixels(ui.global::<SolidPreviewModel>().get_viewport_width() * scale),
@@ -388,8 +410,10 @@ fn setup_set_view_callback(
         let fitted = (kind == 5)
             .then(|| super::fit_view::fit_distance(&ui, &render_ctx, &mesh_bounding_radius));
         let mut ctx = RenderContext::lock(&render_ctx);
-        if let Some(distance) = fitted {
-            ctx.distance = distance;
+        if let Some(framing) = fitted {
+            // Fit moves the app's framing shift with the distance; the cutter's pan stays.
+            ctx.distance = framing.distance;
+            ctx.frame_shift = framing.shift;
         } else if kind == 6 {
             ctx.yaw = pleochroma_solid::preview::camera::turn_quarter_yaw(ctx.yaw);
             ctx.camera_roll = 0.0;
@@ -528,11 +552,12 @@ pub(in crate::gui) fn setup_camera_and_lighting_callbacks(
             let Some(ui) = ui_weak_zoom.upgrade() else {
                 return;
             };
+            // Clamp by the current mesh's bounding radius, far enough out to reach Fit in the
+            // band the overlays leave free (`fit_view::live_zoom_bounds`).
+            let radius = *mesh_bounding_radius_zoom.lock().unwrap();
+            let (min, max) = super::fit_view::live_zoom_bounds(&ui, &render_ctx_zoom, radius);
             let distance = {
                 let mut ctx = RenderContext::lock(&render_ctx_zoom);
-                // Clamp by the current mesh's bounding radius (see `orbit_distance_bounds`).
-                let radius = *mesh_bounding_radius_zoom.lock().unwrap();
-                let (min, max) = orbit_distance_bounds(radius);
                 ctx.distance = delta.mul_add(-0.002, ctx.distance).clamp(min, max);
                 ctx.dirty = true;
                 resubmit_at_current_pose(&ui, &ctx, &preview_state_zoom);

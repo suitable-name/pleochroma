@@ -109,6 +109,9 @@ impl StandardGemCuts {
     /// equivalent, so there is nothing to apply here -- unlike
     /// [`Self::from_asc_schedule`](super::StandardGemCuts::from_asc_schedule), which reads it
     /// straight off the parsed schedule.
+    ///
+    /// `gear_teeth` is the index gear's tooth count (`0` selects 96). It is only the modulus of
+    /// the azimuth, widened to `f32` exactly for any real gear (counts up to `2^24` are exact).
     pub fn from_database_angles(angles: &[FacetSpec], gear_teeth: u32) -> Vec<GpuFacetPlane> {
         const MAX_UNPARSEABLE_FRACTION: f32 = 0.1;
 

@@ -39,7 +39,8 @@ exporting a design of your own.
    — verifying a solve against catalog proportions, every Optimize
    control (weights, budget/starts/seed, Polish, Only Selected Tiers, Preview),
    Adopt/Adopt All/Adopt Sel., and fixing a tier whose solve is uncertain.
-   Also Tune, the hand-driven mode of the Optimize tab.
+   Also Tune, the hand-driven mode of the Optimize tab, the Lively objective, the pattern
+   rows of a result and the Explore Paths offer.
 9. [Rendering and Export](09-rendering-and-export.md) — exporting a
    still image, and how local and remote computation hand off while you
    work.
@@ -147,6 +148,12 @@ exporting a design of your own.
     tray and start at login, remote administration (Monitor and Admin, what can never
     be done remotely, the switcher and Add a coordinator), `--headless`, the Windows
     `.com` and `.exe` pair, and notes for the Android app.
+31. [Design Paths](31-design-paths.md) — Explore Paths: what the app sees in the pattern
+    of a design, what may change, how far to look, running and stopping, the gallery of
+    paths with their pictures, sentences, badges and figures, the detail page, preview,
+    compare, apply and undo, saving a path as a variant or a trial, exploring further,
+    what was tried, scoring on a render server, the pop-out window, and what Paths does
+    not do. The manual commands it shares with the Tiers tab are in Chapter 4.
 
 ### Appendices
 
@@ -161,7 +168,7 @@ exporting a design of your own.
 
 ## How to Read This Manual
 
-You do not need to read this front to back. Six common starting points:
+You do not need to read this front to back. Seven common starting points:
 
 - **New to the app:** read Chapters 1, 3, and 7 — the main window, how the
   tier list and its terms work, and a full worked example of building a
@@ -178,6 +185,10 @@ You do not need to read this front to back. Six common starting points:
   it.
 - **Cutting a stone whose color or doubling depends on its crystal:** read Chapter 25 —
   how to set the stone's crystal axis, and how to orient the stones in a rough to it.
+
+- **A design with good figures and a flat look, or nothing left for Optimize to
+  change:** read Chapter 31 — Design Paths tries structural changes and shows what each
+  one gains and costs.
 
 - **Making a stone look like the real thing:** read Chapters 26 to 28 — polish quality
   and scratches, inclusions such as silk, and the play-of-color of opal and labradorite.

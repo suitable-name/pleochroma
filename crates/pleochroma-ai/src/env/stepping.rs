@@ -384,6 +384,8 @@ impl EnvCore {
                 candidate_score,
                 unchanged,
                 scale: search.accepted_scale.map(|scale| scale as f32),
+                // The default three-scale line search never approaches the u8 cap; a caller
+                // with absurdly many scales saturates instead of misreporting.
                 evaluations: u8::try_from(search.evaluations).unwrap_or(u8::MAX),
             },
         }

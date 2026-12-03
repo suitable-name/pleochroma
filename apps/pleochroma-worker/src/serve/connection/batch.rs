@@ -532,10 +532,11 @@ impl Session {
             ),
             ClientMessage::Library(_)
             | ClientMessage::TiltCurvesRequest(_)
-            | ClientMessage::RiRangeRequest(_) => {
+            | ClientMessage::RiRangeRequest(_)
+            | ClientMessage::PatternScore(_) => {
                 tracing::debug!(
-                    "ignoring a library, tilt-curves or RI-range request while batches are in \
-                     flight"
+                    "ignoring a library, tilt-curves, RI-range or pattern-score request while \
+                     batches are in flight"
                 );
                 Ok(())
             }

@@ -1,0 +1,106 @@
+format = "pleochroma-design"
+version = 1
+girdle_diameter_mm = 10.0
+
+[meta]
+title = "Pentalume Sapphire"
+designer = "Niklas Gussek"
+shape = "Clipped pentagon"
+notes = "Five broad blue sectors and protected corners. Every tier is cut to a meet point, and the girdle is level. Cut in sapphire with the c-axis normal to the table."
+
+[preform]
+shape = { kind = "block" }
+half_width = 1.25
+length_over_width = 1.0
+depth = 1.4344077607184649
+y_offset = -0.33098855265923244
+
+[material]
+name = "Sapphire"
+
+[schedule]
+gemcad_version = "5.0"
+gear_teeth = 80
+gear_reference_angle = 0.0
+symmetry_order = 5
+mirror = true
+refractive_index = 1.7681
+headers = ["Pentalume Sapphire", "Designed by Niklas Gussek"]
+footnotes = []
+
+[[tiers]]
+name = "P1 Five broad mains"
+constraint = { kind = "scale_reference", mast = 0.7320997926 }
+angle_deg = -44.6
+indices = [0.0, 16.0, 32.0, 48.0, 64.0]
+tier_id = 0
+note = "Five main sectors meet at the central culet."
+
+[[tiers]]
+name = "G1 Five long sides"
+constraint = { kind = "scale_reference", mast = 1.0 }
+angle_deg = 90.0
+indices = [0.0, 16.0, 32.0, 48.0, 64.0]
+tier_id = 1
+note = "Five long edges of the clipped pentagon; they set the stone size."
+
+[[tiers]]
+name = "P2 Ten culet splits"
+constraint = { kind = "scale_reference", mast = 0.7652954996 }
+angle_deg = -41.9
+indices = [3.0, 13.0, 19.0, 29.0, 35.0, 45.0, 51.0, 61.0, 67.0, 77.0]
+tier_id = 2
+note = "Ten narrow splits beside the mains, cut to the culet point."
+
+[[tiers]]
+name = "G2 Five clipping flats"
+constraint = { kind = "scale_reference", mast = 1.1280169178 }
+angle_deg = 90.0
+indices = [8.0, 24.0, 40.0, 56.0, 72.0]
+tier_id = 3
+note = "Five short corner flats, cut to the points where the mains and splits reach the girdle line."
+
+[[tiers]]
+name = "P3 Five corner guards"
+constraint = { kind = "scale_reference", mast = 0.8192817262 }
+angle_deg = -44.4
+indices = [8.0, 24.0, 40.0, 56.0, 72.0]
+tier_id = 4
+note = "Five corner guards, cut to the girdle corners; they keep the girdle level."
+
+[[tiers]]
+name = "C1 Five broad bezels"
+constraint = { kind = "scale_reference", mast = 0.6474728844 }
+angle_deg = 37.9
+indices = [0.0, 16.0, 32.0, 48.0, 64.0]
+tier_id = 5
+note = "Five broad crown bezels; they set the girdle width."
+
+[[tiers]]
+name = "C2 Five corner bezels"
+constraint = { kind = "scale_reference", mast = 0.6334255166 }
+angle_deg = 32.0
+indices = [8.0, 24.0, 40.0, 56.0, 72.0]
+tier_id = 6
+note = "Five corner crown facets, cut to the girdle corners."
+
+[[tiers]]
+name = "C3 Ten stars"
+constraint = { kind = "scale_reference", mast = 0.5941508544 }
+angle_deg = 29.9
+indices = [4.0, 12.0, 20.0, 28.0, 36.0, 44.0, 52.0, 60.0, 68.0, 76.0]
+tier_id = 7
+note = "Ten stars, cut to the girdle corners."
+
+[[tiers]]
+name = "Table"
+constraint = { kind = "scale_reference", mast = 0.3662153277 }
+angle_deg = 0.0
+indices = []
+tier_id = 8
+note = "Central flat table, cut to the tips of the broad bezels."
+
+[render_effects]
+c_axis_override_enabled = true
+c_axis_tilt_deg = 0.0
+c_axis_azimuth_deg = 0.0

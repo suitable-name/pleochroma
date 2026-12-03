@@ -105,7 +105,7 @@ impl Journal {
             environment_math: if job.execution.is_some() {
                 pleochroma_ai::env::CUDA_ENVIRONMENT_MATH
             } else {
-                "cpu-env-v1"
+                super::super::runner::CPU_ENVIRONMENT_MATH
             },
             network: job.net,
             config: format!("{config:?}"),
@@ -409,9 +409,7 @@ fn sync_directory(path: &Path) -> Result<(), RunnerError> {
 
 /// Detects accidental corruption; full job identity is compared byte-for-byte separately.
 fn stamp(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
+    crate::hash::fnv1a64(bytes.iter().copied())
 }
 
 fn failure(operation: &str, error: impl std::fmt::Display) -> RunnerError {

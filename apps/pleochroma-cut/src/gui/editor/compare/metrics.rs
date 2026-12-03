@@ -23,13 +23,21 @@
 //!
 //! The tilt thread itself (its request, its reports and the guard that always reports its
 //! end) is in [`tilt_run`].
+//!
+//! "Rate the Pattern" is a second, separate run ([`pattern_run`]): the rock stack of each side
+//! under the grading tray, which gives the three pattern rows, the sentence and the maps. It
+//! never starts by itself, and it ends with the session.
 
+mod pattern_run;
 mod tilt_run;
 
 use super::session::{CompareSession, CompareSide, resolve_metrics_material, sized_for_design};
 use crate::gui::solid_preview::cut_slider::cut_geometry_no_solve;
+use pattern_run::{PatternOutcome, PatternRunRequest, PatternSide, RatedSide};
 use pleochroma::{
-    color::metrics::{AsetAreaShares, AxisProfile, FinishedStone, total_evaluations},
+    color::metrics::{
+        AsetAreaShares, AxisProfile, FinishedStone, PatternFigures, total_evaluations,
+    },
     geometry::{
         facet_finishes_with_frosted,
         meet_solver::SolvedTier,
@@ -43,9 +51,9 @@ use pleochroma_cut_core::{
 };
 use pleochroma_editor::{
     metric_deltas::{
-        DEFAULT_SUBJECT, MetricRow, OpticalFigures, aset_change_text, average_axis_profiles_within,
-        describe_metric_deltas_for, describe_metric_deltas_within, measure_table_up_finished,
-        metric_rows,
+        DEFAULT_SUBJECT, MetricRow, OpticalFigures, PATTERN_REFLECTION_LABEL, aset_change_text,
+        average_axis_profiles_within, describe_metric_deltas_for, describe_metric_deltas_within,
+        measure_table_up_finished, metric_rows_with_pattern, pattern_sentence,
     },
     sweep::TiltAverages,
 };
@@ -54,6 +62,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use tilt_run::{TiltOutcome, TiltRequest, TiltSide};
+// What `super::host` names: the reports a pattern thread posts and the call that starts one.
+pub(super) use pattern_run::{MAP_SIZE, PatternReport, spawn_pattern};
 // What `super::host` names: the reports a tilt thread posts and the call that starts one.
 pub(super) use tilt_run::{TiltEvent, TiltReport, spawn_tilt};
 
@@ -125,14 +135,45 @@ enum TiltState {
     Failed(String),
 }
 
-/// The measurements of one session and the state of its tilt run.
+/// Where the pattern rating of a session stands.
+#[derive(Debug)]
+enum PatternState {
+    /// Not asked for yet, or it failed (the strip says so and offers the button again).
+    NotRated,
+    /// Running on its worker thread.
+    Running {
+        /// The run this state belongs to; a report of any other run is stale.
+        run: u64,
+        /// Stops the run when the state goes away.
+        _stop: CancelOnDrop,
+    },
+    /// Both sides are rated.
+    Rated(Box<[RatedSide; 2]>),
+    /// The run stopped without a result; the note says so.
+    Failed(String),
+}
+
+/// The measurements of one session and the state of its tilt run and its pattern rating.
 #[derive(Debug)]
 pub(super) struct SessionMetrics {
     before: Option<OpticalFigures>,
     after: Option<OpticalFigures>,
     tilt: TiltState,
+    pattern: PatternState,
     runs: u64,
 }
+
+/// `CompareModel.pattern_state`: no pattern row at all (a side has no figures).
+pub(super) const PATTERN_NONE: i32 = 0;
+/// `CompareModel.pattern_state`: the "Rate the Pattern" row and the frame.
+pub(super) const PATTERN_UNRATED: i32 = 1;
+/// `CompareModel.pattern_state`: the rating runs; the button reads "Rating...".
+pub(super) const PATTERN_RATING: i32 = 2;
+/// `CompareModel.pattern_state`: the three rows, the sentence and the pair.
+pub(super) const PATTERN_RATED: i32 = 3;
+
+/// The row's line while neither side has pattern figures.
+const PATTERN_MISSING_TEXT: &str = "Pattern (center): neither side has pattern figures";
 
 /// The Zones (ASET-style) row of the strip: both sides' shares and the words for the change.
 /// The row is neutral: it carries no better or worse.
@@ -193,6 +234,17 @@ pub(super) struct StripText {
     pub(super) tilt_done: bool,
     /// How far the tilt run is, 0 to 1.
     pub(super) tilt_progress: f32,
+    /// `PATTERN_NONE`, `PATTERN_UNRATED`, `PATTERN_RATING` or `PATTERN_RATED`.
+    pub(super) pattern_state: i32,
+    /// The index in `rows` before which the pattern rows (or the "Rate the Pattern" row) stand: after
+    /// Contrast, before the tilt rows.
+    pub(super) pattern_first_row: i32,
+    /// How many pattern rows `rows` holds (0 or 3).
+    pub(super) pattern_row_count: i32,
+    /// The line of the "Rate the Pattern" row; empty in the other states.
+    pub(super) pattern_missing: String,
+    /// The sentence over the map pair; empty unless both sides are rated.
+    pub(super) pattern_sentence: String,
 }
 
 impl SessionMetrics {
@@ -204,8 +256,86 @@ impl SessionMetrics {
             before: figures_for(&session.before, lighting),
             after: figures_for(&session.after, lighting),
             tilt: TiltState::NotRun,
+            pattern: PatternState::NotRated,
             runs: 0,
         }
+    }
+
+    /// Whether a pattern rating can be started now: both sides were measured and none is going
+    /// or finished (a failed one can be asked for again).
+    const fn can_begin_pattern(&self) -> bool {
+        self.both_measured()
+            && !matches!(
+                self.pattern,
+                PatternState::Running { .. } | PatternState::Rated(_)
+            )
+    }
+
+    /// Starts a pattern rating: `None` unless [`SessionMetrics::can_begin_pattern`]. The returned
+    /// request goes to [`spawn_pattern`]. `high_contrast` is the palette of the maps.
+    pub(super) fn begin_pattern(
+        &mut self,
+        session: &CompareSession,
+        high_contrast: bool,
+    ) -> Option<PatternRunRequest> {
+        if !self.can_begin_pattern() {
+            return None;
+        }
+        self.runs += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.pattern = PatternState::Running {
+            run: self.runs,
+            _stop: CancelOnDrop(Arc::clone(&cancel)),
+        };
+        Some(PatternRunRequest {
+            run: self.runs,
+            cancel,
+            high_contrast,
+            sides: [&session.before, &session.after].map(|side| PatternSide {
+                stone: side.stone.clone(),
+                finishes: side.finishes(),
+                material: side.metrics_material.clone(),
+            }),
+        })
+    }
+
+    /// Records the end of pattern run `run`; `false` when it is not the running run.
+    pub(super) fn pattern_finished(&mut self, run: u64, outcome: PatternOutcome) -> bool {
+        if !matches!(&self.pattern, PatternState::Running { run: current, .. } if *current == run) {
+            return false;
+        }
+        self.pattern = match outcome {
+            PatternOutcome::Rated(sides) => PatternState::Rated(sides),
+            PatternOutcome::Stopped => PatternState::Failed(
+                "The pattern rating stopped after an internal error. Press Rate the Pattern to try again."
+                    .to_owned(),
+            ),
+        };
+        true
+    }
+
+    /// Records that the pattern thread of `run` could not be started.
+    pub(super) fn pattern_failed_to_start(&mut self, run: u64, reason: String) -> bool {
+        if !matches!(&self.pattern, PatternState::Running { run: current, .. } if *current == run) {
+            return false;
+        }
+        self.pattern = PatternState::Failed(reason);
+        true
+    }
+
+    /// The rated sides' maps once both are in: the "before" side first.
+    #[must_use]
+    pub(super) fn pattern_sides(&self) -> Option<&[RatedSide; 2]> {
+        match &self.pattern {
+            PatternState::Rated(sides) => Some(&**sides),
+            _ => None,
+        }
+    }
+
+    /// The pattern figures of both sides, once rated.
+    fn pattern_pair(&self) -> Option<(&PatternFigures, &PatternFigures)> {
+        self.pattern_sides()
+            .map(|sides| (&sides[0].figures, &sides[1].figures))
     }
 
     /// Whether both sides have figures, so a tilt average can be asked for.
@@ -345,11 +475,34 @@ impl SessionMetrics {
             tilt_running: running,
             tilt_done: tilt_pair.is_some(),
             tilt_progress: self.progress_fraction(),
+            pattern_state: PATTERN_NONE,
             ..StripText::default()
         };
         if let (Some(before), Some(after)) = (&self.before, &self.after) {
             let tilt = tilt_pair.as_ref().map(|(was, now)| (was, now));
-            text.rows = metric_rows(before, after, tilt);
+            let pattern = self.pattern_pair();
+            text.rows = metric_rows_with_pattern(before, after, pattern, tilt);
+            text.pattern_state = match &self.pattern {
+                PatternState::Rated(_) => PATTERN_RATED,
+                PatternState::Running { .. } => PATTERN_RATING,
+                PatternState::NotRated | PatternState::Failed(_) => PATTERN_UNRATED,
+            };
+            if let Some((was, now)) = pattern {
+                text.pattern_sentence = pattern_sentence(was, now);
+                text.pattern_first_row = text
+                    .rows
+                    .iter()
+                    .position(|row| row.label == PATTERN_REFLECTION_LABEL)
+                    .and_then(|index| i32::try_from(index).ok())
+                    .unwrap_or(-1);
+                text.pattern_row_count = 3;
+            } else {
+                PATTERN_MISSING_TEXT.clone_into(&mut text.pattern_missing);
+                // The "Rate the Pattern" row stands after Contrast, before the tilt rows.
+                let tilt_rows = if tilt.is_some() { 3 } else { 0 };
+                text.pattern_first_row =
+                    i32::try_from(text.rows.len().saturating_sub(tilt_rows)).unwrap_or(0);
+            }
             if let (Some(was), Some(now)) = (&before.aset, &after.aset) {
                 text.zones = Some(ZonesRow::between(was, now));
             }
@@ -357,6 +510,8 @@ impl SessionMetrics {
                 describe_metric_deltas_within(DEFAULT_SUBJECT, before, after, tilt, window_deg)
                     .join("\n");
             if let TiltState::Failed(reason) = &self.tilt {
+                text.note.clone_from(reason);
+            } else if let PatternState::Failed(reason) = &self.pattern {
                 text.note.clone_from(reason);
             }
         } else {
@@ -451,7 +606,7 @@ mod tests {
         ConstraintTier, Edit, MaterialSelection, PreformSpec, ScheduleMeta, TierFrosting,
     };
     use pleochroma_editor::metric_deltas::{
-        DEFAULT_DISPLAY_TILT_WINDOW_DEG, average_axis_profiles,
+        DEFAULT_DISPLAY_TILT_WINDOW_DEG, average_axis_profiles, metric_rows,
     };
     use std::{
         sync::Mutex,
@@ -1014,5 +1169,43 @@ mod tests {
         );
         let missing = snapshot_summary(&snapshot, None, &steeper, Some(&solved_b), &[], lighting());
         assert_eq!(missing, SNAPSHOT_NO_FIGURES);
+    }
+
+    #[test]
+    fn the_pattern_rating_never_starts_by_itself_and_offers_one_row() {
+        let session = session(round_brilliant(), steeper_crown());
+        let metrics = SessionMetrics::measure(&session, lighting());
+        let strip = metrics.strip();
+        assert_eq!(strip.pattern_state, PATTERN_UNRATED);
+        assert_eq!(strip.pattern_row_count, 0);
+        assert_eq!(strip.rows.len(), 6, "no pattern rows before the rating");
+        assert_eq!(strip.pattern_missing, PATTERN_MISSING_TEXT);
+        assert_eq!(strip.pattern_sentence, "");
+    }
+
+    #[test]
+    fn a_side_that_does_not_solve_cannot_be_rated() {
+        let session = session(round_brilliant(), unsolvable());
+        let mut metrics = SessionMetrics::measure(&session, lighting());
+        assert!(metrics.begin_pattern(&session, false).is_none());
+        assert_eq!(metrics.strip().pattern_state, PATTERN_NONE);
+    }
+
+    #[test]
+    fn a_running_rating_blocks_a_second_one_and_a_stale_report_changes_nothing() {
+        let session = session(round_brilliant(), steeper_crown());
+        let mut metrics = SessionMetrics::measure(&session, lighting());
+        let request = metrics.begin_pattern(&session, false).expect("started");
+        assert_eq!(metrics.strip().pattern_state, PATTERN_RATING);
+        assert!(metrics.begin_pattern(&session, false).is_none());
+        assert!(!metrics.pattern_finished(request.run + 1, PatternOutcome::Stopped));
+        assert!(metrics.pattern_finished(request.run, PatternOutcome::Stopped));
+        let strip = metrics.strip();
+        assert_eq!(strip.pattern_state, PATTERN_UNRATED);
+        assert!(strip.note.contains("pattern rating stopped"));
+        assert!(
+            metrics.begin_pattern(&session, false).is_some(),
+            "asked again"
+        );
     }
 }

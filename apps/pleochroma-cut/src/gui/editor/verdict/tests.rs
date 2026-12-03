@@ -3,8 +3,8 @@
 //! The verdict and its fixes are tested in `pleochroma_editor::verdict`.
 
 use super::{
-    FIX_RUNNING, HiddenBanner, OUT_OF_DATE, SLOT, Slot, advance_baseline, failure_text,
-    first_problem, hidden_after, pending_fix,
+    FIX_RUNNING, HiddenBanner, NoticeChange, OUT_OF_DATE, SLOT, Slot, advance_baseline,
+    failure_text, first_problem, hidden_after, notice_change, pending_fix,
     present::{ReasonRow, rows_of},
     work::{compute, current_inputs, remember_inputs},
 };
@@ -357,6 +357,98 @@ fn the_baseline_is_frozen_while_a_handle_drag_runs() {
         None,
         "the same set does not raise it twice"
     );
+}
+
+#[test]
+fn the_first_verdict_of_a_document_hides_the_notice_and_takes_its_generation() {
+    let mut baseline = None;
+    let mut counted_at = 0;
+    let change = notice_change(
+        &mut baseline,
+        &mut counted_at,
+        vanished_snapshot(4),
+        3,
+        false,
+    );
+    assert_eq!(change, NoticeChange::Hide);
+    assert_eq!(baseline, Some(vanished_snapshot(4)));
+    assert_eq!(counted_at, 3);
+}
+
+#[test]
+fn a_verdict_that_repeats_the_one_before_leaves_the_notice_alone() {
+    let mut baseline = Some(vanished_snapshot(0));
+    let mut counted_at = 7;
+    // The verdict of the edit: the next generation, more facets gone.
+    let raised = notice_change(
+        &mut baseline,
+        &mut counted_at,
+        vanished_snapshot(4),
+        8,
+        false,
+    );
+    assert!(
+        matches!(&raised, NoticeChange::Raise(notice) if notice.select_tier == 3),
+        "{raised:?}"
+    );
+    assert_eq!(counted_at, 8, "the generation moves with the baseline");
+    // The frame of the picture lands after that verdict and asks again: the same design, the
+    // same facets gone. The notice stays as it is, shown or closed.
+    let repeated = notice_change(
+        &mut baseline,
+        &mut counted_at,
+        vanished_snapshot(4),
+        8,
+        false,
+    );
+    assert_eq!(repeated, NoticeChange::Keep);
+    assert_eq!(baseline, Some(vanished_snapshot(4)));
+}
+
+#[test]
+fn the_same_facets_after_another_edit_hide_the_notice() {
+    // An edit that leaves the count as it was is still another design: a notice that stayed
+    // would speak of an edit that is no longer the last one.
+    let mut baseline = Some(vanished_snapshot(4));
+    let mut counted_at = 8;
+    let change = notice_change(
+        &mut baseline,
+        &mut counted_at,
+        vanished_snapshot(4),
+        9,
+        false,
+    );
+    assert_eq!(change, NoticeChange::Hide);
+    assert_eq!(counted_at, 9);
+}
+
+#[test]
+fn a_verdict_during_a_drag_hides_the_notice_and_moves_nothing() {
+    let mut baseline = Some(vanished_snapshot(0));
+    let mut counted_at = 7;
+    let during = notice_change(
+        &mut baseline,
+        &mut counted_at,
+        vanished_snapshot(4),
+        8,
+        true,
+    );
+    assert_eq!(during, NoticeChange::Hide);
+    // A verdict that repeats the baseline hides it too while the drag runs, as it always did.
+    let repeated = notice_change(
+        &mut baseline,
+        &mut counted_at,
+        vanished_snapshot(0),
+        7,
+        true,
+    );
+    assert_eq!(repeated, NoticeChange::Hide);
+    assert_eq!(
+        baseline,
+        Some(vanished_snapshot(0)),
+        "frozen during the drag"
+    );
+    assert_eq!(counted_at, 7, "and its generation with it");
 }
 
 /// The inputs of a solved Sapphire brilliant, measured.

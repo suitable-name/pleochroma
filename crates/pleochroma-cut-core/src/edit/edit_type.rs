@@ -512,7 +512,19 @@ fn describe_tier_target(target: TierTarget) -> String {
         TierTarget::DepthMm(mm) => format!("{mm:.2} mm depth"),
         TierTarget::GirdleThicknessMm(mm) => format!("{mm:.2} mm girdle thickness"),
         TierTarget::TableWidthMm(mm) => format!("{mm:.2} mm table width"),
+        TierTarget::GirdleThicknessRatio(ratio) => {
+            format!("{}% girdle thickness", percent_text(ratio))
+        }
+        TierTarget::TableWidthRatio(ratio) => format!("{}% table width", percent_text(ratio)),
+        TierTarget::CenterPoint => "center point".to_string(),
     }
+}
+
+/// A share of the width as a percentage without needless zeros: `0.02` is `2`, `0.025` is
+/// `2.5`, `0.55` is `55`.
+fn percent_text(ratio: f64) -> String {
+    let text = format!("{:.4}", ratio * 100.0);
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// [`Edit::describe`]'s label for a [`MaterialSelection`] -- its name when set, else a
@@ -653,4 +665,43 @@ pub enum RemapRounding {
     Floor,
     /// Rounds up (`f64::ceil`).
     Ceil,
+}
+
+#[cfg(test)]
+mod target_label_tests {
+    use super::{TierTarget, describe_tier_target};
+
+    #[test]
+    fn a_target_reads_with_its_unit() {
+        assert_eq!(
+            describe_tier_target(TierTarget::DepthMm(3.2)),
+            "3.20 mm depth"
+        );
+        assert_eq!(
+            describe_tier_target(TierTarget::GirdleThicknessMm(0.14)),
+            "0.14 mm girdle thickness"
+        );
+        assert_eq!(
+            describe_tier_target(TierTarget::TableWidthMm(4.1)),
+            "4.10 mm table width"
+        );
+        assert_eq!(
+            describe_tier_target(TierTarget::CenterPoint),
+            "center point"
+        );
+    }
+
+    #[test]
+    fn a_share_reads_as_a_percentage_without_needless_zeros() {
+        for (ratio, text) in [(0.02, "2"), (0.025, "2.5"), (0.55, "55"), (1.0, "100")] {
+            assert_eq!(
+                describe_tier_target(TierTarget::GirdleThicknessRatio(ratio)),
+                format!("{text}% girdle thickness")
+            );
+            assert_eq!(
+                describe_tier_target(TierTarget::TableWidthRatio(ratio)),
+                format!("{text}% table width")
+            );
+        }
+    }
 }

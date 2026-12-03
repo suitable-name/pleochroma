@@ -32,6 +32,9 @@ const SOLVING_TARGETS: &[&str] = &[
     "sweep_two_tiers",
     "keep_trial_button",
     "tune_accept_button",
+    "paths_mode",
+    "paths_explore_button",
+    "paths_gallery",
 ];
 
 /// Every file under `dir` with the extension `extension`, appended to `found`.

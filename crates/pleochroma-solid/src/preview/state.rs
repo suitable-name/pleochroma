@@ -16,7 +16,10 @@ use crate::{
 };
 use glam::Vec3;
 use pleochroma::geometry::{ToolPrimitive, meet_solver::SolvedTier, stone_metrics::SolidStatus};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{
+    Arc, Mutex, PoisonError,
+    atomic::{AtomicU32, Ordering},
+};
 
 /// Largest per-component plane difference [`WorkerMemory::same_stone`] still treats as the
 /// same stone: far above one `f32` ULP of round-trip noise, far below any real edit.
@@ -137,6 +140,12 @@ pub struct WorkerMemory {
     /// the style of EVERY frame at draw time by [`Self::with_outlines`]. `None` (the
     /// default) leaves the style exactly as the request produced it.
     pub outlines: Option<SharedOutlines>,
+    /// The raster height, in pixels, that the embedding app's own controls cover at the
+    /// bottom edge of the picture; the app writes it (it follows the window's scale
+    /// factor) and [`Self::with_caption_inset`] stamps it onto every frame's style at draw
+    /// time, like [`Self::outlines`]. `None`, or a stored `0`, leaves the style as the
+    /// request produced it.
+    pub caption_inset: Option<Arc<AtomicU32>>,
     /// Which flat tiers the last `Planned` frame's planes contain when the stone was only
     /// partly cut (`None`: the finished stone) -- see [`PlannedFrame::visible_tiers`].
     /// Carried forward by `Reproject`/`UpdateFacetOverlay` as long as the planes are the
@@ -185,6 +194,21 @@ impl WorkerMemory {
             let outlines = shared.lock().unwrap_or_else(PoisonError::into_inner);
             style.provisional.clone_from(&outlines.provisional);
             style.moved.clone_from(&outlines.moved);
+        }
+        style
+    }
+
+    /// `style` with the shared [`Self::caption_inset`] (if set and non-zero) as its
+    /// [`SolidStyle::orientation_caption_bottom_inset`]. A style whose caption is at the
+    /// top-left corner (`None`) stays there.
+    #[must_use]
+    pub fn with_caption_inset(&self, mut style: SolidStyle) -> SolidStyle {
+        let covered = self
+            .caption_inset
+            .as_ref()
+            .map_or(0, |shared| shared.load(Ordering::Relaxed));
+        if covered > 0 && style.orientation_caption_bottom_inset.is_some() {
+            style.orientation_caption_bottom_inset = Some(covered);
         }
         style
     }

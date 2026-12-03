@@ -108,6 +108,8 @@ Replaced: the GIA sample 1110 Cr3+ cross sections alone at 800 ppma*cm (owner de
 
 ## Demantoid
 
+Strength and mix changed 2026-11-16: the entry now sits between this record's slab fit and the dealer-photo mix of 2026-11-03 (see "Loyd v0.11.1 round (2026-11-16)" below); this table is the slab fit that the new bands start from, and its swatch is the "v0.10" end of the interval.
+
 | Field | Record |
 |---|---|
 | Sample id | GIA 2952, a Russian demantoid slab |
@@ -284,7 +286,7 @@ The Ametrine built-in is not touched: its zones are the chromophore catalogue's 
 | Ordinate convention | Napierian alpha in cm^-1 (the table), converted to per mm by 1/10 |
 | Baseline / reflection treatment | None |
 | Fit domain | Three energy Gaussians, centres 330 / 410 / 500 nm, FWHM 8477 / 7064 / 5181 cm^-1, relative-error weighted non-negative least squares on the 16 points: per-mm peaks 1.656 / 0.136 / 0.023; the table is followed within 10 % at 370-500 nm, +5 % at 350 nm, +17-20 % at 520-545 nm, and the faint tail beyond 635 nm (alpha under 0.1 cm^-1) is 30-50 % low |
-| Deliberate strength adjustments | 0.53 times the table so the swatch stays the old one: L* 92 C* 51 h 94 against the old L* 93 C* 49 h 91 (dE2000 2.0). The table's own density would be L* 86 C* 75 |
+| Deliberate strength adjustments | 0.53 times the table so the swatch stays the old one: L* 92 C* 51 h 94 against the old L* 93 C* 49 h 91 (dE2000 2.0). The table's own density would be L* 86 C* 75. The saturation round's x 2 of 2026-11-04 (swatch L* 85 C* 77 h 87) was reverted on 2026-11-16: the entry is 0.53 times the table again |
 | Not known | Any measured polarization of citrine; the chemistry of the table's stone (the repo's calibration assumes 10 ppma iron for the edge, secondary) |
 | Where the bands live | `amethyst_through_citrine.rs`, the Citrine entry's `AbsorptionTensor::uniaxial` (inline bands; no named constant) |
 
@@ -360,7 +362,7 @@ Superseded 2026-11-03: the default is now the electron-irradiated GRR 825c (see 
 
 ### Tourmaline
 
-Strength superseded 2026-11-03 (3.5 x the crystal plus 5.5 x the Yellow variant; see the dealer-photo round below).
+Restored 2026-11-16: the dealer-photo strengths of 2026-11-03 (3.5 x the crystal plus 5.5 x the Yellow variant, then the olive mix) are superseded, and this record is the entry's data again (see "Loyd v0.11.1 round (2026-11-16)" below).
 
 | Field | Record |
 |---|---|
@@ -478,17 +480,17 @@ Owner: "I want them to match the pictures of actual gemstones." Reference: about
 |---|---|---|---|---|
 | Zircon | 18, colorless (C* 0.7) | lilac, C* 11 | the U4+ lines x 0.05 (a low-uranium zircon) | swatch C* 1 |
 | Grossular Garnet (Tsavorite) | 22, h 139 | h 152 | x 0.5 (0.25 x the GRR 229 sample's V) | h 143 |
-| Andradite Garnet (Demantoid) | 19, h 117 | h 150 | 0.15 x GIA 2952 plus the Topazolite variant (Fe3+ andradite GRR 48), refitted | h 120 |
+| Andradite Garnet (Demantoid) | 19, h 117 | h 150 | 0.15 x GIA 2952 plus the Topazolite variant (Fe3+ andradite GRR 48), refitted | h 120 (partly superseded 2026-11-16: the same two components at other strengths, see the Loyd v0.11.1 round) |
 | Andalusite | 23, h 71 (and 6 Commons photos, h 64) | h 51 | 0.65 x the Fe-Ti crystal plus 0.35 x the Greener variant, refitted | h 75 |
 | Aquamarine | 20, h 241 | h 252 | 0.6 x GRR 1488 plus 0.4 x the Greenish variant, refitted | h 240 |
 | Morganite | 16, h 24 | h 348 | 0.35 x the pink set plus 0.65 x the Peach variant | h 20 |
 | Almandine Garnet | 21, h 29 | h 16 | plus the Spessartine built-in's Mn2+ at 0.3, refitted (dE2000 4.9) | h 26 |
 | Pyrope Garnet | 19, h 26 | h 13 | plus the Spessartine built-in's Mn2+ at 0.6, refitted (dE2000 2.5) | h 19 |
-| Tourmaline | 14, h 121, L* 52 | h 146, L* 78 | 3.5 x the elbaite plus 5.5 x the Yellow variant (GRR 1935 yellow); the first step 2 x + 1 x gave h 127, L* 71 | h 125, L* 62 |
+| Tourmaline | 14, h 121, L* 52 | h 146, L* 78 | 3.5 x the elbaite plus 5.5 x the Yellow variant (GRR 1935 yellow); the first step 2 x + 1 x gave h 127, L* 71 | h 125, L* 62 (superseded 2026-11-16, see the Loyd v0.11.1 round) |
 | Chrysoberyl (Yellow) | 23, h 109 | h 76 | 0.5 x the Greenish Yellow variant (0.3 x GRR 171) plus 0.15 x the Alexandrite Cr3+ (traces of Cr in a greenish-yellow chrysoberyl), refitted; the Greenish Yellow tensor alone gave h 93, a pale cream, and more Cr greys it (0.6 x + 0.25 x: h 113, L* 57, a khaki); the 0.7 x default is the Golden variant | h 111, L* 64 (photos L* 64) |
 | Titanite (Sphene) | 24, h 108 | h 94 | x 0.4 (0.28 x the sample); no split of the estimated alpha / gamma rays and no strength goes past h 102 with the one measured crystal | h 101 |
 | Topaz | 22, h 247 | h 231 | the electron-irradiated GRR 825c (Swiss / sky blue type) in place of the neutron-irradiated GRR 1632, without its brown centre (removed by the heating of commercial blue topaz), gamma = beta (estimated), 2 x the crystal | h 245 |
-| Tourmaline (second step) | 14, h 121, L* 52, C* 28.5 | h 125, L* 62, C* 66 (a lime, 2.3 x the photos' chroma where the matched materials sit near 1.4 x) | the elbaite x 1.45 and the yellow part x 0.9 of the first step, plus 0.7 x the Pink variant's Mn3+, which greys the green window; more Pink or Rubellite alone pulls the hue to yellow (Rubellite 0.3 x: h 99), Indicolite pulls it back but adds chroma; refitted to eight bands a ray | h 122, L* 41, C* 50 (swatch L* 52 C* 46 h 124) |
+| Tourmaline (second step) | 14, h 121, L* 52, C* 28.5 | h 125, L* 62, C* 66 (a lime, 2.3 x the photos' chroma where the matched materials sit near 1.4 x) | the elbaite x 1.45 and the yellow part x 0.9 of the first step, plus 0.7 x the Pink variant's Mn3+, which greys the green window; more Pink or Rubellite alone pulls the hue to yellow (Rubellite 0.3 x: h 99), Indicolite pulls it back but adds chroma; refitted to eight bands a ray | h 122, L* 41, C* 50 (swatch L* 52 C* 46 h 124; superseded 2026-11-16, see the Loyd v0.11.1 round) |
 | Color-Change Garnet (Pyrope-Spessartine) | 24 stones (the common Tanzanian type), day light h 86, L* 59 (4 plain-background day / lamp pairs; 40 day-light views: h 72); under a lamp 16 deg more orange (h 70) | h 299, a violet (hand-tuned bands: a strong 573 nm band between a blue-green and a red window) | the measured Tunduru spectrum (Caltech GRR 2225) with its 581 nm V3+ / Cr3+ band x 0.25, the whole x 1.2 of the variant's strength; at x 1.0 the band gives the rare blue-to-purple type (day h 202, lamp h 302) | day h 86, L* 60, C* 36; lamp h 70 (shift -16) |
 
 Not changed: Peridot (photos 115, render 113), Emerald (159, 164), Spessartine (51, 57), Citrine (87, 91), Sapphire (288, 290), Ruby (7, 12), Tanzanite (289, 298). Amethyst renders h 333 against 316 at every strength and orientation and with both variants; violet-rich stones photograph bluer than the eye sees them (a camera's red channel lacks the eye's second red-cone peak near 445 nm; Tanzanite +9, Amethyst +17, Sapphire +2), so the gap was left (closed on 2026-11-04 by moving the main band: see Remaining dealer-photo gaps). Spinel: eleven red spinels (h 27, quartiles -4 / +11) against the tuned render's 350: the measured JQ-13 spectrum at 4 x the Pink variant (renders h 16 at 3 x, h 20 at 5 x) replaced the tuned bands.
@@ -543,11 +545,11 @@ Owner, passing on a review: "The render seems to err toward saturated", and "I w
 | Tanzanite | 0.79; 0.84, 1.76 | 1.57 (L* 30) | x 0.7 | 1.15, h 296, L* 40 (1.45); swatch L* 56 C* 40 h 290 |
 | Peridot | 0.79; 0.54-0.94 | 0.96 | x 0.6 | 0.79, h 114, L* 68 (1.00); swatch L* 84 C* 48 h 113 |
 | Grossular Garnet (Tsavorite) | 0.88 (small stones); - | 1.11 | x 0.7 (x 0.63 matches) | 0.92, h 140 (1.05); swatch L* 80 C* 62 h 137 |
-| Andradite Garnet (Demantoid) | 0.62 (small stones); 0.96 | 0.98 | x 0.35 | 0.79, h 116 (1.28); swatch L* 85 C* 59 h 115 |
+| Andradite Garnet (Demantoid) | 0.62 (small stones); 0.96 | 0.98 | x 0.35 | 0.79, h 116 (1.28); swatch L* 85 C* 59 h 115 (superseded 2026-11-16: the x 0.35 is gone) |
 | Pyrope Garnet | 1.12 (L* 41, h 29, brownish); 0.81, 1.76 | 1.94 (L* 22) | x 0.45 | 1.36, h 16, L* 34 (1.21); swatch L* 46 C* 36 h 16 |
 | Spinel | 0.83 (L* 43, h 27, brownish); - | 2.13 (L* 32) | x 0.45 | 1.40, h 12, L* 48 (1.68); swatch L* 61 C* 50 h 7 |
 | Rutile (owner: "way less yellow in the photos"; the measure is the whole stone, as lab rutile has few body-colored pixels between its fire) | lab-rutile dealer 0.08-0.21 (median 0.14, C* 3-10); Commons synthetic round 0.14 | 0.53 (C* 33, a lemon yellow) | x 0.08 (the tuned 350 nm band, peak 8.0 -> 0.64) | about 0.14 (x 0.1: 0.17, x 0.05: 0.10), L* 86 unchanged |
-| Citrine | 0.79; 0.95-1.13 | 0.57 (a pale lemon) | x 2 | 0.80, h 83 (1.01); swatch L* 85 C* 77 h 87 |
+| Citrine | 0.79; 0.95-1.13 | 0.57 (a pale lemon) | x 2 | 0.80, h 83 (1.01); swatch L* 85 C* 77 h 87 (superseded 2026-11-16: reverted to x 1) |
 
 **Overall** (all twenty dealer-photo materials, rendered again): the median render / photo saturation went from 1.28 to 1.13 and the spread between materials (log sd) from 0.33 to 0.20; the unchanged entries render identically.
 
@@ -566,6 +568,57 @@ Owner, passing on a review: "The render seems to err toward saturated", and "I w
 - the Tsavorite Mint variant (0.18 x the GRR 229 vanadium) had come to sit at the default's strength (0.175 x); owner: "Make Mint paler so it differs from the default": Mint is now half the default (0.0875 x, L* 89 C* 41 h 133, dE2000 8.9 from the default), the scaled-copy test factor 0.5.
 
 Scripts: `sat_analysis.py`, `sat_glare.py`, `sat_purity.py`, `sat_matched.py`, `sat_swatches.py` (private workspace).
+
+## Loyd v0.11.1 round (2026-11-16)
+
+Trigger: an external color check of v0.11.1 (13 designs, rendered by the CLI and by the checker's own renderer from the same files and refractive indices). Analysis: `C:/temp/mcp2/color_validation_v0_11_1.md`. Every material that was flagged had moved in the dealer-photo round (2026-11-03) or the saturation round (2026-11-04); the checker's own reference sided with v0.10 for some and with v0.11.1 for others.
+
+**Rule (owner, 2026-11-16):** a dealer-photo correction is reverted where the older look was closer to the reference, kept where the current look is closer, and Demantoid is set between the two. Amethyst keeps its 549 nm main band (owner). Tsavorite, Tanzanite, Peridot, Aquamarine, Amethyst and every other material are untouched.
+
+**Method:** the swatch is the one of every record above: unpolarised, one model unit, D65, 1 nm from 380 to 780 nm, CIE 1931 table (5 nm, linear) and the D65 table (10 nm, linear), Lab against the illuminant's own white. A Python replica (CIE and D65 tables parsed from `cie1931.rs` and `spectral.rs`, bands as `AbsorptionBand::energy`) was checked against the recorded swatches of the entries as they stood before the change:
+
+| Entry (before) | Recorded swatch | Replica | Difference |
+|---|---|---|---|
+| Tourmaline | L* 52 C* 46 h 124 (o-ray 44 / 68 / 114, e-ray 66 / 38 / 131) | 52.5 / 45.7 / 123.6 (o 43.5 / 67.8 / 113.7, e 65.5 / 37.7 / 130.8) | 0.5 L*, 0.3 C*, 0.4 deg |
+| Citrine x 2 | L* 85 C* 77 h 87 | 85.4 / 76.8 / 87.0 | 0.4 L*, 0.2 C* |
+| Citrine x 1 (the 2026-10-27 swatch) | L* 92 C* 51 h 94 | 91.9 / 51.0 / 94.3 | within rounding |
+| Demantoid | L* 85 C* 59 h 115 | 84.5 / 58.6 / 115.0 | 0.5 L*, 0.4 C* |
+
+Every difference is the rounding of the record (dE2000 under 0.5).
+
+| Entry | Change | Before (swatch) | After (replica swatch) |
+|---|---|---|---|
+| Tourmaline | Reverted to the 2026-10-27 default: the Caltech GRR 1935 green elbaite at 0.34 x the crystal over every band, UV edge included, four bands a ray (the `tourmaline.verdelite` variant's fit, peaks x 0.34 x 9.905 / 1.4, widths as FWHM). Bands (centre nm, FWHM cm^-1, peak): o-ray 300 / 12178 / 5.999, 620 / 3490 / 0.3079, 711.4 / 2186 / 1.740, 1156.1 / 2500 / 0.7161; e-ray 300 / 8738 / 7.171, 524.8 / 7326 / 0.119, 708.9 / 2419 / 1.580, 1180 / 2500 / 0.419 | L* 52 C* 46 h 124 (the olive mix) | L* 91.4 C* 20.4 h 148.1 (o-ray 89.9 / 27.2 / 142.3, e-ray 94.2 / 9.8 / 174.9; edge o : e at 400 nm 2.75, Fe2+ o : e at 711 nm 1.16), the 2026-10-27 record to its last digit |
+| Citrine | The saturation round's `.scaled(2.0)` removed: 0.53 x the 16-point table | L* 85 C* 77 h 87 | L* 91.9 C* 51.0 h 94.3 (the 2026-10-27 swatch L* 92 C* 51 h 94) |
+| Demantoid | The CIELAB midpoint of the slab fit of 2026-10-19 (GIA 2952 alone, swatch L* 41 C* 92 h 140; replica 41.2 / 92.6 / 139.9 with the slab's own composition over 8.8 mm) and the dealer-photo mix (L* 85 C* 59 h 115). Target L* 63, a* -47.7, b* 56.3 (C* 74, h 130) | L* 85 C* 59 h 115 | L* 63.0 C* 73.8 h 130.2 (a* -47.6, b* 56.3; dE2000 0.03 from the target) |
+
+**Demantoid fit, first pass (two components, superseded the same day):** the two measured components (GIA 2952 with the 0.816 baseline removed and the saturated region below 450 nm held at its 450 nm value; Topazolite GRR 48, the `andradite_garnet__demantoid_.topazolite` variant) were recovered from the dealer-photo entry by a non-negative fit (the entry is 0.15 x the slab at 8.8 mm and 0.35 x Topazolite, then x 0.35; the fit over 470-780 nm reproduces it to about 5 %). The two strengths were then searched for the smallest dE2000 to the target: the slab at 0.30 x and Topazolite at 0.164 x in the units of the dealer-photo mix (before the overall x 0.35, which is gone), against 0.0525 x and 0.1225 x of the old entry's effective units. The sum was refitted to eight energy Gaussians (relative-error weighted, the ultraviolet capped at alpha 8): the fit is 0.03 dE2000 from the two-component sum and the stored bands give L* 62.6 C* 87.8 h 126.5. T(650 nm) is 0.17 and T(740 nm) 0.88 per model unit, so the 650 nm dip and the deep-red window of the existing test stay.
+
+**Limit of two components:** two strengths cannot reach three target coordinates. The closest pair was 3.7 dE2000 from the midpoint, more chromatic (C* 88 against 74) and a little greener (h 127 against 130); a pure strength scale at the old mix ratio gave 8.8. A flat grey band as the third component (FWHM 30000 cm^-1) reached 1.3 dE2000 but only by dropping Topazolite to zero and closing the deep-red window (T(740 nm) 0.57), so it was rejected.
+
+**Third component (owner, 2026-11-16, "do that"):** one TUNED, NOT MEASURED energy Gaussian is added to the two measured spectra to lower the chroma at constant hue. It has no spectrum behind it. Its centre and width were free in the search, with Topazolite held to at least 3.0 (raw units; the dealer-photo mix had 4.7) and T(740 nm) held to at least 0.7; the result is a band at 613.4 nm, FWHM 4881 cm^-1, peak 0.473 per model unit, i.e. a Cr3+-region absorber that takes yellow-orange light out. Three strengths solved together for L*, a*, b*: slab 1.67 per mm (0.19 x in the units above), Topazolite 4.20 (0.147 x), tuned band 0.473. The sum was refitted to eight energy Gaussians (380.6 / 421.5 / 437.9 / 604.5 / 1000 / 625.2 / 648.5 / 686.1 nm; the 1000 nm band is the slab's near-infrared tail): the fit is 0.005 dE2000 from the three-component sum, and the stored (rounded) values give L* 62.98 a* -47.64 b* 56.33 (C* 73.8 h 130.2), 0.03 dE2000 from the target. T(650 nm) 0.20, T(700 nm) 0.54, T(740 nm) 0.78 per model unit, so the 650 nm dip and the deep-red window stay (a looser tuned band, centre 619 nm FWHM 2794 and Topazolite 1.5, also hits the target with T(740 nm) 0.90).
+
+**Not changed:** Tsavorite, Tanzanite, Peridot, Aquamarine and Amethyst, and the Tsavorite Mint variant (half the Tsavorite default), so their pins hold.
+
+**Tests:** the swatch ranges in `built_in_hues.rs` follow the replica values above (Tourmaline h 140-156, L* 87-95, C* 15-26; Citrine h 86-102, L* 88-96, C* 44-58; Demantoid h 124-136, L* 58-68, C* 68-80). The Ametrine-halves test allows the citrine half 12 in lightness and 15 deg in hue against the paler Citrine built-in. Criterion 6 (`chromophore/acceptance_tests.rs`) pins Citrine at 1.28 from the x 2 stone; that value has to be measured again from a run.
+
+## Nanosital
+
+Added 2026-11-18 with the built-in material Nanosital, a Si-Al-Mg-Zn glass-ceramic (spinel-to-gahnite nanocrystals in an aluminosilicate glass) made as an imitation of many gems. **Every strength in this record is an ESTIMATE until calibrated:** the primary source prints its spectra as figures, with no absorption coefficients, sample thicknesses or concentrations per spectrum, and no spectrum was digitised.
+
+| Field | Record |
+|---|---|
+| Primary source | W. Soonthorntantikul, W. Vertriest, K. Avakyan, "Glass-ceramics as imitation gemstones: a study on a silicon-aluminum-magnesium-zinc system", Gems & Gemology 62(2), 164-176 (Summer 2026), doi 10.5741/GEMS.62.2.164. 60 samples (GC-01 to GC-40 from the Formica Group, GC-101 to GC-120 bought, maker unknown) and three optical glasses |
+| Measured optics | Singly refractive, RI 1.60-1.63 for every color (Table 1); GC-02 blue 1.622, GC-20 red 1.618, GC-12 green 1.618, OG-02 colorless glass 1.600 (Table 2). Hydrostatic SG 2.85-3.42 (GC-02 3.06, GC-20 2.93, GC-12 2.97) |
+| Index used | `n_d` 1.620, the centre of 1.60-1.63. The trade figures (RI 1.65-1.70, SG 3.5-4.0) lie above every GIA measurement and are not used |
+| Dispersion used | CHOICE: the manufacturer's B-G 0.015 (Russian Jeweller, 13 July 2016, https://russianjeweller.ru/2/8/8822; repeated by the Australian Facetors' Guild, https://facetorsguild.com.au/Nanosital-Properties), the only published figure. Converted with the house ratio 0.579 to F-C 0.008685; Cauchy a = 1.606909, b = 0.004546 um^2; the curve gives B-G 0.0149 and `V_d` 71.4. That is high for an `n_d` 1.62 silicate (usual 55-60; spinel 60.6, and TiO2 lowers it), so the fire may be understated. A web search (2026-11-18) found no measured Abbe number for a spinel or gahnite glass-ceramic |
+| Band positions | GIA figure 8 (300-980 nm). Blue (Co): 545, 585, 625 nm, edge 340-400 nm. Green (Ni): 598, 635 nm, rising above 870 nm, edge 365-445 nm. Green-yellow and yellow (Pr): 445, 472, 484, 590 nm, edge 380-400 nm. Yellow to orange (Mn): strong absorption from below 400 nm to about 550 nm (yellow) or about 610 nm (more Mn, orange). Red (Au nanoparticles, 20-40 ppm Au): one broad band at about 540 nm. Pink (Nd, Er): 365, 378, 407, 442, 450, 488, 519, 523, 543, 585, 654, 745, 800, 878, 970 nm |
+| Widths and strengths | Taken over from the existing hosts and moved to the GIA positions: Co2+ FWHM 1100 cm^-1 and 80 / 115 / 100 cm^-1 per wt% CoO, Ni2+ and Au colloid widths, Nd3+ and Er3+ widths of the silicate glass host (Report p.29, secondary); Pr widths, coefficients and edge of the cubic zirconia host (Report p.11, secondary). Where no row fits (the Ni edge, the Mn absorption, the Au strength, the Er and Nd strengths) the coefficient is set so that a stated amount gives the built-in variant below. The Au coefficient is ten times the glass row's, because GIA's 20-40 ppm gives a saturated red |
+| Material Default | Cobalt blue (CHOICE, a sapphire imitation, GC-02): the three Co2+ bands at 0.06 wt% CoO, the estimated Co Blue strength of the glass variants, in model units (per mm x 9.905). Swatch L* 50.5 C* 85.5 h 278.7. GC-02's erbium lines are left out |
+| Variants (7 mm, face-up 9.905 mm) | Ni Green, 0.12 wt% NiO: L* 70.7 C* 92.4 h 156.3. Mn Yellow, 0.6 wt% MnO: 88.0 / 67.9 / 84.7. Mn Orange, 3.0 wt% MnO: 65.3 / 119.9 / 65.9. Au Red, 10 ppm_site (about 30 ppm Au): 44.1 / 52.1 / 20.0. Nd-Er Pink, 2.0 wt% Er2O3 and 1.0 wt% Nd2O3, the eight strongest visible lines: 81.3 / 30.7 / 322.8. Pr Yellow-Green, 2.0 wt% Pr6O11: 96.8 / 22.1 / 123.2. Colorless: no band (OG-02 shows the base glass is colorless) |
+| Swatch method | As the Loyd round below: unpolarised, D65, 1 nm from 380 to 780 nm, the CIE 1931 and D65 tables of `cie1931.rs` and `spectral.rs`, Lab against the illuminant's white (Python replica, not the app) |
+| Not known | Absorption coefficients and sample thicknesses of every GIA spectrum; the valence and site of the manganese (GIA cites tetrahedral Mn3+ in spinel); the anomalous double refraction some samples show (not modelled); a measured dispersion |
+| Where the data live | `nanosital.rs`, `built_in_material_nanosital`; the `nanosital` host of `data/chromophores.toml`; `data/color_variants/nanosital.toml` |
 
 ## No record yet
 

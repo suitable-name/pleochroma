@@ -513,6 +513,8 @@ fn resume_overrides_reach_the_restored_run_and_other_training_flags_are_refused(
     for refused in [
         &["--iterations", "5"][..],
         &["--lr", "1e-4"],
+        &["--lr-floor", "0.5"],
+        &["--weight-decay", "1e-4"],
         &["--batch-size", "64"],
         &["--seed", "1"],
         &["--validation-every", "5"],

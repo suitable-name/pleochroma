@@ -237,6 +237,32 @@ rows on screen, in every open Compare window; nothing is measured again, because
 measurement always covers every tilt and only the averaging changes. Retarget and
 Tune rate all tilts to ±90°, whatever the preference says.
 
+**The Pattern.** Under the Zones row the table has one more row with a button, **Rate the
+Pattern**. It rates both stones for the pattern of the face (Chapter 31, "What the App
+Sees"): the stone is traced table up and rocked by up to 6° in two directions, in each
+side's own material and under the Grading tray, whatever the viewport shows. It takes a
+few seconds, never starts by itself, and the button is dimmed and reads "Rating…" while it
+runs. Until then the row says that neither side has pattern figures. When it ends, the
+button is replaced by three rows with before, after, change and a word, like the others:
+
+- **Viewer's reflection (center)**, the share of the center that mirrors the viewer (lower
+  is better);
+- **Static area (center)**, the share of the center that looks the same in every pose of
+  the rock (lower is better);
+- **Light mix (center)**, 0 to 100, how many directions the center returns light from
+  (higher is better).
+
+A sentence above the maps says in words what moved ("The pattern of the center is about
+the same." when nothing did), and a pair of maps of the face shows your two stones, with a
+choice **Static When Rocked | Viewer's Reflection**: a cell is filled where the stone is
+static when rocked, or where it shows the viewer's reflection table up. Before the rating
+the place of the maps holds a frame with the line "The maps show when both sides are
+rated." The footnote of the window then names both lightings: "Table up under the viewport
+lighting. Tilt rows are means over four axes, tilted up to 90° each way. The pattern rows
+and maps are rated table up and rocked by up to 6° under the grading tray. The zones and
+Contrast do not depend on the lighting." (The words "up to 90°" follow the Tilt Average
+Range preference.)
+
 ## Tilt Curves: When a Computed Result Actually Persists
 
 The **Compute Tilt Curves** button (and the catalog-wide batch tool in

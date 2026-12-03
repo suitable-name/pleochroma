@@ -2,11 +2,18 @@
 //! Everything but [`push`] and [`push_static`] is Slint-free.
 
 use super::record::{axis_part, material_part};
-use crate::{MainWindow, TrialCellItem, TrialRow, TrialsModel};
+use crate::{MainWindow, TrialCellItem, TrialFigureGroup, TrialFigureRow, TrialRow, TrialsModel};
+use pleochroma::color::metrics::PatternFigures;
+use pleochroma_cut_core::explore::PathFigures;
 use pleochroma_editor::{
+    explore_view::{
+        Direction, FigureSpec,
+        figures::{NOISE_PATTERN_POINTS, NOISE_SCINTILLATION_POINTS, NOISE_TILT_POINTS},
+        text::rated_tilt_caption,
+    },
     live_deltas::DeltaFigure,
     sweep::RowMetrics,
-    trials::{TrialCell, TrialRowView, TrialSort},
+    trials::{RunFigures, Trial, TrialCell, TrialPattern, TrialRowView, TrialSort},
 };
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
@@ -40,6 +47,16 @@ pub(super) const OTHER_AXIS: &str = "Other Crystal Axis \u{2014} scored in its o
 
 /// The tooltip of a figure that has not been scored yet.
 pub(super) const NOT_SCORED: &str = "Not scored yet.";
+
+/// The caption of the table-up group of the detail's figures block.
+pub(super) const TABLE_UP_CAPTION: &str = "Table up";
+
+/// The caption of an optimizer trial's tilt group: its tilt figures are the scoring tools',
+/// over every tilt to 90 degrees, whatever the Tilt Average Range preference says.
+pub(super) const SCORED_TILT_CAPTION: &str = "Tilt average, all tilts to \u{b1}90\u{b0}";
+
+/// The caption of the pattern group.
+pub(super) const PATTERN_CAPTION: &str = "Pattern, center (grading tray)";
 
 /// What a figure shows where there is none.
 const DASH: &str = "\u{2014}";
@@ -82,6 +99,10 @@ pub(super) struct RowView {
 
 /// Everything the view shows at one moment; pushed only where it differs from the last push.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one flag per property of `TrialsModel` that is pushed only where it changed"
+)]
 pub(super) struct View {
     pub rows: Vec<RowView>,
     pub baseline: RowView,
@@ -93,6 +114,275 @@ pub(super) struct View {
     pub design_open: bool,
     pub rescore_needed: bool,
     pub rescoring: bool,
+    /// The figures block of the selected trial's detail; empty without a selection.
+    pub figures: Vec<FigureGroup>,
+    /// The selected trial has no pattern figures: "Pattern not measured." and the link.
+    pub pattern_missing: bool,
+    /// The pattern of the selected trial is being measured.
+    pub pattern_measuring: bool,
+}
+
+/// One row of the figures block: a value and its change against the Baseline (or the run's base).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FigureLine {
+    pub label: String,
+    pub value: String,
+    /// The signed change, "same" inside the noise band, empty when there is nothing to read it
+    /// against.
+    pub change: String,
+    /// 0 about the same, 1 better, 2 worse.
+    pub tone: i32,
+    pub tooltip: String,
+}
+
+/// A captioned group of rows of the figures block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FigureGroup {
+    pub title: String,
+    pub rows: Vec<FigureLine>,
+}
+
+/// The figures block of one trial.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct FiguresBlock {
+    pub groups: Vec<FigureGroup>,
+    /// The trial carries no pattern figures.
+    pub pattern_missing: bool,
+}
+
+/// The row of `spec`; the change is left empty when `compared` is false (nothing to read the
+/// trial against).
+fn line_of(spec: &FigureSpec, compared: bool) -> FigureLine {
+    FigureLine {
+        label: spec.label.clone(),
+        value: spec.value_text(spec.path),
+        change: if compared {
+            spec.change_text()
+        } else {
+            String::new()
+        },
+        tone: if compared { spec.tone().code() } else { 0 },
+        tooltip: if compared {
+            spec.tooltip()
+        } else {
+            "No Baseline to read this against.".to_owned()
+        },
+    }
+}
+
+/// A pattern percentage of the center: whole numbers with a percent sign, lower is better when
+/// `lower_better`.
+fn percent_spec(label: &str, base: f32, now: f32, lower_better: bool) -> FigureSpec {
+    let direction = if lower_better {
+        Direction::LowerBetter
+    } else {
+        Direction::HigherBetter
+    };
+    FigureSpec::new(
+        label,
+        f64::from(base),
+        f64::from(now),
+        direction,
+        NOISE_PATTERN_POINTS,
+    )
+    .with_decimals(0)
+    .with_suffix(" %")
+}
+
+/// The rows of the pattern group: the center's viewer's reflection, static area and light mix,
+/// and the face's Contrast when both stones carry one. `base` is what they are read against.
+fn pattern_rows(
+    now: &PatternFigures,
+    base: Option<&PatternFigures>,
+    contrast: (Option<f32>, Option<f32>),
+) -> Vec<FigureLine> {
+    let reference = base.unwrap_or(now);
+    let compared = base.is_some();
+    let (was, is) = (&reference.center, &now.center);
+    let mut rows = vec![
+        line_of(
+            &percent_spec(
+                "Viewer's reflection",
+                was.observer_pct,
+                is.observer_pct,
+                true,
+            ),
+            compared,
+        ),
+        line_of(
+            &percent_spec("Static area", was.static_pct, is.static_pct, true),
+            compared,
+        ),
+        line_of(
+            &FigureSpec::new(
+                "Light mix",
+                f64::from(was.zone_evenness * 100.0),
+                f64::from(is.zone_evenness * 100.0),
+                Direction::HigherBetter,
+                NOISE_PATTERN_POINTS,
+            )
+            .with_decimals(0),
+            compared,
+        ),
+    ];
+    let (before, after) = contrast;
+    if let Some(after) = after {
+        rows.push(line_of(
+            &FigureSpec::new(
+                "Contrast (face)",
+                f64::from(before.unwrap_or(after)),
+                f64::from(after),
+                Direction::HigherBetter,
+                NOISE_PATTERN_POINTS,
+            )
+            .with_decimals(0),
+            before.is_some() && compared,
+        ));
+    }
+    rows
+}
+
+/// The three rows of a tilt group: brilliance, windowing and extinction as `[b, w, e]`.
+fn tilt_rows(base: Option<[f32; 3]>, now: [f32; 3]) -> Vec<FigureLine> {
+    let reference = base.unwrap_or(now);
+    [
+        ("Brilliance", Direction::HigherBetter),
+        ("Windowing", Direction::LowerBetter),
+        ("Extinction", Direction::LowerBetter),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(index, &(label, direction))| {
+        let spec = FigureSpec::new(
+            label,
+            f64::from(reference[index]),
+            f64::from(now[index]),
+            direction,
+            NOISE_TILT_POINTS,
+        )
+        .with_suffix(" %");
+        line_of(&spec, base.is_some())
+    })
+    .collect()
+}
+
+/// The table-up group: the trial's Scintillation against `base`'s.
+fn scintillation_group(now: f32, base: Option<f32>) -> FigureGroup {
+    let spec = FigureSpec::new(
+        "Scintillation",
+        f64::from(base.unwrap_or(now)),
+        f64::from(now),
+        Direction::HigherBetter,
+        NOISE_SCINTILLATION_POINTS,
+    )
+    .with_suffix(" %");
+    FigureGroup {
+        title: TABLE_UP_CAPTION.to_owned(),
+        rows: vec![line_of(&spec, base.is_some())],
+    }
+}
+
+fn group(title: &str, rows: Vec<FigureLine>) -> FigureGroup {
+    FigureGroup {
+        title: title.to_owned(),
+        rows,
+    }
+}
+
+/// The figures a trial scored by the optimizer or the sweep carries: Scintillation and, when it
+/// has them, the tilt averages over every tilt to 90 degrees, read against the Baseline's.
+fn scored_groups(metrics: &RowMetrics, baseline: Option<&RowMetrics>) -> Vec<FigureGroup> {
+    let mut groups = vec![scintillation_group(
+        metrics.scintillation_pct,
+        baseline.map(|base| base.scintillation_pct),
+    )];
+    if let Some(tilt) = &metrics.tilt {
+        let base = baseline
+            .and_then(|base| base.tilt.as_ref())
+            .map(|base| [base.brilliance_pct, base.windowing_pct, base.extinction_pct]);
+        groups.push(group(
+            SCORED_TILT_CAPTION,
+            tilt_rows(
+                base,
+                [tilt.brilliance_pct, tilt.windowing_pct, tilt.extinction_pct],
+            ),
+        ));
+    }
+    groups
+}
+
+/// The groups of a trial that comes from a Paths run: its figures against the run's base design,
+/// the tilt group captioned with the run's own rating range.
+fn run_groups(run: &RunFigures) -> Vec<FigureGroup> {
+    let (path, base) = (&run.path, &run.base);
+    let mut groups = Vec::new();
+    if path.table_up.fire_and_scintillation_measured {
+        let was = base
+            .table_up
+            .fire_and_scintillation_measured
+            .then_some(base.table_up.scintillation_pct);
+        groups.push(scintillation_group(path.table_up.scintillation_pct, was));
+    }
+    let means = |figures: &PathFigures| {
+        [
+            figures.tilt_means.brilliance,
+            figures.tilt_means.windowing,
+            figures.tilt_means.extinction,
+        ]
+    };
+    groups.push(group(
+        &rated_tilt_caption(path.tilt_rating_range_deg),
+        tilt_rows(Some(means(base)), means(path)),
+    ));
+    groups.push(group(
+        PATTERN_CAPTION,
+        pattern_rows(
+            &path.pattern,
+            Some(&base.pattern),
+            (base.table_up.contrast(), path.table_up.contrast()),
+        ),
+    ));
+    groups
+}
+
+/// The figures block of `trial`'s detail, read against `baseline` (or the run's base for a trial
+/// of a Paths run).
+///
+/// A trial without pattern figures has no pattern group and `pattern_missing` set: the detail
+/// says "Pattern not measured." and offers "Measure the Pattern".
+#[must_use]
+pub(super) fn figures_block(trial: &Trial, baseline: Option<&RowMetrics>) -> FiguresBlock {
+    match &trial.pattern {
+        Some(TrialPattern::Run(run)) => FiguresBlock {
+            groups: run_groups(run),
+            pattern_missing: false,
+        },
+        other => {
+            let mut groups = trial
+                .metrics
+                .as_ref()
+                .map_or_default(|metrics| scored_groups(metrics, baseline));
+            if let Some(TrialPattern::Measured(measured)) = other {
+                let contrast = |metrics: Option<&RowMetrics>| {
+                    metrics
+                        .and_then(|metrics| metrics.aset.as_ref())
+                        .map(|aset| aset.contrast)
+                };
+                groups.push(group(
+                    PATTERN_CAPTION,
+                    pattern_rows(
+                        &measured.trial,
+                        measured.baseline.as_ref(),
+                        (contrast(baseline), contrast(trial.metrics.as_ref())),
+                    ),
+                ));
+            }
+            FiguresBlock {
+                groups,
+                pattern_missing: other.is_none(),
+            }
+        }
+    }
 }
 
 /// A figure that is not there: a dash, with the reason as its tooltip.
@@ -221,6 +511,24 @@ fn to_slint(row: &RowView) -> TrialRow {
     }
 }
 
+fn group_to_slint(group: &FigureGroup) -> TrialFigureGroup {
+    let rows: Vec<TrialFigureRow> = group
+        .rows
+        .iter()
+        .map(|row| TrialFigureRow {
+            label: row.label.as_str().into(),
+            value: row.value.as_str().into(),
+            change: row.change.as_str().into(),
+            tone: row.tone,
+            tooltip: row.tooltip.as_str().into(),
+        })
+        .collect();
+    TrialFigureGroup {
+        title: group.title.as_str().into(),
+        rows: ModelRc::new(VecModel::from(rows)),
+    }
+}
+
 fn strings(items: impl IntoIterator<Item = &'static str>) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from(
         items
@@ -268,5 +576,16 @@ pub(super) fn push(ui: &MainWindow, view: &View, last: Option<&View>) {
     }
     if last.is_none_or(|last| last.rescoring != view.rescoring) {
         model.set_rescoring(view.rescoring);
+    }
+    if last.is_none_or(|last| last.figures != view.figures) {
+        model.set_selected_figures(ModelRc::new(VecModel::from(
+            view.figures.iter().map(group_to_slint).collect::<Vec<_>>(),
+        )));
+    }
+    if last.is_none_or(|last| last.pattern_missing != view.pattern_missing) {
+        model.set_pattern_missing(view.pattern_missing);
+    }
+    if last.is_none_or(|last| last.pattern_measuring != view.pattern_measuring) {
+        model.set_pattern_measuring(view.pattern_measuring);
     }
 }

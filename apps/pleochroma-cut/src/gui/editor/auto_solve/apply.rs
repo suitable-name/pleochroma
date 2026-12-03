@@ -332,11 +332,9 @@ fn push_viewport_after_background_solve(
     // The first result after a New/Load/Open frames the stone unless the cutter has
     // zoomed, as `view::refresh_viewport` does. Measured before the lock: it builds the
     // stone's solid.
-    let framing = if super::scheduling::frame_pending() {
-        fit_view::auto_frame_distance(ui, render_ctx, &planes)
-    } else {
-        None
-    };
+    let framing = super::scheduling::frame_pending()
+        .then(|| fit_view::auto_frame_distance(ui, render_ctx, &planes))
+        .flatten();
     let mut ctx = RenderContext::lock(render_ctx);
     // A Library pick or a job view made while this solve ran keeps the viewport. The
     // editor's next load or edit claims it back, so this claim must not override it.
@@ -359,11 +357,12 @@ fn push_viewport_after_background_solve(
     ctx.claim_active_frosted(stone.frosted.clone());
     ctx.claim_active_surfaces(surface_words);
     // Re-checked under the lock: the cutter may have zoomed while the stone was measured.
-    if let Some(distance) = framing
+    if let Some(framing) = framing
         && fit_view::is_unzoomed(ctx.distance)
     {
-        ctx.distance = distance;
-        fit_view::note_auto_framed(distance);
+        ctx.distance = framing.distance;
+        ctx.frame_shift = framing.shift;
+        fit_view::note_auto_framed(framing.distance);
     }
     super::scheduling::clear_frame_pending();
     ctx.dirty = true;

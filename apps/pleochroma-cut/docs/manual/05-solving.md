@@ -73,7 +73,10 @@ never end up hidden behind something less important.
 | Message | Meaning | What to do |
 |---|---|---|
 | `Closed solid · volume X.XXXX (model units³)` | Success. A finite, watertight stone. The volume figure (in the app's internal model units, cubed) is shown alongside, followed by the stone's proportions (L/W, H/W and so on). | Nothing — proceed to check the Cutting Instructions, run Deep Solve/Optimize, or export. |
-| `<Block> has no anchor: add a tier with an exact scale value.` (one such sentence per missing block, e.g. two sentences if both crown and pavilion are missing one) | One or more of Crown/Pavilion/Girdle has no anchor tier at all (Chapter 3). | Add at least one tier of kind **Exact Scale Value** to that block, then Solve again — or use the **Add Anchor** button the tier table shows on that block's own rows (Chapter 3). |
+| `Crown has no anchor: set one of its tiers to Center Point, or give one a depth or a girdle thickness.` and `Pavilion has no anchor: set one of its tiers to Center Point, or give one a depth or a girdle thickness.` (one such sentence per missing block, e.g. two sentences if both crown and pavilion are missing one) | The crown or the pavilion has no anchor tier at all (Chapter 3). | Set one of that block's tiers to **Center Point** (it needs no number), or give one a depth or a girdle thickness: an **Exact Scale Value**, a **Cut to Depth**, a **Girdle** or a **Table** target. Then Solve again. The **Add Anchor** button the tier table shows on that block's own rows opens the form on Exact Scale Value (Chapter 3). |
+| `Girdle has no anchor: add a tier with an exact scale value.` | The girdle has no anchor tier at all (Chapter 3). | Add at least one tier of kind **Exact Scale Value** to the girdle, then Solve again — or use the **Add Anchor** button the tier table shows on the girdle's rows (Chapter 3). |
+| `crown and pavilion are both cut to a center point -- give one tier a girdle thickness, so the two halves have a distance` | Both blocks are placed by Center Point and no tier states a girdle thickness, so the two halves have no distance of their own. | Give one tier a girdle thickness (millimeters, or percent of the stone's width), then Solve again. |
+| `tier N cannot be cut to a center point: that takes a crown or pavilion tier with an angle between 0 and 90 degrees` | Center Point is set on a girdle tier, a table or a culet (an angle of 0 or 90 degrees). | Pick another Meets choice for that tier. |
 | `Degenerate: only N distinct vertex(es), volume <value> (model units³) -- check tier 5 (Girdle), tier 8.` | The facets you have described do bound a region, but it isn't a valid solid — too few real corners, or a volume that comes out zero, negative, or not a finite number. The trailing "check ..." clause, when the app can tell, names the tier(s) most likely responsible. | Check the named tier(s) first; otherwise, two or more facets meeting somewhere they shouldn't, or a wrong angle/constraint, is the usual cause. |
 | `Unbounded: tier 3 (P1) never close the solid.` (one tier, or several by name, separated by commas) | One or more facet planes never actually meet enough others to close the stone off in some direction — geometrically, the shape "leaks" to infinity along that plane. In practice this should be rare once every block has an anchor. | Check the named tier(s) — a missing meet partner, or an angle so shallow/steep it fails to intersect its neighbours, is the usual cause. |
 
@@ -128,7 +131,11 @@ the order the stone is cut:
    meet. When they meet in several corners, the **shallowest** wins.
 3. **Unspecified Vertex**: the facet is cut in past the point where it first
    touches the stone and stops at the first corner it reaches after that.
-4. **Exact Scale Value** and the targets (Chapter 4) are numbers you gave, so
+4. **Center Point**: the facets of the tier are cut until they meet in one
+   point on the stone's axis. When another tier of the block states a depth,
+   the tier follows from its meets; otherwise the program places the block,
+   and where it places it changes nothing about the stone (Chapter 4).
+5. **Exact Scale Value** and the targets (Chapter 4) are numbers you gave, so
    nothing is chosen.
 
 A design with no picked corner solves exactly as it did before picking
@@ -318,6 +325,15 @@ A design without a girdle diameter gives the thickness as a share of the
 stone's width. There is no Fix: move the named tiers' depth or angle until
 they stop at the girdle line, or keep the design as it is if the setting
 will hide the difference.
+
+### The Pattern Note
+
+Besides Problems and Checks the list can carry a **note**: a reason that says something about the stone and is not something to fix. A note has a cyan dot (the color of information; never the green of Good), it never changes the badge, and a design with only notes is still **Good**. The pattern note comes from Design Paths (Chapter 31). When the app has looked at the pattern of the design, and finds the viewer's reflection in the center, a one-note or static center, a coarse center or weak sparkle, the list adds one note with the sentence of the most severe of them, for example "About a quarter of the center mirrors the viewer, so it goes dark when you look straight down." Its button **Explore Paths** opens the Paths view. It changes nothing in the design.
+
+- **When it appears.** The pattern is not part of the quick figures behind the verdict. The note shows only after a look at the design (**Look at This Design** in the Paths view, or any Paths run) for the current state of the design, and it goes away when the design changes. Nothing looks at the pattern in the background, and no solve starts one.
+- **At most one note**, in the Simple and in the Advanced interface. While a guided lesson locks the Advanced tools, the note shows without its button.
+- **The headline.** For a design that is Good, the sentence under the badge adds one sentence: "Looks good: closes, no warnings, little windowing. One note about the pattern." Beside a real Check the headline is the Check's ("Check 1 thing."), because a note is not a thing to check.
+- **Dots.** The crystal-axis note (Chapter 25) has the same cyan dot, so two notes in one list look alike.
 
 ### Where the Thresholds Come From
 

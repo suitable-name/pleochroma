@@ -50,7 +50,7 @@ fn the_classes_have_the_audited_sizes() {
             count(WebClass::D)
         ),
         // Class C also holds the two desktop-only color variant lessons and the corner pick.
-        (11, 9, 43, 36)
+        (11, 9, 44, 36)
     );
 }
 

@@ -16,7 +16,7 @@ use pleochroma_cut_core::{Design, ManufacturabilityWarning};
 use pleochroma_solid::preview::{Outlines, SharedOutlines, StoneGeometryBuf};
 use std::sync::{
     Arc, Mutex, PoisonError, Weak,
-    atomic::{AtomicU16, AtomicU64, Ordering},
+    atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering},
     mpsc::Sender,
 };
 
@@ -72,6 +72,11 @@ pub struct SolidPreviewState {
     /// the mode of its job: a plan can finish after the user switched views, and the frame
     /// would otherwise show a view the window cannot display.
     pub(super) view_mode_note: Arc<AtomicU16>,
+    /// The raster pixels the viewport's own controls (the Cut To slider) cover at the bottom
+    /// edge, shared with the RENDER worker, which stamps it onto every frame's style so the
+    /// CROWN/PAVILION caption stays clear of them. Written by [`Self::set_caption_inset`];
+    /// `0` means no override.
+    pub(super) caption_inset: Arc<AtomicU32>,
 }
 
 /// [`SolidPreviewState::view_mode_note`] before any mode was reported: planned frames keep
@@ -113,6 +118,7 @@ impl SolidPreviewState {
             planes_override: Mutex::new(None),
             warnings: Arc::new(Mutex::new(Vec::new())),
             view_mode_note: Arc::new(AtomicU16::new(VIEW_MODE_UNNOTED)),
+            caption_inset: Arc::new(AtomicU32::new(0)),
         });
         *state
             .self_weak
@@ -128,6 +134,14 @@ impl SolidPreviewState {
     pub fn note_view_mode(&self, view_mode: u8) {
         self.view_mode_note
             .store(u16::from(view_mode), Ordering::Relaxed);
+    }
+
+    /// Records how many raster pixels, counted from the bottom edge, the viewport's own
+    /// controls cover (the Cut To slider, its margin and a gap, times the window's scale
+    /// factor). Every frame drawn after this keeps the CROWN/PAVILION caption above them.
+    /// Does NOT redraw: the next request picks it up.
+    pub fn set_caption_inset(&self, raster_px: u32) {
+        self.caption_inset.store(raster_px, Ordering::Relaxed);
     }
 
     /// Submits a cheap camera-follow redraw and returns at once; the frame reaches

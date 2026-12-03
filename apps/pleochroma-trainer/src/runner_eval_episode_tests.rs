@@ -68,6 +68,8 @@ fn bytes(value: &impl Serialize) -> Vec<u8> {
 }
 
 #[test]
+// Slow in the test profile: this is the suite's only deployment coverage and runs full
+// rollout deployments per mode (Fast and Full), each evaluating many optical poses.
 fn deployment_stops_at_eight_rejections_and_uses_full_endpoints_in_both_modes() {
     use pleochroma_ai::{inference::DEFAULT_STALL_STEPS, model::TrainingMode};
     for mode in [TrainingMode::Optimizer, TrainingMode::Retarget] {

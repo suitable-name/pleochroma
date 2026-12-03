@@ -333,6 +333,35 @@ fn one_run_holds_the_resident_frame_at_a_time() {
     assert!(start().is_some(), "the frame is free again after a drop");
 }
 
+/// A run that ends while another render holds the renderer does not wait for it; the next lock
+/// of the renderer frees the frame.
+#[test]
+fn a_run_dropped_while_the_renderer_is_busy_does_not_wait() {
+    let name = "a_run_dropped_while_the_renderer_is_busy_does_not_wait";
+    let Some(backend) = acquire_or_skip(name) else {
+        return;
+    };
+    let camera = camera();
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = GemMaterial::diamond();
+    let start = || {
+        backend.try_adaptive_resident(
+            &gpu_scene(&camera, &planes, &material),
+            &[],
+            &SurfaceScene::IDEAL,
+            4,
+        )
+    };
+    let run = start().expect("the first run starts");
+    let mutex = backend.renderer.as_ref().expect("an acquired backend");
+    // This thread stands in for another render: a drop that waited for the lock would never
+    // return here.
+    let held = mutex.lock().expect("the renderer lock");
+    drop(run);
+    drop(held);
+    assert!(start().is_some(), "the next lock frees the frame");
+}
+
 /// A cancelled pass ends the run: later calls decline and no sums are delivered.
 #[test]
 fn a_cancelled_pass_ends_the_run() {

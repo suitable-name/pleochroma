@@ -47,6 +47,7 @@ use super::{
     accumulate::check_dispatch_bounds,
     dispatch::{build_chunk_params, count_u32, workgroups_for},
     live_source::{LIVE_PIXELS_BINDING, LIVE_REDUCE_ENTRY, LIVE_REDUCE_SHADER_SRC},
+    readback::copy_to_existing_staging,
     renderer::GpuFrameRenderer,
     resident::{GpuReduceResidentParams, ResidentState},
     scene_buffers::{FrameSceneBuffers, TransportOutputs},
@@ -207,6 +208,15 @@ struct LiveOut {
     capacity: usize,
 }
 
+/// The buffer a chunk's reduced output is read back through, `capacity` pixels.
+///
+/// Kept between chunks like the frame engine's staging slots. A live pass waits for each chunk
+/// before it starts the next, so one buffer serves them all.
+struct LiveStaging {
+    buffer: wgpu::Buffer,
+    capacity: usize,
+}
+
 /// What a [`GpuFrameRenderer`] holds for live passes. All empty until the first live pass.
 #[derive(Default)]
 pub(super) struct LiveState {
@@ -227,6 +237,8 @@ pub(super) struct LiveState {
     reduce_params: Option<wgpu::Buffer>,
     /// The reduced output of the chunk in flight.
     out: Option<LiveOut>,
+    /// The readback staging buffer, grown to the largest chunk read back so far.
+    staging: Option<LiveStaging>,
 }
 
 impl LiveState {
@@ -735,6 +747,33 @@ impl GpuFrameRenderer {
         }
     }
 
+    /// Grows the readback staging buffer to hold a chunk of `pixels` pixels.
+    ///
+    /// It grows in doubling steps up to the reduced output's capacity (no chunk is larger), so
+    /// chunk sizes that creep upward do not replace it at every chunk.
+    fn ensure_live_staging(&mut self, pixels: usize) {
+        let big_enough = self
+            .live
+            .staging
+            .as_ref()
+            .is_some_and(|staging| staging.capacity >= pixels);
+        if big_enough {
+            return;
+        }
+        let ceiling = self.live.out.as_ref().map_or(pixels, |out| out.capacity);
+        let capacity = pixels.next_power_of_two().min(ceiling).max(pixels);
+        let bytes = capacity * LIVE_FLOATS_PER_PIXEL * size_of::<f32>();
+        self.live.staging = Some(LiveStaging {
+            buffer: self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("adaptive live readback staging"),
+                size: bytes as wgpu::BufferAddress,
+                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            }),
+            capacity,
+        });
+    }
+
     /// The chunk loop of one turn; returns whether `request.cancel` fired.
     fn run_live_chunks(
         &mut self,
@@ -800,7 +839,7 @@ impl GpuFrameRenderer {
         let tuples = pixels_this_chunk * state.spp as usize;
         let params = pass.chunk_params(state, first, pixels_this_chunk);
 
-        let data = {
+        {
             let device = &self.ctx.device;
             let queue = &self.ctx.queue;
             let ChunkSlotResources {
@@ -870,19 +909,8 @@ impl GpuFrameRenderer {
                 (workgroups_for(pixels_this_chunk), 1, 1),
             );
             self.check_device_error()?;
-
-            let (staging, copy_index) = compute::copy_to_staging::<f32>(
-                device,
-                queue,
-                &out.buffer,
-                pixels_this_chunk * LIVE_FLOATS_PER_PIXEL,
-                "adaptive live readback staging",
-            );
-            let rx = compute::begin_map_read(&staging);
-            compute::finish_map_read::<f32>(device, &staging, copy_index, &rx).map_err(|e| {
-                GpuFrameError::DeviceLost(self.ctx.failure_with_symptom(&e.to_string()))
-            })?
-        };
+        }
+        let data = self.read_live_chunk(pixels_this_chunk)?;
 
         for (local, floats) in data
             .as_chunks::<LIVE_FLOATS_PER_PIXEL>()
@@ -898,6 +926,51 @@ impl GpuFrameRenderer {
 
         self.record_chunk_timing(started, tuples);
         Ok(())
+    }
+
+    /// Reads the reduced output of a chunk of `pixels` pixels back through the staging buffer
+    /// and waits for it.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuFrameError::LivePassUnavailable`] when the live buffers were not prepared, and
+    /// [`GpuFrameError::DeviceLost`] when the wait or the mapping fails.
+    fn read_live_chunk(&mut self, pixels: usize) -> Result<Vec<f32>, GpuFrameError> {
+        self.ensure_live_staging(pixels);
+        let (Some(out), Some(staging)) = (self.live.out.as_ref(), self.live.staging.as_ref())
+        else {
+            return Err(GpuFrameError::LivePassUnavailable(
+                "live pipelines were not prepared".to_string(),
+            ));
+        };
+        let device = &self.ctx.device;
+        let floats = pixels * LIVE_FLOATS_PER_PIXEL;
+        let copy_index = copy_to_existing_staging::<f32>(
+            device,
+            &self.ctx.queue,
+            &out.buffer,
+            &staging.buffer,
+            floats,
+        );
+        let rx = compute::begin_map_read(&staging.buffer);
+        let mut data = Vec::new();
+        let read = compute::finish_map_read_into::<f32>(
+            device,
+            &staging.buffer,
+            copy_index,
+            &rx,
+            &mut data,
+            floats,
+        );
+        if let Err(error) = read {
+            // The map may still be pending, and a buffer in that state must not take the next
+            // chunk's copy. It is dropped, as the frame engine drops its staging slots.
+            self.live.staging = None;
+            return Err(GpuFrameError::DeviceLost(
+                self.ctx.failure_with_symptom(&error.to_string()),
+            ));
+        }
+        Ok(data)
     }
 
     /// Feeds one finished chunk's wall time into the chunk-size estimate.

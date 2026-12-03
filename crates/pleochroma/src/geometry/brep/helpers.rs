@@ -20,6 +20,11 @@ const fn find_root(parent: &mut [usize], mut i: usize) -> usize {
 /// Welds candidates closer than `radius` into vertices (connected components, so
 /// the grouping does not depend on visiting order), then orders the vertices by
 /// incident set, ties by position.
+///
+/// The candidates are walked in order of `x`, and each is compared only with those less than
+/// `radius` further along in `x`. Candidates that share an `x` window, such as the vertices
+/// of a vertical stack, are all compared pairwise, so the worst case is quadratic in the
+/// candidate count. That count is the number of feasible plane triples, a few per vertex.
 pub(super) fn weld_candidates(candidates: &[MeetCandidate], radius: f64) -> Vec<WeldedVertex> {
     let mut parent: Vec<usize> = (0..candidates.len()).collect();
     let mut by_x: Vec<usize> = (0..candidates.len()).collect();

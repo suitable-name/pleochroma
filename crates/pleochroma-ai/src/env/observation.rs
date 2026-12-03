@@ -34,6 +34,13 @@ use std::fmt;
 /// Version of the observation layout, recorded in checkpoints, which refuse a mismatch.
 ///
 /// Bump it whenever the meaning or order of any feature changes.
+///
+/// Layout 7 was extended (0.12.3) to encode share-of-width tier targets
+/// (`GirdleThicknessRatio`, `TableWidthRatio`) as their millimeter twin and `CenterPoint` with
+/// its own target-kind code, confined to the appended design suffix. The change is
+/// forward-compatible (no pre-extension design can produce the new codes, and the ratio twin is
+/// deliberately train-free for layout-7 networks), so the version stayed 7; a bump would refuse
+/// every existing layout-7 checkpoint for no migration benefit.
 pub const OBS_LAYOUT_VERSION: u32 = 7;
 
 /// Width of the global token.
@@ -67,10 +74,22 @@ const _: () = assert!(
     "the objective coefficients end the stable global prefix"
 );
 
+// The flat width is the sum of the stable prefix, the design suffix and the two material
+// tokens plus three task entries; a header change in any suffix module must update this
+// composition instead of three hand-written pins in tests.
+const _: () = assert!(
+    GlobalFeature::FEATURE_DIM
+        == 41 + GlobalDesignFeatures::FEATURE_DIM + 2 * MaterialFeatures::FEATURE_DIM + 3,
+    "the global token width is its documented composition"
+);
+
 /// Seven objective coefficients of the global token, normalized to sum to one.
 ///
-/// When the weight sum is not positive, the three optical terms share equal weight and yield
-/// and tone get none. See [`objective_coefficients`].
+/// This helper describes the **default** case the observation prefix uses when yield is
+/// measured and no shape target is configured (`yield_available = true`, `shape_weight = 0.0`).
+/// The observation itself always builds the same seven entries via
+/// [`objective_coefficients`] with the run's measured availability and shape weight; callers
+/// that need those exact entries must call [`objective_coefficients`] directly.
 #[must_use]
 pub fn weight_fractions(weights: &ObjectiveWeights) -> [f32; 7] {
     objective_coefficients(weights, true, 0.0)

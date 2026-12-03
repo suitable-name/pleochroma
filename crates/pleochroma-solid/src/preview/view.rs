@@ -329,16 +329,13 @@ pub fn dirty_tiers(previous: &Design, current: &Design) -> Option<BTreeSet<usize
 /// Whether `design` plans with no solver call at all.
 ///
 /// Every tier is a
-/// `MeetConstraint::ScaleReference`, so its masts are read straight off the tiers and a
-/// full solve costs nothing whatever the design's size.
+/// `MeetConstraint::ScaleReference` and the design holds no tier target, so its masts are
+/// read straight off the tiers and a full solve costs nothing whatever the design's size.
+/// A design with a target is not: its target tier holds a placeholder mast that only a
+/// solve resolves. This is `live_update::is_pinned`.
 #[must_use]
 pub fn plans_without_solver(design: &Design) -> bool {
-    design.tiers.iter().all(|tier| {
-        matches!(
-            tier.constraint,
-            pleochroma::geometry::meet_solver::MeetConstraint::ScaleReference(_)
-        )
-    })
+    crate::live_update::is_pinned(design)
 }
 
 /// What a replan starts from -- see [`replan_basis`].

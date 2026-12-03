@@ -5391,7 +5391,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pleochroma"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "bytemuck",
  "futures-channel",
@@ -5407,7 +5407,7 @@ dependencies = [
 
 [[package]]
 name = "pleochroma-ai"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "burn",
  "cudarc",
@@ -5423,7 +5423,7 @@ dependencies = [
 
 [[package]]
 name = "pleochroma-cut-core"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "glam",
  "image",
@@ -5440,7 +5440,7 @@ dependencies = [
 
 [[package]]
 name = "pleochroma-editor"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "glam",
  "image",
@@ -5454,7 +5454,7 @@ dependencies = [
 
 [[package]]
 name = "pleochroma-formats"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "serde",
  "sha2 0.11.1",
@@ -5463,7 +5463,7 @@ dependencies = [
 
 [[package]]
 name = "pleochroma-solid"
-version = "0.12.2"
+version = "0.12.3"
 dependencies = [
  "glam",
  "pleochroma",

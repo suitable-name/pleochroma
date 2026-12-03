@@ -47,7 +47,7 @@
 //! frame's `PreparedMaterial` once (the zone kernels of a zoned stone), as the baseline does.
 
 use divan::black_box;
-use glam::DVec3;
+use glam::{DVec3, Vec3};
 use pleochroma::{
     geometry::StandardGemCuts,
     optics::{
@@ -92,6 +92,19 @@ fn procedural_hdr() -> EnvironmentMap {
     EnvironmentMap::from_rgb(w, h, pixels).expect("pixel count matches the dimensions")
 }
 
+/// Stops the bench when the untimed first batch is broken: a case that traces nothing would
+/// read as a fast one.
+fn assert_workload_valid(sums: &[Vec3]) {
+    assert!(
+        sums.iter().all(|sum| sum.is_finite()),
+        "the traced batch has a non-finite pixel sum"
+    );
+    assert!(
+        sums.iter().any(|sum| *sum != Vec3::ZERO),
+        "the traced batch is black in every pixel"
+    );
+}
+
 /// Traces the 1 000-sample batch against `environment` for `material` with `estimator` as the
 /// process default.
 fn run(bencher: divan::Bencher, material: &GemMaterial, hdr: bool, estimator: Estimator) {
@@ -126,6 +139,8 @@ fn run_capped(
         max_bounces,
         environment,
     };
+    // One untimed batch at the first pixel and sample index checks the workload's output.
+    assert_workload_valid(&trace_pixels_interleaved(&scene, &soa, 0, STRIDE, 0, 1));
     let mut iteration = 0u32;
     bencher.bench_local(|| {
         iteration = iteration.wrapping_add(1);

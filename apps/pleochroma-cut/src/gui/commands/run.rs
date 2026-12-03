@@ -165,6 +165,49 @@ pub fn duplicate_selected_tier(ui: &MainWindow) {
     }
 }
 
+/// `EditorModel.builder_palette` kind of the Add menu's "Add Culet Facets".
+const BUILDER_CULET: i32 = 1;
+/// `EditorModel.builder_palette` kind of the Add menu's "Add Break Facets".
+const BUILDER_BREAK: i32 = 2;
+/// `EditorModel.builder_palette` kind of the row menu's "Split Tier...".
+const BUILDER_SPLIT: i32 = 3;
+/// `EditorModel.builder_palette` kind of the row menu's "Merge with...".
+const BUILDER_MERGE: i32 = 4;
+
+/// Shows the tier table, where the command's window opens, then asks for the window of the
+/// builder `kind` on tier row `row` (-1 for the Add menu's commands).
+fn open_tier_builder(ui: &MainWindow, kind: i32, row: i32) {
+    show_edit_view(ui);
+    show_tier_table(ui);
+    ui.global::<EditorModel>().invoke_builder_palette(kind, row);
+}
+
+/// Opens the window of "Add Culet Facets", like the Add menu's item.
+pub fn add_culet_facets(ui: &MainWindow) {
+    open_tier_builder(ui, BUILDER_CULET, -1);
+}
+
+/// Opens the window of "Add Break Facets", like the Add menu's item.
+pub fn add_break_facets(ui: &MainWindow) {
+    open_tier_builder(ui, BUILDER_BREAK, -1);
+}
+
+/// Opens the window of "Split Tier..." for the selected tier, like the row menu's item.
+pub fn split_selected_tier(ui: &MainWindow) {
+    let index = ui.global::<EditorModel>().get_selected_tier_index();
+    if index >= 0 {
+        open_tier_builder(ui, BUILDER_SPLIT, index);
+    }
+}
+
+/// Opens the window of "Merge with..." for the selected tier, like the row menu's item.
+pub fn merge_selected_tier(ui: &MainWindow) {
+    let index = ui.global::<EditorModel>().get_selected_tier_index();
+    if index >= 0 {
+        open_tier_builder(ui, BUILDER_MERGE, index);
+    }
+}
+
 /// Removes the selected tier, like the row menu's Delete. The tier table is shown.
 pub fn delete_selected_tier(ui: &MainWindow) {
     let editor = ui.global::<EditorModel>();
@@ -213,6 +256,13 @@ pub fn optimize(ui: &MainWindow) {
         editor.get_optimize_weight_yield(),
         editor.get_optimize_weight_tone(),
     );
+}
+
+/// Opens the Paths view of the Optimize tab, like a Check's "Explore Paths" button and the Optimize
+/// result's offer. Nothing runs: the run starts only from the view's own button.
+pub fn explore_paths(ui: &MainWindow) {
+    show_inspector_tab(ui, OPTIMIZE_TAB);
+    crate::gui::editor::open_paths(ui);
 }
 
 /// Sets the picture's view mode (0 Solid, 1 Path-Traced, 2 Both, 3 Diagram, 4 Ray-Traced,

@@ -86,7 +86,11 @@ OPTIONS:
                                   step, above 0 (default: 1)
     --weight-decay <X>            L2 weight decay of the shared Adam optimizer (applies to both
                                   algorithms), 0 or more (default: 0 = off)
-    --lr <X>                      PPO peak learning rate, decayed linearly to 0 over the run
+    --lr-floor <X>                Floor of the learning-rate decay as a fraction of the peak rate,
+                                  from 0 to 1 (both algorithms; default: 0 = decays to zero; 0.1
+                                  keeps the late updates of a run alive)
+    --lr <X>                      PPO peak learning rate, decayed linearly toward --lr-floor
+                                  times the peak over the run
                                   (default: the built-in PPO value, shown in the banner)
     --max-step-deg <X>            Step limit per tier and step, in degrees, above 0
                                   (default: the environment's own, shown in the banner)
@@ -116,7 +120,8 @@ OPTIONS:
     --resume <RUN>                Continue the latest complete recovery snapshot of RUN; restores
                                   configuration and state. Only --device, --save-every,
                                   --imitation-lr, --max-grad-norm and --relabel may be added; each
-                                  applied override is printed
+                                  applied override is printed. --lr-floor and --weight-decay are
+                                  part of the recovery identity and can never override a resume
     --relabel                     With --resume: accept a changed environment backend (CUDA
                                   arithmetic or device); replay labels are cleared and relabelled.
                                   Without it such a resume is refused
@@ -196,6 +201,10 @@ pub struct CliArgs {
     /// L2 weight decay of the shared Adam optimizer (both algorithms); `None` keeps `0.0`.
     #[serde(default)]
     pub weight_decay: Option<f32>,
+    /// Floor of the learning-rate decay as a fraction of the peak rate (both algorithms);
+    /// `None` keeps `0.0` (decay to zero).
+    #[serde(default)]
+    pub lr_floor: Option<f32>,
     /// PPO peak learning rate; `None` keeps the built-in PPO value.
     pub learning_rate: Option<f32>,
     /// Step limit in degrees; `None` keeps each environment's own.
@@ -436,6 +445,9 @@ impl CliArgs {
             "--weight-decay" => {
                 self.weight_decay = Some(parse_decimal_f32(flag, take(args, i, flag)?, true)?);
             }
+            "--lr-floor" => {
+                self.lr_floor = Some(parse_fraction(flag, take(args, i, flag)?)?);
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -471,6 +483,7 @@ impl CliArgs {
             gain_coeff: None,
             max_grad_norm: None,
             weight_decay: None,
+            lr_floor: None,
             learning_rate: None,
             max_step_deg: None,
             entropy_coeff: None,
@@ -722,6 +735,9 @@ fn apply_ppo(config: &mut RunConfig, args: &CliArgs) {
     if let Some(decay) = args.weight_decay {
         config.ppo.weight_decay = decay;
     }
+    if let Some(floor) = args.lr_floor {
+        config.ppo.lr_floor = floor;
+    }
     config.ppo.lr_schedule = linear_schedule_for(
         args.iterations,
         args.batch_size,
@@ -749,6 +765,9 @@ fn apply_imitation(config: &mut RunConfig, args: &CliArgs) {
     }
     if let Some(norm) = args.max_grad_norm {
         imitation.max_grad_norm = norm;
+    }
+    if let Some(floor) = args.lr_floor {
+        imitation.lr_floor = floor;
     }
     if let Some(updates) = args.updates_per_round {
         imitation.updates_per_round = updates;

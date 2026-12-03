@@ -27,10 +27,11 @@ block stripes and headings, the step number and the full indices of each tier. A
 mark on each row says its state (a tick or a triangle), with marks for frost and
 links. The "..." button at the end of a row (**Actions for Tier N**; a right-click
 opens the same menu) holds Adopt, Pin, Add Anchor, Complete Orbit, Move Up, Move Down,
-Duplicate, Surface Finish and Delete. Above the list, **+ Add Tier** adds a new
+Duplicate, Split Tier…, Merge with…, Surface Finish and Delete. Above the list, **+ Add Tier** adds a new
 tier and the **Add Tier Menu** beside it (**More Ways to Add a Tier**) holds Tier,
-Concave Tier, the QUICK ADD items Table, Girdle and Culet, and the Girdle Facet
-Preset; the **Tier List Menu** holds Adopt All and Select.
+Concave Tier, the QUICK ADD items Table, Girdle and Culet, the Girdle Facet
+Preset, and under the caption TO A MEET POINT, Add Culet Facets… and Add Break
+Facets… (see "Facets Cut to a Meet Point," below); the **Tier List Menu** holds Adopt All and Select.
 
 Each tab pill is a tab stop with a hover tip, and a screen reader announces
 it as a tab, picked or not. A small **?** button at the right of the tab row
@@ -61,8 +62,8 @@ The Tier tab has these fields:
   never overwrite what you typed. On an existing tier the change applies when you
   press Enter or leave the field; there is no Save Tier button. A slider and a
   Typical menu sit under the field (below).
-- **Meets** — a segment (Vertex, Facets, Scale, Depth, Girdle, Table; Scale only
-  in Advanced) with six choices that decide how the facet's
+- **Meets** — a segment (Vertex, Facets, Center, Scale, Depth, Girdle, Table; Scale only
+  in Advanced) with seven choices that decide how the facet's
   depth is worked out (the full names below are what a screen reader announces):
   - **Unspecified Vertex** — the facet is cut until its plane meets some
     vertex of the surrounding geometry, with no vertex named. Use this for
@@ -71,21 +72,47 @@ The Tier tab has these fields:
   - **Named Facet(s)** — the facet is cut until its plane meets a vertex
     defined together with specific other facets, which you type into the
     field that appears (comma-separated facet names, e.g. `P1, P2, G1`).
+    Type the names as the tier list shows them. A tier without a name, or
+    with an old-style label such as 1 or A from a design file, is listed
+    under its code (P1, C1), and that code is what the field accepts and
+    shows for it. A name of its own always comes first: if one tier is
+    named P2, `P2` means that tier.
+  - **Center Point** (the segment **Center**) — the facets of this tier are
+    cut until they meet in one point on the stone's axis, the way a pavilion
+    or a crown is started. It needs no number, so the form shows no value
+    field. The program places the tier, and where it places it changes
+    nothing about the stone. A crown or pavilion block whose only anchors are
+    Center Point tiers is placed by the program: its first Center Point tier
+    (in tier order) is put at a fixed place on the axis, and every further
+    Center Point tier of the block passes through the same point. When
+    another tier of the same block states a depth (an Exact Scale Value, a
+    Cut to Depth, a girdle thickness or a table width), that tier is the
+    block's anchor and the Center Point tiers follow from their meets
+    instead, exactly like **Unspecified Vertex**. Two cases are refused with
+    a message that says what to do: a crown and a pavilion that are both
+    placed this way, with no girdle thickness stated on any tier ("crown and
+    pavilion are both cut to a center point -- give one tier a girdle
+    thickness, so the two halves have a distance"), and Center Point on a
+    girdle tier, a table or a culet (an angle of 0 or 90 degrees), which has
+    no slope to meet on the axis.
   - **Exact Scale Value** — you type a real number directly: an authored
     dimension, not a derived one. This is how you set an **anchor** (see
     Chapter 3). The field's own hint reads "a real dimension, e.g. girdle
     half-width." A small calculation works here too (`0.5+0.15`).
-  - **Cut to Depth (mm)**, **Girdle Thickness (mm)**, **Table Width (mm)** —
-    the three real-world **targets** — see "Targets: Cut to Depth, Girdle
+  - **Cut to Depth (mm)**, **Girdle Thickness**, **Table Width** —
+    the three real-world **targets**: depth in millimeters, girdle thickness
+    and table width in millimeters or in percent of the stone's width (the
+    **mm | %** switch beside the value) — see "Targets: Cut to Depth, Girdle
     Thickness, Table Width," below.
 
   The Simple interface leaves **Exact Scale Value** out of this list, because
-  an anchor is an authoring tool most designs never need. A tier that
-  already uses it still shows it (and so does the **Girdle Facet Preset**
-  button's result), so nothing is ever hidden from a tier that depends on it.
-  The **QUICK ADD** items (Table, Girdle, Culet) and a row's **Add Anchor**
-  menu item still make anchors in the Simple interface. Switch to Advanced to
-  pick Exact Scale Value for any tier.
+  an anchor is an authoring tool most designs never need. **Center Point**
+  shows in both interfaces. A tier that
+  already uses Exact Scale Value still shows it (and so does the **Girdle
+  Facet Preset** button's result), so nothing is ever hidden from a tier that
+  depends on it. The **QUICK ADD** items (Table, Girdle, Culet) and a row's
+  **Add Anchor** menu item still make anchors in the Simple interface. Switch
+  to Advanced to pick Exact Scale Value for any tier.
 - **Meet Point** — under the facet names, for a saved tier while Meets is
   **Unspecified Vertex** or **Named Facet(s)**: which corner of the stone the
   facet is cut to. It reads **Chosen by the solver** (Vertex) or **Shallowest
@@ -99,6 +126,10 @@ The Tier tab has these fields:
   the row means.
 - **Name** — the last field of the form: the facet's name, referenced by other
   tiers' "Named Facet(s)" field and shown in the tier list and cutting instructions.
+  A name cannot repeat another tier's name, nor the code another tier is listed
+  under. For a tier that is listed under its code, the field shows that code;
+  leaving it there keeps the label the tier has in its design file, and typing
+  another name renames the tier.
 - **Indices** — which index position(s) on the gear this tier occupies.
   A single value for one facet, several for a symmetric family (e.g.
   `0, 12, 24, 36, 48, 60, 72, 84` for an 8-fold family on a 96-tooth gear).
@@ -266,16 +297,28 @@ the tier's code.
 
 ## Losing an Unsaved Draft
 
-If you are still typing into the tier form — an in-progress "Add Tier"
-draft, or an edit to an existing tier you have not applied yet — and the
-selection then moves to a different tier from somewhere else (a row click
-elsewhere, a facet click in the 3D view or the diagram, Undo/Redo, or Load
-Selected), the app does not silently throw your draft away. A small amber
-notice appears in the Tier tab: "You have unsaved changes to..." with two
-buttons, **Keep Draft** (leaves your typed values exactly as they are; the
-table's highlight may already show a different row, but the form still
-shows your draft) and **Discard Draft, ...** (loads the new selection,
-discarding what you typed).
+If the form holds a change to an existing tier that you have not applied yet
+and you pick another row in the tier table (a click, the keyboard or the row
+menu), click a facet in the 3D view or the diagram, or press **+ Add Tier**
+(or its menu entries for a concave tier or the girdle preset), the change is
+applied first, in one undo step, exactly as Enter would apply it. Then the
+form shows the tier you asked for, and nothing interrupts you.
+
+The form asks in these cases, and it never throws your draft away without
+asking. It also asks when the selection moves without a pick of yours (Undo or
+Redo, Load Selected, Escape, a click on empty space, or the Table, Girdle and
+Culet quick-add entries). A small amber notice appears in the Tier tab with two buttons,
+**Keep Draft** (leaves your typed values exactly as they are; the table's
+highlight may already show a different row, but the form still shows your
+draft) and **Discard Draft, ...** (loads the new selection, discarding what
+you typed):
+
+- A new tier has not been added yet. A new tier's draft is never added by
+  moving on; the notice reads "You have unsaved changes to the new tier
+  draft."
+- The design cannot take the change you typed, for example an angle beyond 90
+  degrees. The notice reads "Your change to Tier #N cannot be applied (see the
+  marked field)." and the field that was refused is marked.
 
 ## Per-Facet Editing
 
@@ -535,6 +578,49 @@ selection moves to the new copy so you can immediately start editing it.
 Duplicating is one undoable `Add Tier` edit, like typing a new tier by hand
 and clicking Add This Tier.
 
+## Facets Cut to a Meet Point
+
+Four commands build a change that Design Paths (Chapter 31) also builds, so that you can make it by hand: **Add Culet Facets…**, **Add Break Facets…**, **Split Tier…** and **Merge with…**. They differ from **+ Add Tier**, which gives you a tier with a depth you set yourself. These commands never leave a new tier with a free depth: each new facet is cut to a corner that the stone cut so far offers (Chapter 11, "Meet Points on the Sheet"), and the whole result must pass the same check that Paths uses. The check needs a closed stone, a level girdle when yours is level, a girdle band not thinner than four fifths of yours, no facet too small to polish or vanishing, indices on the gear and complete around the symmetry, safe angles, and no tier meeting a tier that is cut later. They need no weakness to be found first, and they do not need the Paths view.
+
+**Where they are.** **Add Culet Facets…** and **Add Break Facets…** are in the Add Tier Menu, under their own caption **TO A MEET POINT**, after the Girdle Facet Preset. (The QUICK ADD item **Culet** adds a single flat culet tier; the new command adds facets near the culet that are cut to a meet point.) **Split Tier…** and **Merge with…** are in the "..." menu of a tier's row. The command palette (Chapter 19) has **Add Culet Facets**, **Add Break Facets**, **Split Selected Tier** and **Merge Selected Tier With Another**. A guided lesson that locks Add Tier locks them too.
+
+Each command opens a small window beside the stone. The window does not close when you click elsewhere, so you can turn and click the stone while it is open. **Cancel**, the apply button, **Esc** in the angle field, a change to the design, or starting another command closes it.
+
+**The ghost.** While a window is open, the stone shows the result of the choices as a ghost, the same way an Optimize candidate previews. Nothing in the design changes until you press the apply button. The apply button is one undo step: a single Ctrl+Z puts everything back, and a message says what was added, for example "Added culet facets as P4. Undo takes them back."
+
+### Add Culet Facets…
+
+"New facets near the culet, cut to a meet point after P2. Shown as a ghost on the stone." The fields:
+
+- **Index Set** — the sets the gear and the symmetry allow, at most six, such as "0, 16, 32, 48, 64 (as P1)": the index sets of existing tiers of the pavilion, the positions halfway between neighboring facets, and those shifted by one tooth.
+- **Angle** — the cutting angle, in the app's angle field: a plain number in degrees, Up and Down step it by 0.1° (Shift 1°, Ctrl 0.01°). It starts at the first angle the builder tries, a few degrees below the lowest pavilion angle. The hint beside it reads, for example, "at least 36.3°": the critical angle of the material plus 2°. It takes no calculation and no relation, only one number.
+- **Meet At** — the corners of the stone cut so far that the new facets can reach, named by their facets, for example "P1 · P2 corner". The facets must stay near the culet.
+- **Cancel** and **Add**.
+
+### Add Break Facets…
+
+"New facets between the girdle and the main facets, cut to a meet point on the girdle line. Shown as a ghost on the stone." It has the same fields, and a **Side** row, **Pavilion** or **Crown**. The window opens on the pavilion side; if no break can be built there but can be built on the crown side, it opens on the crown side. The meet is a corner on the girdle line, so the girdle stays level.
+
+### Split Tier…
+
+Only a pavilion tier can be split. "Each P1 facet becomes two, turned apart by the tooth offset; both keep P1's meet." The fields are **Tooth Offset** (**±1**, **±2**, **±3**: how many gear teeth the two new tiers turn to either side) and **Angle** (starting at the tier's own angle, with the hint "for both new tiers"). A line under them says what results, for example "P1 becomes two tiers of 5 facets, 1 tooth either side." The buttons are **Cancel** and **Split**.
+
+### Merge with…
+
+The tiers of the same side that the command can merge with are listed under **WITHIN 2.5°**, each with its angle ("P3 · 44.40°"): neighbors within 2.5° whose index sets interleave. Choose one: "The tier you choose is merged into P1: one tier with both index sets and the mean angle. Shown as a ghost on the stone." A line under the list says what results ("P1 and P3 become one tier of 10 facets at 44.50°."). The buttons are **Cancel** and **Merge**. A tier that meets the removed one by name gets its constraint rewritten. When no neighbor qualifies, the menu item is dimmed and its tooltip reads "No neighbouring tier of this block is within 2.5° on interleaving indices."
+
+### When a Command Refuses
+
+A command refuses where the check refuses. In the window the apply button is dimmed and a sentence stands under the field it is about, in the words of the failed rule, for example:
+
+- "No meet point for these facets on the stone as cut." — and **Meet At** is dimmed and reads "No corner on the stone as cut".
+- "A pavilion facet must be at least 36.3°, 2° above the critical angle." — under the angle field, which is marked invalid, as it is for text that is not a number.
+- "The angle must be below 41.20°, the lowest pavilion angle."
+- "The girdle would not stay level." / "A facet would be too small to polish." / "The index set would not repeat evenly around the stone."
+- "Only a pavilion tier can be split." / "This side has no wide main tier that reaches the girdle."
+
+If the design changed while the window was open, it says "The design changed while this window was open. Open it again." If the design does not solve yet, "The design does not solve yet, so the stone cannot be read." The command palette opens the same window, so a refusal reads the same there.
+
 ## Reordering Tiers
 
 **Move Up** and **Move Down** in the "..." menu of a tier's row, or **Alt+Up** / **Alt+Down** on the
@@ -651,7 +737,8 @@ What Undo and Redo do, step by step, and what they leave for you:
   step changes the tier you are editing, the Tier tab shows a notice ("Tier #N
   changed in the design after you started this draft") with **Reload From
   Design** and **Keep Draft**; if the selection moves to another tier, the
-  notice under "Losing an Unsaved Draft," above, asks what to keep.
+  change is applied first, and "Losing an Unsaved Draft," above, says when the
+  form asks instead.
 - **One step at a time.** Each press moves exactly one entry of the history;
   the History tab (Chapter 18) can jump several at once.
 
@@ -676,7 +763,8 @@ axis.
 ## Targets: Cut to Depth, Girdle Thickness, Table Width
 
 A tier can carry an authoring-level **target** instead of a raw scale
-value — three of the Meets combo's six choices:
+value — three of the Meets combo's choices (Depth, Girdle and Table; Center
+Point, which carries no number, is described with the Meets list above):
 
 - **Cut to Depth (mm)** — the facet's own plane offset, stated directly in
   millimeters rather than the model-unit scale value **Exact Scale Value**
@@ -685,8 +773,9 @@ value — three of the Meets combo's six choices:
   its own width, the millimeter figure you typed is converted to a mast
   through that measurement, and that mast becomes the tier's real scale
   reference.
-- **Girdle Thickness (mm)** — searches (bisects) this tier's own mast until
-  the *whole design's* girdle is as thick as the millimeter figure you typed,
+- **Girdle Thickness** — searches (bisects) this tier's own mast until
+  the *whole design's* girdle is as thick as the figure you typed (millimeters
+  or a share of the stone's width, see below),
   measured at the girdle line: the corners where girdle facets meet and the
   ends of level edges, the same figure the Preform tab's Girdle Thickness
   readout shows. On a girdle that is not level it is the thinnest point of
@@ -695,18 +784,33 @@ value — three of the Meets combo's six choices:
   is measured over the girdle facets' full height, as before. You do not
   have to author this on the actual girdle tier — it resolves the same way
   regardless of which tier carries it, though ordinarily you would put it
-  there.- **Table Width (mm)** — searches (bisects) this tier's own mast until the
-  table facet's own measured width matches the millimeter figure you typed.
+  there.
+- **Table Width** — searches (bisects) this tier's own mast until the
+  table facet's own measured width matches the figure you typed
+  (millimeters or a share of the stone's width).
 
-All three need a **Girdle Diameter (mm)** set on the Preform tab's Yield
-group (Chapter 6) — that is the one figure the mm-per-unit conversion is
-built from. The girdle-thickness and table-width searches also cost more
-than an ordinary edit: each is up to 24 solves (a bisection search) rather
-than one, so expect Solve to take noticeably longer on a design with one of
-these authored.
+**Millimeters or a share.** Girdle Thickness and Table Width take their value
+in millimeters or in percent of the stone's width. A **mm | %** switch (the
+labels **Millimeters** and **Percent of the Stone Width**) sits beside the
+value field; the field holds the number only, and its accessible label reads
+**Value in Millimeters** or **Value in Percent of the Stone Width**. When you
+pick Girdle or Table for a tier that had another choice, the switch starts on
+**%** if the design has no stone size (no Girdle Diameter) and on **mm**
+otherwise. A share and the millimeter value that equals it give the same
+stone: 2 % on a 7 mm stone is 0.14 mm. A share needs no stone size, while a
+millimeter value does. Cut to Depth stays in millimeters.
+
+A millimeter target needs a **Girdle Diameter (mm)** set on the Preform tab's
+Yield group (Chapter 6) — that is the one figure the mm-per-unit conversion is
+built from. A share (and Center Point) needs no Girdle Diameter. The
+girdle-thickness and table-width searches also cost more than an ordinary
+edit, in millimeters or as a share: each is up to 24 solves (a bisection
+search) rather than one, so expect Solve to take noticeably longer on a
+design with one of these authored.
 
 The detail line under the tier's index positions in the tier table shows the
-target itself (e.g. "3.20 mm depth," "girdle 0.25 mm," "table 4.10 mm"); the
+target itself (e.g. "3.20 mm depth," "girdle 0.25 mm," "table 4.10 mm,"
+"girdle 2%," "table 55%," "center point"); the
 Solved section of the Tier tab shows the *resolved* scale reference once the
 design has solved, the same as for any other tier. Changing the Meets combo away from a target
 kind and saving clears the target — the tier goes back to being an ordinary
@@ -719,8 +823,10 @@ as the status strip's (and the Solve toast's) problem text, the same way a
 missing anchor does:
 
 - **No girdle diameter set.** *"cut-to-depth needs a girdle diameter — set
-  one in Design settings."* Remedy: set **Girdle Diameter (mm)** on the
-  Preform tab's Yield group, then Solve again.
+  one in Design settings."* This is raised only for a millimeter target.
+  Remedy: set **Girdle Diameter (mm)** on the Preform tab's Yield group,
+  then Solve again, or state a girdle thickness or table width in percent,
+  which needs no stone size.
 - **The bisection search could not bracket the target.** *"tier N's target
   could not be bracketed — widen or remove it."* This means the millimeter
   figure you typed is outside what the design can physically produce (for

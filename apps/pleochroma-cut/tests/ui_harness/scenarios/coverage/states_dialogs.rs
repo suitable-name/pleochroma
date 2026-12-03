@@ -351,7 +351,6 @@ fn zoned_material(a: &HarnessApp) {
 }
 
 fn material_editor_states() -> Vec<State> {
-    #[cfg_attr(not(feature = "physical-color"), allow(unused_mut))]
     let mut states = vec![
         state(
             "Material editor, saved biaxial material",

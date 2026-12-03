@@ -827,11 +827,54 @@ impl HostData {
 
         self.validate_labels()?;
         self.validate_treatments()?;
+        self.validate_growth_scales()?;
         self.validate_fermi()
     }
 
-    /// The Fermi block is consistent and names only species the chromophores can read.
+    /// A chromophore's `growth_chemistry_scale` is above 0 and at most 1, and it belongs to one
+    /// species the host's Fermi model knows.
+    fn validate_growth_scales(&self) -> Result<(), String> {
+        for c in &self.chromophores {
+            let Some(scale) = c.growth_chemistry_scale else {
+                continue;
+            };
+            let what = format!("{}/{}: growth_chemistry_scale", self.id, c.id);
+            if !scale.is_finite() || scale <= 0.0 || scale > 1.0 {
+                return Err(format!("{what} must be above 0 and at most 1, got {scale}"));
+            }
+            let species = c.valence.as_deref().filter(|_| c.elements.len() == 1);
+            let known = species
+                .zip(c.elements.first())
+                .is_some_and(|(species, element)| {
+                    self.fermi
+                        .as_ref()
+                        .and_then(|fermi| fermi.element(element))
+                        .is_some_and(|e| e.species.iter().any(|s| s == species))
+                });
+            if !known {
+                return Err(format!(
+                    "{what} needs a valence that is a species of the host's growth chemistry"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The Fermi block is consistent and names only species the chromophores can read, and
+    /// every treatment's growth-chemistry conditions are usable.
     fn validate_fermi(&self) -> Result<(), String> {
+        for t in &self.treatments {
+            let Some(conditions) = &t.fermi else {
+                continue;
+            };
+            let what = format!("{}/treatment/{}", self.id, t.id);
+            if self.fermi.is_none() {
+                return Err(format!(
+                    "{what}: growth-chemistry conditions need a [host.fermi] block"
+                ));
+            }
+            conditions.validate(&what)?;
+        }
         let Some(fermi) = &self.fermi else {
             return Ok(());
         };
@@ -997,8 +1040,11 @@ pub struct TreatmentData {
     pub name: String,
     /// Physical conditions (e.g. `"1400°C, H2"`).
     pub conditions: String,
-    /// Required precursor elements (e.g. `["Fe", "Ti"]`); the treatment does nothing, with a
+    /// Required precursor elements (e.g. `["Fe", "Ti"]`); the `effects` do nothing, with a
     /// warning, unless all are present in the recipe.
+    ///
+    /// They guard the fixed `effects` only. A recipe with growth chemistry takes the `fermi`
+    /// conditions whatever it holds: an anneal's atmosphere and temperature act on every dopant.
     #[serde(default)]
     pub requires: Vec<String>,
     /// List of effects produced by this treatment.
@@ -1101,6 +1147,17 @@ pub struct ChromophoreData {
     /// fraction from the host's `valence_split`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valence: Option<String>,
+    /// Growth chemistry only: the factor on the amount of this species when the charge states
+    /// come from the Fermi level (`None`: 1).
+    ///
+    /// Bands fitted under the fixed `valence_split` stand for the share that split gives the
+    /// species. Where the fitted stones hold another share of the element as this species, the
+    /// coefficients are off by the ratio of the two per real ion. The fixed split hides that
+    /// (it is the split of the fit); the Fermi model gives the real share, so its amount is
+    /// multiplied by this factor: the split's share over the real share of the fitted stones
+    /// (above 0, at most 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub growth_chemistry_scale: Option<f64>,
     /// `ivct_pair`: the two partner species (`["Fe2+", "Ti4+"]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub partners: Vec<String>,
@@ -1839,6 +1896,35 @@ total_atom_density_cm3 = 5.0e22
         }
     }
 
+    /// The factor of a species under growth chemistry is checked at load: above 0, at most 1,
+    /// and on a species of the host's Fermi model.
+    #[test]
+    fn a_growth_chemistry_scale_is_a_share_of_a_fermi_species() {
+        let shipped = include_str!("../../../data/chromophores.toml");
+        let loaded = ChromophoreCatalogue::from_toml(shipped).expect("the shipped data load");
+        let fe3 = loaded
+            .host("corundum")
+            .and_then(|h| h.chromophores.iter().find(|c| c.id == "Fe3+"))
+            .expect("corundum Fe3+");
+        // The Fe3+ bands were fitted with Fe3+ = 0.15 of the iron.
+        assert_eq!(fe3.growth_chemistry_scale, Some(0.15));
+        for bad in ["0.0", "-0.15", "1.5", "nan"] {
+            let src = shipped.replace(
+                "growth_chemistry_scale = 0.15",
+                &format!("growth_chemistry_scale = {bad}"),
+            );
+            let error = ChromophoreCatalogue::from_toml(&src).expect_err(bad);
+            assert!(error.contains("growth_chemistry_scale must be"), "{error}");
+        }
+        // A host without growth chemistry has no species the factor could belong to.
+        let toy = with_chromophore(&format!(
+            "valence = \"Cr3+\"\ngrowth_chemistry_scale = 0.5\n{}",
+            band("gaussian_energy", "fwhm_cm1 = 100.0")
+        ));
+        let error = ChromophoreCatalogue::from_toml(&toy).expect_err("no growth chemistry");
+        assert!(error.contains("growth_chemistry_scale needs"), "{error}");
+    }
+
     #[test]
     fn epsilon_ranges_follow_the_spec() {
         let check = |class: &str, eps: f64| {
@@ -1915,9 +2001,18 @@ total_atom_density_cm3 = 5.0e22
     #[test]
     fn selectable_ids_by_kind() {
         let cat = ChromophoreCatalogue::global();
+        // Without growth chemistry: the elements of the fixed split and the pair's compensator.
+        assert_eq!(
+            cat.fixed_split_elements("corundum"),
+            vec!["Cr", "Fe", "Mg", "Ti", "V"] // Mg: compensator of the Fe2+-Ti4+ pair
+        );
+        // Every element of the Fermi model is selectable too, the colorless co-dopants included.
         assert_eq!(
             cat.selectable_elements("corundum"),
-            vec!["Cr", "Fe", "Mg", "Ti", "V"] // Mg: compensator of the Fe2+-Ti4+ pair
+            vec![
+                "Be", "Co", "Cr", "Cu", "Fe", "Ge", "Mg", "Mn", "Mo", "Ni", "Pd", "Ru", "Si", "Ti",
+                "V"
+            ]
         );
         assert_eq!(
             cat.selectable_elements("chrysoberyl"),
@@ -1937,6 +2032,29 @@ total_atom_density_cm3 = 5.0e22
                 .collect::<Vec<_>>(),
             vec!["oxidizing_anneal"]
         );
+    }
+
+    #[test]
+    fn an_anneal_needs_a_usable_growth_chemistry_temperature() {
+        let mut host = ChromophoreCatalogue::global()
+            .host("corundum")
+            .expect("corundum")
+            .clone();
+        assert!(host.validate_fermi().is_ok());
+        let conditions = host
+            .treatments
+            .iter_mut()
+            .find_map(|t| t.fermi.as_mut())
+            .expect("corundum has an anneal with growth-chemistry conditions");
+        conditions.temperature_k = f64::NAN;
+        assert!(host.validate_fermi().is_err());
+        // The conditions make no sense on a host without a Fermi model.
+        let mut bare = ChromophoreCatalogue::global()
+            .host("corundum")
+            .expect("corundum")
+            .clone();
+        bare.fermi = None;
+        assert!(bare.validate_fermi().is_err());
     }
 
     #[test]

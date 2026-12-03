@@ -166,3 +166,77 @@ impl Config {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn number_ranges_are_inclusive_and_reject_both_edges() {
+        assert_eq!(number("--workers", "1", 1, 1024).unwrap(), 1);
+        assert_eq!(number("--workers", "1024", 1, 1024).unwrap(), 1024);
+        assert!(number("--workers", "0", 1, 1024).is_err());
+        assert!(number("--workers", "1025", 1, 1024).is_err());
+        assert!(number("--workers", "x", 1, 1024).is_err());
+    }
+
+    #[test]
+    fn device_flags_map_exactly_and_refuse_unknowns() {
+        // The mapping lives in `parse`; exercise it through a full parse with a temporary
+        // database file.
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("designs.psdb");
+        std::fs::write(&db, b"{}").unwrap();
+        let out = temp.path().join("out");
+        for text in ["cpu", "cuda", "gpu"] {
+            let config = parse(&[
+                "--db".into(),
+                db.to_string_lossy().into_owned(),
+                "--output-dir".into(),
+                out.join(text).to_string_lossy().into_owned(),
+                "--device".into(),
+                text.into(),
+            ])
+            .unwrap();
+            assert_eq!(config.device.argument(), text);
+        }
+        let error = parse(&[
+            "--db".into(),
+            db.to_string_lossy().into_owned(),
+            "--output-dir".into(),
+            out.to_string_lossy().into_owned(),
+            "--device".into(),
+            "warp".into(),
+        ])
+        .unwrap_err();
+        assert!(error.contains("--device"), "{error}");
+    }
+
+    #[test]
+    fn mini_batch_above_the_batch_size_is_refused_and_unknown_flags_are_named() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("designs.psdb");
+        std::fs::write(&db, b"{}").unwrap();
+        let out = temp.path().join("out");
+        let error = parse(&[
+            "--db".into(),
+            db.to_string_lossy().into_owned(),
+            "--output-dir".into(),
+            out.to_string_lossy().into_owned(),
+            "--mini-batch".into(),
+            "1024".into(),
+        ])
+        .unwrap_err();
+        assert!(error.contains("must not exceed"), "{error}");
+        let error = parse(&[
+            "--db".into(),
+            db.to_string_lossy().into_owned(),
+            "--output-dir".into(),
+            out.to_string_lossy().into_owned(),
+            "--unknown".into(),
+            "1".into(),
+        ])
+        .unwrap_err();
+        assert!(error.contains("Unknown profiling option"), "{error}");
+    }
+}

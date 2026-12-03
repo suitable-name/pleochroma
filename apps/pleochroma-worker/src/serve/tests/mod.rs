@@ -32,6 +32,7 @@ mod lifecycle;
 mod live_pass;
 #[cfg(all(feature = "worker", not(feature = "adaptive-sampling")))]
 mod live_pass_off;
+mod pattern_score;
 mod render_roundtrip;
 mod ri_range;
 mod streaming;

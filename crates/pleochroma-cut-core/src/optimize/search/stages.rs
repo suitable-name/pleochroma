@@ -20,7 +20,7 @@ use crate::{
         candidate::{
             BaselineWarningCounts, CandidateOutcome, ScoredStone, SearchContext,
             build_free_angle_candidate, evaluate_in_context, measure_with_tone,
-            measure_with_tone_cancellable, shape_penalty, yield_loss_pct,
+            measure_with_tone_cancellable, pattern_penalty, shape_penalty, yield_loss_pct,
         },
         guard::ShapeGuard,
         look::LookBaseline,
@@ -80,6 +80,26 @@ fn look_to_hold(
             .filter(|given| given.tier_count() == design.tiers.len())
             .cloned()
             .unwrap_or_else(of_start)
+    })
+}
+
+/// The error of a baseline scoring stopped by the caller.
+const fn cancelled_solve() -> DesignSolveError {
+    DesignSolveError::Solve(pleochroma::geometry::meet_solver::SolveError::Cancelled)
+}
+
+/// The girdle guard measured on the start, or `None` when the request sets no girdle fraction.
+fn baseline_guard(
+    design: &Design,
+    options: &OptimizeOptions,
+    solved: &[pleochroma::geometry::meet_solver::SolvedTier],
+    planes: &[(glam::DVec3, f64)],
+    mesh: &pleochroma::geometry::stone_metrics::SolidMesh,
+    metrics: Option<&pleochroma::geometry::stone_metrics::SolidMetrics>,
+) -> Option<ShapeGuard> {
+    options.min_girdle_fraction.map(|fraction| {
+        ShapeGuard::measure(design, solved, planes, mesh, metrics, fraction)
+            .with_thinnest_fraction(options.min_girdle_thinnest_fraction)
     })
 }
 
@@ -146,9 +166,7 @@ pub(super) fn baseline_report(
         lighting,
         hooks.cancel,
     ) else {
-        return Err(DesignSolveError::Solve(
-            pleochroma::geometry::meet_solver::SolveError::Cancelled,
-        ));
+        return Err(cancelled_solve());
     };
     drop(full_timer);
     let before_yield_loss_pct = yield_loss_pct(design, baseline_yield.as_ref());
@@ -160,6 +178,16 @@ pub(super) fn baseline_report(
         &baseline_mesh,
         &baseline_planes,
     );
+    let before_pattern = pattern_penalty(
+        options.active_pattern_term(),
+        baseline_stone.finished(),
+        material,
+        lighting,
+        hooks.cancel,
+    )
+    .ok_or_else(cancelled_solve)?;
+    // `before_penalty` is never negative zero, so adding 0.0 changes no bit.
+    let before_penalty = before_penalty + before_pattern;
     let before_score =
         weights.score_with_tone(&before, before_yield_loss_pct, before_tone_loss) + before_penalty;
     // Same planes and yield, re-scored at `Fast` so `run_search` compares like with like
@@ -180,17 +208,14 @@ pub(super) fn baseline_report(
         free_tiers_with_anchors(design, options, &baseline_solved, &baseline_planes);
     // The start closes (the gate that returned the geometry requires it), so the guard and
     // the look baseline read the one mesh already built.
-    let guard = options.min_girdle_fraction.map(|fraction| {
-        ShapeGuard::measure(
-            design,
-            &baseline_solved,
-            &baseline_planes,
-            &baseline_mesh,
-            baseline_metrics.as_ref(),
-            fraction,
-        )
-        .with_thinnest_fraction(options.min_girdle_thinnest_fraction)
-    });
+    let guard = baseline_guard(
+        design,
+        options,
+        &baseline_solved,
+        &baseline_planes,
+        &baseline_mesh,
+        baseline_metrics.as_ref(),
+    );
     let look = look_to_hold(design, options, || {
         LookBaseline::measure(
             design,

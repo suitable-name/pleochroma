@@ -326,6 +326,19 @@ fn carve_tools() -> Vec<ToolPrimitive> {
     tools
 }
 
+/// Stops the bench when the untimed warm-up output of `case` is broken: a frame that traces
+/// nothing would read as a fast one.
+fn assert_frame_valid(case: &str, accum: &[Vec3]) {
+    assert!(
+        accum.iter().all(|sum| sum.is_finite()),
+        "{case}: the warm-up frame has a non-finite pixel sum"
+    );
+    assert!(
+        accum.iter().any(|sum| *sum != Vec3::ZERO),
+        "{case}: the warm-up frame is black in every pixel"
+    );
+}
+
 /// Acquires the renderer for `case`, or prints one line and returns `None`.
 fn acquire(case: &str) -> Option<GpuFrameRenderer> {
     match GpuFrameRenderer::new() {
@@ -371,6 +384,7 @@ fn run_frames(bencher: Bencher, case: &str, spec: &FrameCase) {
         println!("{case}: skipped, the warm-up frame failed ({error})");
         return;
     }
+    assert_frame_valid(case, &accum);
     let mut iteration = 0u32;
     bencher.bench_local(|| {
         iteration = iteration.wrapping_add(1);
@@ -544,6 +558,8 @@ fn lg18_cpu_accumulate_alone_8(bencher: Bencher) {
         environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
     };
     let mut accum = vec![Vec3::ZERO; pixel_count(width, height)];
+    cpu_accumulate(&scene, 0, 8, &mut accum);
+    assert_frame_valid("lg18_cpu_accumulate_alone_8", &accum);
     bencher.bench_local(|| {
         cpu_accumulate(black_box(&scene), 0, 8, &mut accum);
         black_box(accum.first().copied())
@@ -971,6 +987,7 @@ fn run_wavefront(bencher: Bencher, case: &str, spec: &WavefrontCase) {
         println!("{case}: skipped, the warm-up call failed");
         return;
     }
+    assert_frame_valid(case, &accum);
     let mut iteration = 0u32;
     bencher.bench_local(|| {
         iteration = iteration.wrapping_add(1);

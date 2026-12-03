@@ -71,6 +71,7 @@ pub mod cut_sheet;
 pub mod cutting_mode;
 pub mod deep_solve;
 pub mod edit_intent;
+pub mod explore_view;
 pub mod files;
 pub mod guide;
 pub mod lch_color;
@@ -96,6 +97,8 @@ pub mod stone_orientation;
 pub mod sweep;
 pub mod templates;
 pub mod tier_save;
+#[cfg(test)]
+mod tilt_window_tests;
 pub mod trials;
 pub mod variants;
 pub mod verdict;

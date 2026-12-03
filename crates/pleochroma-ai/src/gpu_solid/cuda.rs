@@ -7,11 +7,20 @@ use cudarc::{
 use glam::DVec3;
 use std::sync::{
     Arc, Mutex, MutexGuard, TryLockError,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
+/// Cancellation flag for callers that have no cancel signal of their own (the geometry
+/// network's proof-work ceilings bound that path instead).
+static NEVER_CANCELLED: AtomicBool = AtomicBool::new(false);
+
 const TILE: usize = 262_144;
-const MAX_PLANES: usize = 4096;
+/// Upper bound on planes handed to the solid enumerator, INCLUDING the six bounding-box
+/// planes it adds; real designs may hold at most [`REAL_PLANE_LIMIT`].
+pub(crate) const MAX_PLANES: usize = 4096;
+/// Upper bound on the design's own facet planes: the six bounding-box planes share the
+/// [`MAX_PLANES`] budget, and every caller must refuse designs above this limit up front.
+pub(crate) const REAL_PLANE_LIMIT: usize = MAX_PLANES - 6;
 const BLOCK: usize = 256;
 /// Independent scratch sets, each with its own stream, so concurrent arrangements
 /// overlap on the device. A set is allocated only when all earlier sets are busy,
@@ -182,18 +191,23 @@ impl Runtime {
         self.clips.faces(planes, centre, radius)
     }
 
-    pub fn enumerate(&self, planes: &[(DVec3, f64)]) -> Result<Enumeration, String> {
-        self.enumerate_impl(planes, false)
+    pub fn enumerate(
+        &self,
+        planes: &[(DVec3, f64)],
+        cancel: &AtomicBool,
+    ) -> Result<Enumeration, String> {
+        self.enumerate_impl(planes, false, cancel)
     }
 
     pub fn triples(&self, planes: &[(DVec3, f64)]) -> Result<Enumeration, String> {
-        self.enumerate_impl(planes, true)
+        self.enumerate_impl(planes, true, &NEVER_CANCELLED)
     }
 
     fn enumerate_impl(
         &self,
         planes: &[(DVec3, f64)],
         collect_triples: bool,
+        cancel: &AtomicBool,
     ) -> Result<Enumeration, String> {
         let count = planes
             .len()
@@ -202,7 +216,7 @@ impl Runtime {
         if count > MAX_PLANES {
             return Err(format!(
                 "CUDA solid supports at most {} real planes",
-                MAX_PLANES - 6
+                REAL_PLANE_LIMIT
             ));
         }
         let mut input = Vec::with_capacity(count * 4);
@@ -248,6 +262,9 @@ impl Runtime {
         };
         let mut start = 0;
         while start < surviving {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("CUDA solid enumeration cancelled".into());
+            }
             let n = (surviving - start).min(TILE as u64) as u32;
             let (total, escaped) =
                 self.dispatch_tile(s, count, pair_blocks, start, n, collect_triples)?;

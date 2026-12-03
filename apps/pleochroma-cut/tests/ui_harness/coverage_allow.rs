@@ -86,6 +86,44 @@ pub const ALLOW: &[(&str, &str)] = &[
         "LibraryModel.compute_missing_tilt_curves",
         "long job: renders a tilt curve for every library design that lacks one",
     ),
+    // ---- Design Paths: the callbacks that start a run on a worker ----
+    (
+        "PathsModel.look_at_design",
+        "long job: gui::editor::explore::sense_run starts the sensing of the open design on a worker thread that the window's close does not cancel, and holds the editor busy while it runs; the scenario paths_view_and_gallery drives the view through the model",
+    ),
+    (
+        "PathsModel.explore",
+        "long job: gui::editor::explore::actions::start_run starts a Paths run (minutes on every core) on a worker thread that the window's close does not cancel; the scenario paths_view_and_gallery drives the view through the model",
+    ),
+    (
+        "PathsModel.explore_again",
+        "long job: the same run as PathsModel.explore with the form unchanged",
+    ),
+    (
+        "PathsModel.explore_again_without_meet_points",
+        "long job: switches Keep Meet Points off, then starts the same run as PathsModel.explore",
+    ),
+    // ---- Design Paths: elements that start a run, or that no click can reach ----
+    (
+        "components/editor_inspector/paths_view.slint|PathsView|\"Explore Paths\"",
+        "long job: the wide button calls PathsModel.explore (see above), which starts a Paths run on every core for minutes on a worker thread that the window's close does not cancel; the Paths states deny the label (states_paths::DENY_PATHS)",
+    ),
+    (
+        "components/editor_inspector/paths_view.slint|PathsView|\"Explore Again\"",
+        "long job: the button calls PathsModel.explore_again (see above), a new Paths run; the Paths states deny the label (states_paths::DENY_PATHS)",
+    ),
+    (
+        "components/path_card.slint|PathActions|\"Explore Further\"",
+        "long job: the card menu's item calls PathsModel.explore_further, which starts a Paths run from the path; the Paths states open the menu and deny the label (states_paths::DENY_PATHS)",
+    ),
+    (
+        "components/editor_inspector/paths_view.slint|PathsView|\"HOW FAR TO LOOK\"",
+        "inert: this fold head shows only while a run is active and is built with enabled: false (the section is folded to its summary for the run), so no press reaches it; the 'run in the inspector' state shows it",
+    ),
+    (
+        "components/paths_gallery.slint|GalleryFrame|\"Dock\"",
+        "no pass reaches it: the button exists only in the pop-out PathsWindow (window_mode), and the harness has no secondary-window pass for that window (harness_support has no accessor for it); the scenario paths_view_and_gallery drives PathsModel.dock through the model and PathsModel.dock has a direct-invoke row",
+    ),
     // ---- elements whose click would do one of the above ----
     (
         "components/preferences_dialog.slint|PreferencesDialog|\"Check Now\"",
@@ -316,6 +354,14 @@ pub const ALLOW: &[(&str, &str)] = &[
     (
         "MaterialReferenceModel.duplicate_as_custom",
         "opens the Material Editor in the main window on a copy of the material (the same path as Load Preset Template); the scenario leaves the button alone so no dialog stays open",
+    ),
+    (
+        "MaterialReferenceModel.edit_material",
+        "opens the Material Editor in the main window on the user's own material; the scenario leaves the button alone so no dialog stays open",
+    ),
+    (
+        "ViewportModel.material_editor_prefill_for",
+        "pushes the Material Editor's fields for a named material; only the Material Reference's Edit Material... and Duplicate as Custom... call it, just before they open the editor, so the scenario leaves it alone so no dialog stays open",
     ),
     (
         "Zoning.add_pattern",

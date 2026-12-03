@@ -157,3 +157,46 @@ impl Capture {
         Ok(iteration)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(generation: &str, iteration: usize, schema: u32) -> Manifest {
+        let files = REQUIRED
+            .iter()
+            .map(|name| ((*name).to_owned(), Stamp { bytes: 1 }))
+            .collect();
+        Manifest {
+            schema,
+            iteration,
+            generation: generation.into(),
+            files,
+        }
+    }
+
+    #[test]
+    fn a_complete_manifest_validates_and_every_contract_violation_is_refused() {
+        let good = manifest("generation-1", 3, 1);
+        assert!(good.validate().is_ok(), "the complete manifest is valid");
+
+        let bad_schema = manifest("generation-1", 3, 2);
+        assert!(bad_schema.validate().is_err());
+        let bad_generation = manifest("../generation-1", 3, 1);
+        assert!(bad_generation.validate().is_err());
+        let missing = {
+            let mut value = manifest("generation-1", 3, 1);
+            value.files.remove("trainer.json");
+            value
+        };
+        assert!(missing.validate().is_err());
+        let dirty_name = {
+            let mut value = manifest("generation-1", 3, 1);
+            value
+                .files
+                .insert("dir/file".into(), Stamp { bytes: 1 });
+            value
+        };
+        assert!(dirty_name.validate().is_err());
+    }
+}

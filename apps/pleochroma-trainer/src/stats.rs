@@ -296,6 +296,20 @@ pub struct IterationMetricPoint {
     /// and in older files).
     #[serde(default)]
     pub gain_loss: f32,
+    /// Mean total loss the all-zero prediction would report on the same labels (0 in PPO runs
+    /// and in older files): the floor the loss cannot beat without learning. A run whose loss
+    /// sits at this baseline has collapsed to the zero prediction.
+    #[serde(default)]
+    pub zero_loss: f32,
+    /// Zero-prediction baseline of the optimized per-sample sensitivity Huber.
+    #[serde(default)]
+    pub zero_sens: f32,
+    /// Zero-prediction baseline of the balanced action Huber (the cost of abstaining).
+    #[serde(default)]
+    pub zero_action: f32,
+    /// Zero-prediction baseline of the gain Huber.
+    #[serde(default)]
+    pub zero_gain: f32,
     /// Mini-batches of this iteration's update skipped for a non-finite loss or gradient (no
     /// optimizer step was taken for them). 0 in PPO runs and in older files.
     #[serde(default)]

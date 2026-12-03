@@ -483,6 +483,7 @@ pub fn optimize_design_with(
         space: &space,
         guard: baseline.guard.as_ref(),
         shape_target: options.active_shape_target(),
+        pattern_term: options.active_pattern_term(),
         preform_volume: preform_volume(design),
         look_gate: options
             .look_guard

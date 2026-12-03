@@ -134,12 +134,26 @@ zero), or when the design does not solve.
 ### What Meets Says
 
 The first tier of each block (girdle, pavilion, crown) states its depth with **Exact Scale
-Value**, because the solver needs one such tier in every block. For the other tiers, a
-library design imported from a `.asc` file keeps only a rough note of what each tier meets.
-The program therefore tries the lesson before it shows it: it types every tier through the
-tier form, solves the result, and uses **Named Facet(s)** or **Unspecified Vertex** only for
-a tier that lands within 0.4 percent of its original depth. Any other tier states its depth
-with Exact Scale Value, and the step says so. You never have to guess a depth.
+Value**, because the solver needs one such tier in every block. These are the steps where
+the cutting sheet sets a size instead of naming a meet: the size of the stone, the depth of
+the pavilion, the width of the girdle.
+
+Every other tier is cut to a meet point wherever the stone has one. The program looks at the
+stone as it is when the tier is cut. When the tier ends on a corner there, the step asks for
+**Named Facet(s)** and lists the tiers whose facets form that corner, which is the meet the
+cutting sheet prints for the tier. A facet that runs from one meet point to another ends on
+two corners. The step then names the one that the notes of the design's file name, so the
+lesson and the designer's instructions agree; without such a note it names the corner with
+the fewest facets. For a design imported from a `.asc` file, notes that name facets which
+form no corner the tier ends on are only tried after the corners, because such notes are
+often rough.
+
+The program tries the lesson before it shows it: it types every tier through the tier form,
+solves the result, and keeps a meet only for a tier that lands within 0.4 percent of its
+original depth. A tier with no point to meet (a table that is not cut to the star points, for
+example, whose depth sets the size of the table), or whose meet does not bring it back to
+its depth, states its depth with Exact Scale Value, and the step says why. You never have to
+guess a depth.
 
 The Simple interface leaves **Exact Scale Value** out of the Meets list for a new tier. A
 step that asks for it therefore shows the Advanced controls while it is current, the same
@@ -147,8 +161,11 @@ way the other tutorials do, and says so in its explanation. The girdle step also
 **Girdle Facet Preset**, which fills in the angle 90 and an exact scale value of 1 in one
 click.
 
-Tier names that the form would refuse (blank, repeated, or containing a comma or a slash)
-are replaced in the lesson by short names such as P1 and C2.
+A tier is typed under its own name when it has one. A tier without a name, or with an
+old-style label such as 1 or A, is typed under its code (P1, G1, C2, T). That is the label
+the tier table and the cutting sheet show for such a tier, so the row reads what you typed,
+and a later step can name it in its Meets list. The same goes for a name the form would
+refuse (a repeated one, or one containing a comma or a slash).
 
 ### Large Designs
 
@@ -291,6 +308,9 @@ Section **Improving a Design**:
   against the Baseline and restores a trial (Chapter 18).
 - **Tune by Hand** works through the Tune view of the Optimize tab: picks a tier, nudges
   its angle, reads the strip, accepts the tier and moves on (Chapter 8).
+- **Explore Paths** reads the pattern of the lesson design in the Paths view, runs a Quick
+  search, previews a path and reads its card and detail page, then applies it and undoes it
+  (Chapter 31). The browser version does not offer it, like the other Optimize lessons.
 
 Section **History, Variants and Comparing**:
 

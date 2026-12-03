@@ -23,7 +23,14 @@ use crate::{
         body_color::{BodyColors, Illuminant, body_colors, delta_e_2000, lab_to_lch},
         principal_axes::{PrincipalFrame, face_up_body_color},
     },
-    optics::materials::{AbsorptionUnit, GemMaterial},
+    optics::{
+        chromophore::{
+            ChromophoreCatalogue, ColorRecipe, ResolveWarning,
+            fermi::{Atmosphere, FermiInput, FermiMode, Growth},
+            resolve,
+        },
+        materials::{AbsorptionUnit, GemMaterial},
+    },
 };
 
 /// Largest CIEDE2000 distance between the app's color and the pinned one.
@@ -61,7 +68,7 @@ struct Pinned {
 }
 
 /// Every entry of the group file, in file order.
-const PINNED: [Pinned; 21] = [
+const PINNED: [Pinned; 25] = [
     Pinned {
         key: "sapphire.pink",
         estimated: false,
@@ -151,6 +158,42 @@ const PINNED: [Pinned; 21] = [
         o_ray: [46.49, -13.40, 15.66],
         beta_ray: None,
         e_ray: [70.00, -19.62, 44.81],
+    },
+    Pinned {
+        key: "sapphire.nickel_yellow",
+        estimated: true,
+        face_up_d65: [82.01, -12.04, 62.82],
+        face_up_3200k: [83.20, 0.42, 58.19],
+        o_ray: [82.01, -12.04, 62.82],
+        beta_ray: None,
+        e_ray: [85.00, -14.02, 62.42],
+    },
+    Pinned {
+        key: "sapphire.cobalt_green",
+        estimated: true,
+        face_up_d65: [83.63, -50.83, 18.09],
+        face_up_3200k: [80.56, -44.86, 8.76],
+        o_ray: [83.63, -50.83, 18.09],
+        beta_ray: None,
+        e_ray: [83.63, -50.83, 18.09],
+    },
+    Pinned {
+        key: "sapphire.titanium_pink",
+        estimated: true,
+        face_up_d65: [86.49, 25.45, -2.06],
+        face_up_3200k: [88.60, 23.08, 3.34],
+        o_ray: [86.49, 25.45, -2.06],
+        beta_ray: None,
+        e_ray: [79.23, 38.43, -2.58],
+    },
+    Pinned {
+        key: "sapphire.diffused_orange",
+        estimated: true,
+        face_up_d65: [73.37, 32.70, 57.10],
+        face_up_3200k: [78.04, 38.60, 63.88],
+        o_ray: [73.37, 32.70, 57.10],
+        beta_ray: None,
+        e_ray: [83.01, 17.17, 46.71],
     },
     Pinned {
         key: "sapphire.colorless",
@@ -393,14 +436,19 @@ fn face_up_and_per_direction_colors_match_the_fit_records() {
     }
 }
 
+/// Sapphire entries whose rays do not follow the rule of the natural chromophores (the o ray
+/// the darker one): Ti3+ absorbs more with E par c, and the derived Co3+ bands carry no
+/// polarisation, so both rays hold the same set.
+const OTHER_PLEOCHROISM: [&str; 2] = ["sapphire.cobalt_green", "sapphire.titanium_pink"];
+
 #[test]
 fn a_corundum_ordinary_ray_is_darker_than_the_extraordinary_one() {
     // Documented pleochroism of Cr3+, Fe2+-Ti4+ and the hole centers (GIA 2020): the E perp c ray
-    // absorbs more over the visible than the E par c ray.
+    // absorbs more over the visible than the E par c ray. Ni3+ follows it too (GIA 2023).
     for pinned in PINNED
         .iter()
         .filter(|p| p.key.starts_with("sapphire.") || p.key.starts_with("ruby."))
-        .filter(|p| p.key != "sapphire.colorless")
+        .filter(|p| p.key != "sapphire.colorless" && !OTHER_PLEOCHROISM.contains(&p.key))
     {
         let c = colors(&variant(pinned.key), Illuminant::D65);
         assert!(
@@ -410,6 +458,97 @@ fn a_corundum_ordinary_ray_is_darker_than_the_extraordinary_one() {
             c.o_ray.lab,
             c.e_ray.lab
         );
+    }
+    // Titanium: the other way round, the E par c ray is the darker one.
+    let pink = colors(&variant("sapphire.titanium_pink"), Illuminant::D65);
+    assert!(
+        pink.e_ray.lab[0] < pink.o_ray.lab[0],
+        "o {:?} vs e {:?}",
+        pink.o_ray.lab,
+        pink.e_ray.lab
+    );
+    // Cobalt: one band set for both rays, stored as a pleochroic tensor like every colored
+    // variant of an anisotropic host.
+    let green = variant("sapphire.cobalt_green");
+    assert!(green.absorption.is_pleochroic);
+    assert_eq!(green.absorption.o_ray, green.absorption.e_ray);
+}
+
+/// One Sapphire entry that is a recipe of the corundum growth chemistry.
+struct GrownRecipe {
+    key: &'static str,
+    /// Amounts in the recipe's own units: ppma of all atoms for Ni, Co and Be, ppm of the Al
+    /// sites for Ti, wt% `Cr2O3` for Cr.
+    amounts: &'static [(&'static str, f64)],
+    /// The atmosphere the crystal grows in (from the melt).
+    atmosphere: Atmosphere,
+    /// The treatments after growth.
+    treatments: &'static [&'static str],
+}
+
+/// The recipes behind the four lab-grown and diffused entries, as their fit records state them.
+const GROWN_RECIPES: [GrownRecipe; 4] = [
+    GrownRecipe {
+        key: "sapphire.nickel_yellow",
+        amounts: &[("Ni", 3.0)],
+        atmosphere: Atmosphere::Neutral,
+        treatments: &["oxidizing_anneal"],
+    },
+    GrownRecipe {
+        key: "sapphire.cobalt_green",
+        amounts: &[("Co", 100.0)],
+        atmosphere: Atmosphere::Oxidizing,
+        treatments: &[],
+    },
+    GrownRecipe {
+        key: "sapphire.titanium_pink",
+        amounts: &[("Ti", 500.0)],
+        atmosphere: Atmosphere::Neutral,
+        treatments: &[],
+    },
+    GrownRecipe {
+        key: "sapphire.diffused_orange",
+        amounts: &[("Cr", 0.01), ("Be", 10.0)],
+        atmosphere: Atmosphere::Neutral,
+        treatments: &["beryllium_diffusion"],
+    },
+];
+
+/// The stored bands of the lab-grown and diffused entries are what their recipes resolve to:
+/// the charge states of the growth chemistry, then the catalogue's bands, give the stored color
+/// in both rays. A change of the model or of its data that moves one of these colors shows here.
+#[test]
+fn the_lab_grown_sapphires_are_their_growth_chemistry_recipes() {
+    let catalogue = ChromophoreCatalogue::global();
+    for grown in &GROWN_RECIPES {
+        let key = grown.key;
+        let mut recipe = ColorRecipe::new("corundum", catalogue.data_version);
+        for (id, amount) in grown.amounts {
+            assert!(recipe.set_amount(id, *amount), "{key}: {id}");
+        }
+        recipe.treatments = grown.treatments.iter().map(|t| (*t).to_string()).collect();
+        recipe.fermi = Some(FermiInput {
+            mode: FermiMode::FromDopants,
+            atmosphere: grown.atmosphere,
+            growth: Growth::Melt,
+        });
+        let (tensor, warnings) = resolve(&recipe, catalogue).expect("the recipe resolves");
+        // Nothing of the recipe is refused: every element is known, no amount passes its bound
+        // and every treatment acts.
+        assert!(
+            !warnings.iter().any(|w| matches!(
+                w,
+                ResolveWarning::UnknownEntry { .. }
+                    | ResolveWarning::AmountClamped { .. }
+                    | ResolveWarning::TreatmentSkipped { .. }
+            )),
+            "{key}: {warnings:?}"
+        );
+        let path = face_up_swatch_path(AbsorptionUnit::PerMm, STONE_WIDTH_MM);
+        let resolved = body_colors(&tensor, path, Illuminant::D65);
+        let stored = colors(&variant(key), Illuminant::D65);
+        assert_close("recipe o ray", key, resolved.o_ray.lab, stored.o_ray.lab);
+        assert_close("recipe e ray", key, resolved.e_ray.lab, stored.e_ray.lab);
     }
 }
 

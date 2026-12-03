@@ -229,6 +229,21 @@ pub const TABLE: &[Entry] = &[
         source: "components/editor_inspector/tune_tab.slint:454",
     },
     Entry {
+        name: "paths_mode",
+        queries: &[Query::Label("Paths")],
+        source: "components/editor_inspector/optimize_tab.slint (the segment \"Paths\")",
+    },
+    Entry {
+        name: "paths_explore_button",
+        queries: &[Query::Label("Explore Paths")],
+        source: "components/editor_inspector/paths_view.slint (the button \"Explore Paths\")",
+    },
+    Entry {
+        name: "paths_gallery",
+        queries: &[Query::Label("Design Paths Gallery")],
+        source: "components/paths_gallery.slint (the gallery frame)",
+    },
+    Entry {
         name: "save_button",
         queries: &[Query::Within("File Menu", "Save"), Query::FileButton],
         source: "components/editor_command_bar/file_menu.slint:100,273",

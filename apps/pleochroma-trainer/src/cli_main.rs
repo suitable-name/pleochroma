@@ -20,6 +20,7 @@ mod cli_resume;
 mod cli_run;
 mod cli_run_reporting;
 mod dataset;
+mod hash;
 mod pgo_workload;
 #[path = "runner.rs"]
 mod runner;

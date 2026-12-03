@@ -161,6 +161,31 @@ impl Film<'_> {
         self.film_command(pleochroma_editor::guide::CMD_SOLVE)
     }
 
+    /// Picks entry `wanted` of the list (combo box) labelled `label`, which reads `current` now.
+    ///
+    /// The list is looked up by its role: its caption carries the same label and comes first in
+    /// the tree, and a click on the caption opens nothing. The keys go up to the top of the list
+    /// and then down to the entry, so they are right whether the list opens on the current
+    /// choice or on its first entry.
+    fn choose_in_list(&mut self, label: &str, current: i32, wanted: i32) -> Result<(), String> {
+        let list =
+            targets::role_label(&self.view(), label, uiprobe::AccessibleRole::Combobox, None)
+                .ok_or_else(|| format!("the {label} list is missing"))?;
+        self.click_and_invoke(&list)?;
+        for (key, times) in [("Up", current), ("Down", wanted)] {
+            for _ in 0..times.max(0) {
+                self.rec
+                    .press_keys(self.ui.window(), key)
+                    .map_err(|e| format!("{label} {key}: {e:?}"))?;
+            }
+        }
+        self.rec
+            .press_keys(self.ui.window(), "Return")
+            .map_err(|e| format!("{label} Return: {e:?}"))?;
+        pump(60);
+        Ok(())
+    }
+
     /// Films the New Design dialog: opens it, fills the Empty or Template form and clicks Create.
     #[expect(
         clippy::too_many_lines,
@@ -208,20 +233,17 @@ impl Film<'_> {
                 .global::<EditorModel>()
                 .get_new_preform_shape_index();
             if current_shape_index != shape_index {
-                let shape_combo = targets::run_label(&self.view(), "Preform Shape")
-                    .ok_or("Preform Shape combo is missing")?;
-                self.click_and_invoke(&shape_combo)?;
-                let key = if shape_index > current_shape_index {
-                    "Down"
-                } else {
-                    "Up"
-                };
-                self.rec
-                    .press_keys(self.ui.window(), key)
-                    .map_err(|e| format!("Preform Shape {key}: {e:?}"))?;
-                self.rec
-                    .press_keys(self.ui.window(), "Return")
-                    .map_err(|e| format!("Preform Shape Return: {e:?}"))?;
+                self.choose_in_list("Preform Shape", current_shape_index, shape_index)?;
+                let picked = self
+                    .ui
+                    .global::<EditorModel>()
+                    .get_new_preform_shape_index();
+                debug_check("preform shape after its list", &shape_index, &picked);
+                if picked != shape_index {
+                    return Err(format!(
+                        "the Preform Shape list reads entry {picked}, not {shape_index}"
+                    ));
+                }
             }
             pump(60);
             self.rec.hold(FIELD_PAUSE)?;
@@ -252,19 +274,14 @@ impl Film<'_> {
             }
             let gear_index = gear_index_from_teeth(spec.gear_teeth);
             if ed.get_new_gear_index() != gear_index {
-                let combo = targets::run_label(&self.view(), "Index Gear")
-                    .ok_or("Index Gear combo is missing")?;
-                self.click_and_invoke(&combo)?;
-                let current = ed.get_new_gear_index();
-                let key = if gear_index >= current { "Down" } else { "Up" };
-                for _ in 0..(gear_index - current).abs() {
-                    self.rec
-                        .press_keys(self.ui.window(), key)
-                        .map_err(|e| format!("Index Gear {key}: {e:?}"))?;
+                self.choose_in_list("Index Gear", ed.get_new_gear_index(), gear_index)?;
+                let picked = ed.get_new_gear_index();
+                debug_check("gear after its list", &gear_index, &picked);
+                if picked != gear_index {
+                    return Err(format!(
+                        "the Index Gear list reads entry {picked}, not {gear_index}"
+                    ));
                 }
-                self.rec
-                    .press_keys(self.ui.window(), "Return")
-                    .map_err(|e| format!("Index Gear Return: {e:?}"))?;
             }
             if gear_index == 6 {
                 let custom = spec.gear_teeth.to_string();
@@ -346,7 +363,19 @@ impl Film<'_> {
             self.click_and_invoke(&header)?;
         }
         pump(60);
-        self.scroll_inspector(3000.0)?;
+        // Wheel back up only when the tier table's toolbar is out of view (a tall tab scrolled the
+        // editor dock). Otherwise the form stays where it stands: each field is brought into view
+        // when it is typed into, so the cursor visits the scroll bar only when a field needs it.
+        let toolbar_shown = targets::role_label(
+            &self.view(),
+            "+ Add Tier",
+            uiprobe::AccessibleRole::Button,
+            Some("TierTableToolbar"),
+        )
+        .is_some();
+        if !toolbar_shown {
+            self.scroll_inspector(3000.0)?;
+        }
 
         let mut edit_pos: Option<i32> = None;
         if let Some(target_name) = &entry.edit {
@@ -468,6 +497,7 @@ impl Film<'_> {
             3 => "Cut to Depth (mm)",
             4 => "Girdle Thickness (mm)",
             5 => "Table Width (mm)",
+            6 => "Center Point",
             _ => return Err(format!("unknown Meets option {kind}")),
         };
         // Meets is a segment group: each segment is a radio button with the full name.

@@ -192,6 +192,7 @@ const fn reason_title(kind: verdict::ReasonKind) -> &'static str {
         ReasonKind::OpticalExtinction => "Much of the light is lost",
         ReasonKind::OpticalBrilliance => "Little light returns",
         ReasonKind::CrystalAxis => "Crystal axis",
+        ReasonKind::Pattern => "Pattern note",
     }
 }
 
@@ -685,7 +686,7 @@ mod reason_title_tests {
 
     /// Every kind of finding. The `match` fails to compile when a kind is added without a
     /// line here, so the list cannot fall behind.
-    const KINDS: [ReasonKind; 17] = [
+    const KINDS: [ReasonKind; 18] = [
         ReasonKind::DoesNotSolve,
         ReasonKind::NotClosed,
         ReasonKind::Vanished,
@@ -703,6 +704,7 @@ mod reason_title_tests {
         ReasonKind::OpticalExtinction,
         ReasonKind::OpticalBrilliance,
         ReasonKind::CrystalAxis,
+        ReasonKind::Pattern,
     ];
 
     const fn _every_kind_is_listed(kind: ReasonKind) {
@@ -723,7 +725,8 @@ mod reason_title_tests {
             | ReasonKind::OpticalWindowing
             | ReasonKind::OpticalExtinction
             | ReasonKind::OpticalBrilliance
-            | ReasonKind::CrystalAxis => {}
+            | ReasonKind::CrystalAxis
+            | ReasonKind::Pattern => {}
         }
     }
 

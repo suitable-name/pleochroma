@@ -124,6 +124,72 @@ fn named_meets_and_dimensioned_target_values_are_distinct() {
 }
 
 #[test]
+fn a_share_of_the_width_observes_as_its_millimeter_twin_and_a_center_point_has_its_own_code() {
+    let sized = |target: Option<TierTarget>, girdle_mm: Option<f64>| {
+        let mut design = Design::concave_fixture();
+        design.girdle_diameter_mm = girdle_mm;
+        let id = design.tier_id_at(3).unwrap();
+        if let Some(target) = target {
+            design.tier_targets.insert(id, target);
+        }
+        context(&design, 3).to_feature_vector()
+    };
+    let stone = Some(8.0);
+    assert_eq!(
+        sized(Some(TierTarget::GirdleThicknessRatio(0.25)), stone),
+        sized(Some(TierTarget::GirdleThicknessMm(2.0)), stone)
+    );
+    assert_eq!(
+        sized(Some(TierTarget::TableWidthRatio(0.25)), stone),
+        sized(Some(TierTarget::TableWidthMm(2.0)), stone)
+    );
+    // A second diameter: the twin holds for every scale.
+    assert_eq!(
+        sized(Some(TierTarget::TableWidthRatio(0.3)), Some(10.0)),
+        sized(Some(TierTarget::TableWidthMm(3.0)), Some(10.0))
+    );
+    // An absent width falls back to 1.0, exactly like the solver's share rule: the share
+    // target is then the twin of its own share in millimeters, not of some other number.
+    assert_eq!(
+        sized(Some(TierTarget::TableWidthRatio(0.25)), None),
+        sized(Some(TierTarget::TableWidthMm(0.25)), None)
+    );
+    let none = sized(None, None);
+    for share in [
+        TierTarget::GirdleThicknessRatio(0.25),
+        TierTarget::TableWidthRatio(0.25),
+    ] {
+        let unsized_share = sized(Some(share), None);
+        assert!(unsized_share.iter().all(|value| value.is_finite()));
+        assert_ne!(unsized_share, none);
+    }
+    // The tier-header entries of the target context: kind at 5, value at 6. A center point
+    // has its own kind code and no value; no target has neither.
+    assert_eq!(sized(None, stone)[5], 0.0);
+    let center = sized(Some(TierTarget::CenterPoint), stone);
+    assert_eq!(center[5], 4.0 / 3.0);
+    assert_eq!(center[6], 0.0);
+    assert_ne!(center, sized(Some(TierTarget::DepthMm(2.0)), stone));
+    assert_ne!(center, sized(Some(TierTarget::TableWidthMm(2.0)), stone));
+    // An unusable target (a share that is not a positive finite number) is refused up front
+    // by the representation check, not left to fail deep inside the solve.
+    for bad in [0.0, -0.25, f64::NAN, f64::INFINITY] {
+        let mut design = Design::concave_fixture();
+        design.girdle_diameter_mm = stone;
+        let id = design.tier_id_at(3).unwrap();
+        design
+            .tier_targets
+            .insert(id, TierTarget::TableWidthRatio(bad));
+        assert!(
+            validate_design_representation(&design)
+                .unwrap_err()
+                .contains("unusable"),
+            "share {bad} was accepted"
+        );
+    }
+}
+
+#[test]
 fn original_plane_context_is_shared_without_following_live_masts() {
     let design = Design::concave_fixture();
     let original = context(&design, 1);

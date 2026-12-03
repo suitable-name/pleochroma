@@ -14,6 +14,7 @@ pub mod batch_queue;
 pub mod catalogue_material;
 pub mod frosting_scan;
 pub mod material_choice;
+pub mod pattern_score;
 pub mod preview;
 pub mod preview_cache;
 pub mod regenerate_all;

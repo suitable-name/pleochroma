@@ -25,68 +25,81 @@ export global ProblemBannerState {
     out property <length> banner_height: 52px;
 }
 
+// One line while the message and the buttons fit side by side in `room` (measured: a hidden `Text`
+// with the message's font gives its one-line width, the buttons' own layout gives theirs); otherwise
+// the message takes the full width and wraps, and the buttons sit under it at the right. The banner
+// states its own width and height, so the column that holds it grows with it.
 export component EditProblemBanner inherits KitGlass {
     // The room the banner has (the viewport's width less its margins).
     in property <length> room: 760px;
 
     property <int> tier: ProblemBannerState.tier;
     property <string> tier_name: root.tier >= 0 && root.tier < EditorModel.tiers.length && EditorModel.tiers[root.tier].name != "" ? EditorModel.tiers[root.tier].name : "Tier";
+    // The message on one line, and the buttons' row.
+    property <length> msg_w: measure.preferred-width;
+    property <length> acts_w: acts.preferred-width;
+    // Icon column 12 + 16 + 10, the message, 10, the buttons, 6 at the right.
+    property <length> inline_w: 12px + 16px + 10px + root.msg_w + 10px + root.acts_w + 6px;
+    property <bool> inline: root.inline_w <= root.room;
 
-    height: 44px;
-    width: min(root.room, lay.preferred-width + 8px);
+    width: root.inline ? root.inline_w : root.room;
+    height: root.inline ? 44px : 8px + msg.preferred-height + 8px + 28px + 6px;
     background: Theme.danger-surface;
     border-color: Theme.danger-border;
     accessible-role: AccessibleRole.groupbox;
     accessible-label: "Problem with the solid";
     accessible-description: ProblemBannerState.words;
 
-    lay := HorizontalLayout {
-        padding-left: 12px;
-        padding-right: 6px;
+    measure := Text {
+        visible: false;
+        accessible-role: none;
+        text: ProblemBannerState.words;
+        font-size: 12px;
+    }
+    KitIcon {
+        x: 12px;
+        y: root.inline ? 14px : 10px;
+        d: KitIcons.warn;
+        size: 16px;
+        ink: Theme.danger;
+    }
+    msg := Text {
+        x: 38px;
+        y: root.inline ? 0px : 8px;
+        width: root.inline ? root.msg_w : root.width - 38px - 12px;
+        height: root.inline ? 44px : self.preferred-height;
+        text: ProblemBannerState.words;
+        font-size: 12px;
+        color: Theme.text-primary;
+        vertical-alignment: root.inline ? center : top;
+        wrap: root.inline ? TextWrap.no-wrap : TextWrap.word-wrap;
+    }
+    acts := HorizontalLayout {
+        x: max(6px, root.width - 6px - root.acts_w);
+        y: root.inline ? 8px : root.height - 34px;
+        height: 28px;
         spacing: 10px;
-        VerticalLayout { alignment: center; KitIcon { d: KitIcons.warn; size: 16px; ink: Theme.danger; } }
-        Text {
-            horizontal-stretch: 1;
-            min-width: 0px;
-            text: ProblemBannerState.words;
-            font-size: 12px;
-            color: Theme.text-primary;
-            vertical-alignment: center;
-            // Two lines fit the banner's 44px, so a long reason wraps in a narrow viewport
-            // instead of ending in "...".
-            wrap: word-wrap;
-            overflow: elide;
+        if root.tier >= 0: KitButton {
+            text: "Select " + root.tier_name;
+            h: 28px;
+            hint: "Select the tier this problem is about, in the tier list.";
+            clicked => { EditorModel.selected_tier_index = root.tier; }
         }
-        if root.tier >= 0: VerticalLayout {
-            alignment: center;
-            KitButton {
-                text: "Select " + root.tier_name;
-                h: 28px;
-                hint: "Select the tier this problem is about, in the tier list.";
-                clicked => { EditorModel.selected_tier_index = root.tier; }
-            }
+        KitButton {
+            text: "Undo Last Change";
+            kind: 1;
+            h: 28px;
+            enabled: EditorModel.can_undo;
+            hint: "Take back the last edit, which may be the one that caused this. Ctrl+Z does the same.";
+            clicked => { EditorModel.undo(); }
         }
-        VerticalLayout {
-            alignment: center;
-            KitButton {
-                text: "Undo Last Change";
-                kind: 1;
-                h: 28px;
-                enabled: EditorModel.can_undo;
-                hint: "Take back the last edit, which may be the one that caused this. Ctrl+Z does the same.";
-                clicked => { EditorModel.undo(); }
-            }
-        }
-        VerticalLayout {
-            alignment: center;
-            KitIconButton {
-                d: KitIcons.close;
-                label: "Hide This Message";
-                hint: "Hide this message. The verdict in the status strip keeps showing the problem, and the message comes back for a different problem.";
-                size: 28px;
-                icon_size: 14px;
-                clicked => { VerdictModel.problem_banner_dismiss(); }
-            }
+        KitIconButton {
+            d: KitIcons.close;
+            label: "Hide This Message";
+            hint: "Hide this message. The verdict in the status strip keeps showing the problem, and the message comes back for a different problem.";
+            size: 28px;
+            icon_size: 14px;
+            clicked => { VerdictModel.problem_banner_dismiss(); }
         }
     }
 }

@@ -103,11 +103,8 @@ pub(super) fn balance_heuristic(pdf_a: f32, pdf_b: f32) -> f32 {
     if denom > 1e-12 { pdf_a / denom } else { 0.0 }
 }
 
-/// A stable orthonormal basis `(t, b)` perpendicular to unit vector `n`. A local copy of the
-/// branch-minimal construction in `birefringence`'s private helper of the same name.
+/// A stable orthonormal basis `(t, b)` perpendicular to unit vector `n`: the branch-minimal
+/// construction of `optics::inclusions::perpendicular_basis`, its one body.
 pub(in crate::optics::raytracer) fn frosted_orthonormal_basis(n: Vec3) -> (Vec3, Vec3) {
-    let a = if n.x.abs() > 0.9 { Vec3::Y } else { Vec3::X };
-    let t = (a - n * n.dot(a)).normalize_or_zero();
-    let b = n.cross(t);
-    (t, b)
+    crate::optics::inclusions::perpendicular_basis(n)
 }

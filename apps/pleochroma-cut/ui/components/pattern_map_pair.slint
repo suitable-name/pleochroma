@@ -1,0 +1,111 @@
+import { Theme } from "../theme.slint";
+import { KitSegmentBar, KitSegment } from "kit/kit.slint";
+
+// One rock map: a filled picture in a frame. An empty image leaves the frame.
+component PatternMap inherits Rectangle {
+    in property <image> source;
+    in property <string> caption;
+    in property <brush> caption_ink: Theme.text-muted;
+    in property <length> side: 256px;
+
+    width: root.side;
+    height: root.side + 18px;
+    accessible-role: AccessibleRole.image;
+    accessible-label: root.caption + " map";
+    VerticalLayout {
+        spacing: 3px;
+        Rectangle {
+            height: root.side;
+            border-radius: Theme.radius-sm;
+            background: Theme.bg-darkest;
+            border-width: 1px;
+            border-color: Theme.border-subtle;
+            clip: true;
+            Image {
+                width: 100%;
+                height: 100%;
+                source: root.source;
+                image-fit: contain;
+            }
+        }
+        Text {
+            text: root.caption;
+            font-size: 10px;
+            color: root.caption_ink;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+// The pair of rock maps of the Paths detail page and of Compare (blueprint 2.7, "How a map is
+// drawn"): a segment "Static When Rocked | Viewer's Reflection" and one pair of filled maps, your
+// design (or before) on the left and the path (or after) on the right. A map is 256 px, or 192 px
+// when `narrow` is set (a pane narrower than 560 px). The component draws no data: the images are
+// made in Rust (`pattern_map_rgba`).
+export component PatternMapPair inherits VerticalLayout {
+    // "Static When Rocked" map of the left and the right side.
+    in property <image> left_static;
+    in property <image> right_static;
+    // "Viewer's Reflection" maps.
+    in property <image> left_reflection;
+    in property <image> right_reflection;
+    // "Your design", "Before", ...
+    in property <string> left_label;
+    in property <string> right_label;
+    // 192 px maps in a pane narrower than 560 px, else 256 px.
+    in property <bool> narrow: false;
+    // The segment: 0 Static When Rocked, 1 Viewer's Reflection.
+    in-out property <int> layer: 0;
+    // The segment was used; `layer` is already written.
+    callback layer_changed(int);
+
+    property <length> side: root.narrow ? 192px : 256px;
+
+    spacing: 6px;
+    alignment: start;
+    HorizontalLayout {
+        alignment: start;
+        KitSegmentBar {
+            width: map_segments.preferred-width + 4px;
+            map_segments := HorizontalLayout {
+                x: 2px;
+                padding: 2px;
+                spacing: 2px;
+                KitSegment {
+                    text: "Static When Rocked";
+                    on: root.layer == 0;
+                    hint: "Cells that stay the same while the stone is rocked.";
+                    picked => {
+                        root.layer = 0;
+                        root.layer_changed(0);
+                    }
+                }
+                KitSegment {
+                    text: "Viewer's Reflection";
+                    on: root.layer == 1;
+                    hint: "Cells that show the viewer's own reflection.";
+                    picked => {
+                        root.layer = 1;
+                        root.layer_changed(1);
+                    }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        alignment: start;
+        PatternMap {
+            side: root.side;
+            source: root.layer == 0 ? root.left_static : root.left_reflection;
+            caption: root.left_label;
+        }
+        PatternMap {
+            side: root.side;
+            source: root.layer == 0 ? root.right_static : root.right_reflection;
+            caption: root.right_label;
+            caption_ink: Theme.accent-cyan;
+        }
+    }
+}

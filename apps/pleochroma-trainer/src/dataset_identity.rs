@@ -91,8 +91,7 @@ struct DigestWriter {
 impl fmt::Write for DigestWriter {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         for byte in text.bytes() {
-            self.hash ^= u64::from(byte);
-            self.hash = self.hash.wrapping_mul(0x0100_0000_01b3);
+            self.hash = crate::hash::fnv1a64_round(self.hash, byte);
         }
         self.bytes += text.len();
         Ok(())
@@ -103,7 +102,7 @@ impl fmt::Write for DigestWriter {
 /// embeds in full): equal parsed values give equal digests.
 fn debug_digest(value: &impl fmt::Debug) -> String {
     let mut digest = DigestWriter {
-        hash: 0xcbf2_9ce4_8422_2325,
+        hash: crate::hash::FNV1A64_BASIS,
         bytes: 0,
     };
     // The writer itself never fails; an error could only come from a faulty `Debug` impl, and

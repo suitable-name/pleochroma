@@ -32,6 +32,15 @@ export component LiveFigures inherits Rectangle {
     property <bool> contrast_set: ViewportModel.contrast >= 0.0;
     // The zones block belongs to the Advanced interface; empty hides it.
     property <[float]> zones_shown: GuideModel.shows_advanced() ? ViewportModel.aset_shares : [];
+    // The "Center" line belongs to the Advanced interface and shows once the center of the face has
+    // been rated (`ViewportModel.center_reflection_pct` is negative until it is). It is rated table
+    // up and rocked under the grading tray, on demand, never per frame.
+    property <bool> center_set: GuideModel.shows_advanced() && ViewportModel.center_reflection_pct >= 0.0;
+    property <[KitFigure]> center_list: [
+        fig("Reflection", Math.round(ViewportModel.center_reflection_pct) + " %", ViewportModel.center_reflection_pct / 100.0, Theme.accent-purple, ViewportModel.center_reflection_pct > 20.0),
+        fig("Static", Math.round(ViewportModel.center_static_pct) + " %", ViewportModel.center_static_pct / 100.0, Theme.accent-amber, false),
+        fig("Light mix", Math.round(ViewportModel.center_light_mix) + "", ViewportModel.center_light_mix / 100.0, Theme.accent-emerald, false),
+    ];
 
     pure function fig(name: string, value: string, part: float, ink: color, flag: bool) -> KitFigure {
         return { name: name, value: value, delta: "", part: part, ink: ink, trend: 0, flag: flag };
@@ -77,8 +86,9 @@ export component LiveFigures inherits Rectangle {
     // What the figures mean (the card's own tooltip is its description).
     Tooltip { text: @markdown("Click to copy these figures. **Brilliance**: the share of light returned to the eye. **Fire**: how much rainbow color the stone throws. **Scintillation**: sparkle as the light or stone moves. **Windowing**: the share of the face that looks see-through. **Extinction**: the share that looks dead dark. For a stone with a crystal axis, **Axis** is the angle between that axis and the table normal, and **Doubling** is how far apart, in arc-minutes, the two images of a birefringent stone fall. **Contrast**: how finely the viewer's own shadow is broken up across the face, 0 to 100. **Zones (ASET-style)**: where the light each spot of the face shows comes from, as in the Contrast view (ASET-style): Red 45-75\u{b0} above the girdle plane, Green 0-45\u{b0}, Blue 75-90\u{b0} (where your head is), Dark below the girdle plane or lost inside. They do not depend on the lighting; away from face-up the zones stay overhead, as in the Contrast view. See the glossary.\{RenderEffectsModel.figures_note_suffix}"); }
 
-    figures_lay := HorizontalLayout {
+    figures_lay := VerticalLayout {
         alignment: start;
+        spacing: 6px;
         if root.narrow: KitFigures {
             title: "FACE-UP";
             figures: !root.narrow_open ? root.folded_list : root.open_list;
@@ -109,6 +119,16 @@ export component LiveFigures inherits Rectangle {
                 root.wide_folded = f;
                 ViewportModel.figures_folded_set(f);
             }
+        }
+        // The center of the face: the viewer's reflection, the static area when rocked, the light mix.
+        if root.center_set: KitFigures {
+            title: "CENTER";
+            figures: root.center_list;
+            folded: false;
+            show_bars: true;
+            show_deltas: false;
+            aset: [];
+            show_help: false;
         }
     }
 

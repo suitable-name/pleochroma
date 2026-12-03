@@ -298,7 +298,7 @@ impl SceneState {
                 if !band_is_usable(band) {
                     return Err(format!(
                         "scene.material.absorption.{mode_name}[{i}] has a non-finite value, a \
-                         width that is not positive or a negative peak: {band:?}"
+                         centre or width that is not positive or a negative peak: {band:?}"
                     ));
                 }
             }
@@ -331,10 +331,11 @@ impl SceneState {
     }
 }
 
-/// Whether a band can be evaluated: a finite centre and peak, a finite positive width (the
-/// Gaussian divides by it) and a peak that is not negative.
+/// Whether a band can be evaluated: a finite positive centre and width (both are divided
+/// by) and a finite peak that is not negative.
 fn band_is_usable(band: &AbsorptionBand) -> bool {
     band.center_nm.is_finite()
+        && band.center_nm > 0.0
         && band.width_nm.is_finite()
         && band.width_nm > 0.0
         && band.peak.is_finite()

@@ -48,7 +48,7 @@
 use super::auto_solve::solve_cancellably;
 use pleochroma::geometry::{
     meet_solver::{
-        SolveControl, SolveError, SolveProgress, SolvedTier, VerifiedSolveReport,
+        SolveControl, SolveProgress, SolvedTier, VerifiedSolveReport,
         solve_meet_points_verified_with,
     },
     stone_metrics::ExternalProportions,
@@ -142,7 +142,7 @@ pub enum SolveOutcome {
     /// (`native_io::resolve_solved_then`) and by the ghost preview's landing handler.
     Solved(Result<Vec<SolvedTier>, DesignSolveError>),
     /// [`SolveKind::Verified`]'s result.
-    Verified(Result<VerifiedSolve, SolveError>),
+    Verified(Result<VerifiedSolve, DesignSolveError>),
 }
 
 /// A result from [`SolveService`]. Always delivered, even when a later submit superseded it.
@@ -314,14 +314,20 @@ fn run_solve(
                 .then(|| solve_cancellably(&request.design, cancel).ok())
                 .flatten();
             let gear_teeth_abs = request.design.meta.gear_teeth_abs();
-            let tiers = request.design.meet_tier_inputs();
+            // Target tiers hold a placeholder mast until resolved, so the search must run on
+            // the resolved inputs, the way `Design::solve_with` does.
+            let tiers = match request.design.resolved_meet_tier_inputs_with(&control) {
+                Ok(tiers) => tiers,
+                Err(error) => return SolveOutcome::Verified(Err(DesignSolveError::from(error))),
+            };
             SolveOutcome::Verified(
                 solve_meet_points_verified_with(gear_teeth_abs, &tiers, targets, &[], &control)
                     .map(|(solved, report)| VerifiedSolve {
                         solved,
                         report,
                         baseline,
-                    }),
+                    })
+                    .map_err(DesignSolveError::from),
             )
         }
     }

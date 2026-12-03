@@ -3,10 +3,15 @@
 //! hold every rule of the window without a Slint window.
 
 use super::{
+    actions::{DuplicateCase, built_in_start_name, copy_name, duplicate_case, simple_optics},
     prefs::{COLUMNS, FILTERS, ViewPrefs, column_from_index, column_index, filter_from_index},
     session::{Page, Selection, Session},
 };
-use crate::settings::model::AppSettings;
+use crate::{
+    gui::optics::crystal_optics::{crystal_system_to_index, optical_character_to_index},
+    settings::model::AppSettings,
+};
+use pleochroma::optics::materials::{GemMaterial, OpticalCharacter};
 use pleochroma_cut_core::MaterialCatalogue;
 use pleochroma_editor::{
     material_lookup::EditorMaterialLookup,
@@ -305,4 +310,126 @@ fn copy_table_copies_only_what_the_search_leaves() {
     assert_eq!(text.lines().count(), count + 1);
     assert!(text.contains("Topaz"));
     assert!(!text.contains("Diamond"));
+}
+
+// --- Duplicate as Custom: the three starts ---------------------------------------------------
+
+/// The built-in materials that are not one of the eleven Load Preset Template entries.
+fn non_template_built_ins() -> Vec<&'static GemMaterial> {
+    GemMaterial::built_in()
+        .iter()
+        .filter(|material| {
+            !matches!(
+                duplicate_case(&material.name, false),
+                DuplicateCase::Template(_)
+            )
+        })
+        .collect()
+}
+
+/// A template material takes its template entry, whatever the case or the spaces around the name.
+#[test]
+fn a_template_material_duplicates_through_its_template_entry() {
+    assert_eq!(
+        duplicate_case("Diamond", false),
+        DuplicateCase::Template("Diamond")
+    );
+    assert_eq!(
+        duplicate_case("  quartz ", false),
+        DuplicateCase::Template("Quartz")
+    );
+}
+
+/// Every other built-in starts from its own data, and a custom material or a name that is no
+/// material is told apart from both.
+#[test]
+fn another_built_in_a_custom_material_and_a_stale_name_each_get_their_own_case() {
+    let others = non_template_built_ins();
+    assert!(
+        others.len() >= 2,
+        "the catalogue has more than the templates"
+    );
+    for material in others {
+        assert_eq!(
+            duplicate_case(&material.name, false),
+            DuplicateCase::BuiltIn,
+            "{}",
+            material.name
+        );
+    }
+    assert_eq!(duplicate_case("My Spinel", true), DuplicateCase::Custom);
+    assert_eq!(duplicate_case("No Such Gem", false), DuplicateCase::Unknown);
+}
+
+/// The Simple optics of a built-in that has no template equal what its own dispersion model gives
+/// at the D, F and C lines, and carry its own crystal classification.
+#[test]
+fn simple_optics_of_a_built_in_follow_its_dispersion_model() {
+    let others = non_template_built_ins();
+    assert!(others.len() >= 2, "two built-ins without a template");
+    for material in others {
+        let optics = simple_optics(material);
+        let model = &material.dispersion;
+        let name = &material.name;
+        assert_eq!(optics.ri, model.evaluate(589.3), "{name}: n_D");
+        assert_eq!(
+            optics.dispersion,
+            model.evaluate(486.1) - model.evaluate(656.3),
+            "{name}: F-C"
+        );
+        assert_eq!(
+            optics.crystal_system_idx,
+            crystal_system_to_index(material.crystal_system),
+            "{name}: crystal system"
+        );
+        assert_eq!(
+            optics.optical_character_idx,
+            optical_character_to_index(material.optical_character),
+            "{name}: optical character"
+        );
+        let isotropic = material.optical_character == OpticalCharacter::Isotropic;
+        assert_eq!(
+            optics.birefringence,
+            if isotropic {
+                0.0
+            } else {
+                material.birefringence_delta
+            },
+            "{name}: birefringence"
+        );
+        assert_eq!(
+            optics.biaxial_delta_beta_alpha,
+            material.biaxial_delta_beta_alpha.unwrap_or(0.0),
+            "{name}: n-beta minus n-alpha"
+        );
+    }
+}
+
+/// A two-axis built-in carries its n-beta minus n-alpha into the editor; a one-axis one carries
+/// zero.
+#[test]
+fn simple_optics_carry_the_biaxial_difference_only_for_a_two_axis_crystal() {
+    let biaxial = GemMaterial::built_in()
+        .iter()
+        .find(|material| material.biaxial_delta_beta_alpha.is_some())
+        .expect("the catalogue has a two-axis crystal");
+    let optics = simple_optics(biaxial);
+    assert_eq!(
+        Some(optics.biaxial_delta_beta_alpha),
+        biaxial.biaxial_delta_beta_alpha
+    );
+    let uniaxial = GemMaterial::built_in()
+        .iter()
+        .find(|material| material.biaxial_delta_beta_alpha.is_none())
+        .expect("the catalogue has a one-axis crystal");
+    assert_eq!(simple_optics(uniaxial).biaxial_delta_beta_alpha, 0.0);
+}
+
+/// A copy of a custom material starts under "<Name> Copy", so that Save makes a new material; a
+/// new material that starts from a built-in is "Custom <Name>".
+#[test]
+fn copies_and_built_in_starts_get_their_names() {
+    assert_eq!(copy_name("My Spinel"), "My Spinel Copy");
+    assert_eq!(copy_name("My Spinel Copy"), "My Spinel Copy Copy");
+    assert_eq!(built_in_start_name("Alexandrite"), "Custom Alexandrite");
 }

@@ -27,6 +27,10 @@
 //! | build | tile, `k0`, `k_max` (`u32`), cutoff, reference wavelength, dispersion gate, target noise (`f32` bits), metric tag (`u8`) |
 //! | code | [`CODE_VERSION`], the crate version and source hash (length-prefixed) |
 //! | tables | only with the optics tables on: `OT` (2 bytes), [`OPTICS_TABLES_REVISION`] (`u32`); nothing when off, so an off key is unchanged |
+//! | highlight rule | only with a rule other than the default `KeepColor`: `HR` (2 bytes), the rule tag (`u8`); nothing for the default, so a default key is unchanged |
+//!
+//! The probe judges a pixel's noise on the tone-mapped picture, which follows the process-wide
+//! highlight rule, so the rule is part of the key whenever it is not the default.
 
 use std::fmt;
 
@@ -34,6 +38,7 @@ use glam::Mat4;
 
 use super::{positions::BuildSettings, record::REFERENCE_NM};
 use crate::{
+    color::{HighlightRule, highlight_rule},
     geometry::GpuFacetPlane,
     optics::{
         materials::GemMaterial,
@@ -217,6 +222,21 @@ fn encode_tables(out: &mut Encoder, mode: OpticsTables) {
     }
 }
 
+/// Marks the highlight-rule part of an encoding; written only for a non-default rule, so
+/// default-rule keys keep their original bytes.
+const HIGHLIGHT_TAG: &[u8; 2] = b"HR";
+
+/// Appends the highlight-rule part: nothing for `KeepColor`, the tag and a rule byte otherwise.
+fn encode_highlight_rule(out: &mut Encoder, rule: HighlightRule) {
+    match rule {
+        HighlightRule::KeepColor => {}
+        HighlightRule::Whiten => {
+            out.bytes(HIGHLIGHT_TAG);
+            out.u8(0);
+        }
+    }
+}
+
 /// The canonical byte writer.
 struct Encoder(Vec<u8>);
 
@@ -282,6 +302,7 @@ pub fn canonical_bytes(inputs: &CacheKeyInputs<'_>) -> Vec<u8> {
     out.u8(metric_tag(settings.metric));
     out.text(CODE_VERSION);
     encode_tables(&mut out, inputs.optics_tables);
+    encode_highlight_rule(&mut out, highlight_rule());
     out.0
 }
 
@@ -480,5 +501,22 @@ impl fmt::Display for CacheKey {
             write!(f, "{byte:02x}")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod highlight_rule_tests {
+    use super::*;
+
+    fn encoded(rule: HighlightRule) -> Vec<u8> {
+        let mut out = Encoder(Vec::new());
+        encode_highlight_rule(&mut out, rule);
+        out.0
+    }
+
+    #[test]
+    fn the_default_rule_adds_no_bytes_and_the_other_rule_adds_a_tag() {
+        assert_eq!(encoded(HighlightRule::KeepColor), [] as [u8; 0]);
+        assert_eq!(encoded(HighlightRule::Whiten), b"HR\0");
     }
 }

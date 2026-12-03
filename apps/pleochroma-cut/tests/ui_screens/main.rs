@@ -74,11 +74,13 @@ mod config;
 mod design_shots;
 mod dialog_shots;
 mod editor_shots;
+mod explore_shots;
 mod job_shots;
 mod kit;
 mod library_shots;
 mod manual_shots;
 mod nav;
+mod paths_real;
 mod physics_shots;
 mod ri_shots;
 #[path = "../ui_harness/support/mod.rs"]
@@ -109,7 +111,7 @@ type SharedApp = Rc<RefCell<HarnessApp>>;
 type ShotFn = fn(&mut Sc<'_, '_>) -> Result<Shot, String>;
 
 /// Every shot, in the order it is taken: the file stem and the function that makes it.
-const SHOTS: [(&str, ShotFn); 111] = [
+const SHOTS: [(&str, ShotFn); 131] = [
     ("main", library_shots::main_window),
     ("solid_rendering", library_shots::solid_rendering),
     ("cutting_instructions", library_shots::cutting_instructions),
@@ -293,6 +295,38 @@ const SHOTS: [(&str, ShotFn); 111] = [
     ),
     ("preferences_figures", ri_shots::preferences_figures),
     ("preferences_figures_640", ri_shots::preferences_figures_640),
+    ("paths_1_idle", explore_shots::paths_1_idle),
+    ("paths_1_idle_640", explore_shots::paths_1_idle_640),
+    ("paths_2_sensed", explore_shots::paths_2_sensed),
+    ("paths_2_sensed_640", explore_shots::paths_2_sensed_640),
+    ("paths_3_gallery", explore_shots::paths_3_gallery),
+    ("paths_3_gallery_640", explore_shots::paths_3_gallery_640),
+    ("paths_4_detail", explore_shots::paths_4_detail),
+    ("paths_4_detail_640", explore_shots::paths_4_detail_640),
+    ("paths_5_simple", explore_shots::paths_5_simple),
+    ("paths_5_simple_640", explore_shots::paths_5_simple_640),
+    ("paths_6_popout", explore_shots::paths_6_popout),
+    ("paths_6_popout_640", explore_shots::paths_6_popout_640),
+    ("paths_7_live_layers", explore_shots::paths_7_live_layers),
+    (
+        "paths_7_live_layers_640",
+        explore_shots::paths_7_live_layers_640,
+    ),
+    (
+        "paths_8_manual_commands",
+        explore_shots::paths_8_manual_commands,
+    ),
+    (
+        "paths_8_manual_commands_640",
+        explore_shots::paths_8_manual_commands_640,
+    ),
+    ("paths_9_preview_bar", explore_shots::paths_9_preview_bar),
+    (
+        "paths_9_preview_bar_640",
+        explore_shots::paths_9_preview_bar_640,
+    ),
+    ("optimize_lively", explore_shots::optimize_lively),
+    ("optimize_lively_640", explore_shots::optimize_lively_640),
 ];
 
 fn main() -> ExitCode {

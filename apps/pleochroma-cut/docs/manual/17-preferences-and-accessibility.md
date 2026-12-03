@@ -66,7 +66,7 @@ where it is described):
 - **Tier table and Tier tab** (Chapters 3 and 4): the Adopt, Pin,
   Complete Orbit and Detach / Reattach items of a row's "..." menu; Adopt All; Steps and Mirror; the
   table filter; the imported-meet line; and "Exact Scale Value" in the Meets list
-  (it is shown when the tier already uses it). The Optimize tab's advanced controls
+  (it is shown when the tier already uses it; "Center Point" shows in both interfaces). The Optimize tab's advanced controls
   are hidden too. In History and Variants, the per-row save-as-variant icon and
   "Compare Text" are hidden. The figures card of the picture (Chapter 5) reads FACE-UP and shows the figures
   alone in Simple; in Advanced it reads VS BASELINE and adds the changes and Keep as Trial. The Optimize

@@ -107,6 +107,8 @@ mod baseline;
 // matches no preset -- see that module's own doc comment.
 mod body_color_combo;
 mod callbacks;
+// The live "Center" card: the figures of the center region -- see that module's own doc comment.
+mod center_figures;
 // The visual before/after compare window (Retarget, Optimize, Snapshot) -- see
 // that module's own doc comment.
 mod compare;
@@ -124,6 +126,13 @@ pub fn harness_design_from_record(
 ) -> Result<pleochroma_cut_core::Design, String> {
     loading::design_from_full_record(full).map(|loaded| loaded.design)
 }
+/// The lesson with the id `id` as the app runs it, a generated one included
+/// (`guide::harness_guide`), for the UI harness's recordings; not part of the app.
+#[cfg(feature = "ui-harness")]
+#[must_use]
+pub fn harness_running_guide(id: &str) -> Option<pleochroma_editor::guide::Guide> {
+    guide::harness_guide(id)
+}
 mod cut_sheet;
 // Cutting mode: the cutting instructions one step per page, with done marks kept in the
 // library -- see that module's own doc comment.
@@ -135,6 +144,8 @@ mod design_settings_model;
 // The finished stone for the exports, which must not follow the Cut slider -- see that
 // module's own doc comment.
 mod finished_stone;
+// Design Paths: the run, the cards and the pop-out window -- see that module's own doc comment.
+mod explore;
 // The coalesce-at-the-source UI intent queue: `setup_tier_cutoff_callback`
 // (below) and `callbacks::tier_actions::setup_nudge_angle_callback`/
 // `callbacks::retarget_actions::setup_retarget_proposal_changed_callback` each
@@ -239,6 +250,14 @@ pub(in crate::gui) fn release_window_state() {
     tune_panel::release_window_state();
     native_io::release_window_state();
     ri_range::release_window_state();
+    explore::release_window_state();
+}
+
+/// Opens the Paths view of the Optimize tab, for the command palette's "Explore Paths".
+///
+/// The folder `explore` is private to the editor, so the palette reaches it through this.
+pub(in crate::gui) fn open_paths(ui: &MainWindow) {
+    explore::open_paths_from_checks(ui);
 }
 
 /// Names the editor holders that are still set. See `gui::window_release::live_holders`.
@@ -333,6 +352,13 @@ fn setup_inline_tier_callbacks(
     );
     callbacks::setup_nudge_angle_callback(ui, state, render_ctx, preview_state, solid_last_solved);
     callbacks::setup_duplicate_tier_callback(
+        ui,
+        state,
+        render_ctx,
+        preview_state,
+        solid_last_solved,
+    );
+    callbacks::setup_explore_command_callbacks(
         ui,
         state,
         render_ctx,
@@ -612,6 +638,8 @@ fn setup_editor_tertiary_callbacks(
     baseline::setup_baseline(ui, state, render_ctx);
     // The History tab's Trials view: its callbacks and the timer that watches the history.
     trials::setup_trials(ui, state, render_ctx, preview_state, solid_last_solved);
+    // Design Paths: the Paths view's and the gallery's callbacks, and the panel's timer.
+    explore::setup_explore(ui, state, render_ctx, preview_state, solid_last_solved);
     // The Optimize tab's Tune view: its callbacks and the timer that drives its mini sweep.
     tune_panel::setup_tune(ui, state, render_ctx, preview_state, solid_last_solved);
     // The visual compare window's entry points (Retarget/Optimize "Compare…",

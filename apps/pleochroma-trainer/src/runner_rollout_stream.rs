@@ -876,7 +876,12 @@ pub(super) fn collect(
         .warnings
         .extend(warnings.into_iter().flat_map(|(_, _, warnings)| warnings));
     // The phase counts passes: a slot with the full quota continues its labelling stride in the
-    // next rollout, and a resumed run labels exactly as an uninterrupted one.
+    // next rollout, and a resumed run labels exactly as an uninterrupted one (the saved phase
+    // resumes the stride). After a GUI-paused rollout, slots that completed fewer steps than
+    // the maximum get a pass-jump that is not a multiple of their label period, so their
+    // per-slot phase offset shifts for the rest of the run; the label cadence and the
+    // per-rollout spread are preserved (the period is taken modulo `every`), only the phase
+    // placement of the affected slots moves.
     let phase_advances = records
         .iter()
         .map(|record| record.local_step + 1)
