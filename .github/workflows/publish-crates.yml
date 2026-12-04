@@ -52,6 +52,9 @@ jobs:
     timeout-minutes: 300
     env:
       DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+      # At most two Cargo jobs for every cargo command of this job, and for any cargo a build
+      # script starts; `cargo publish` also passes `--jobs 2`.
+      CARGO_BUILD_JOBS: '2'
       SLINT_NO_QT: '1'
       RUSTC_WRAPPER: ''
       RUSTC_WORKSPACE_WRAPPER: ''
