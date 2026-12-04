@@ -10,7 +10,7 @@ name: Publish Crates
 # The list is read from the manifests on each run, so a new member needs no change here.
 #
 # One `cargo publish` takes them all: Cargo packages and builds every package first (the
-# "verify" step, with two jobs, which the hosted runners' memory has room for), then uploads
+# "verify" step, with one job, to stay well inside the hosted runner's memory), then uploads
 # them in dependency order and waits for each to appear in the crates.io index before the
 # packages that need it. A package whose version is on crates.io already is skipped, so a run
 # that stopped half way (a rate limit, a network error) is finished by starting this workflow
@@ -52,9 +52,9 @@ jobs:
     timeout-minutes: 300
     env:
       DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
-      # At most two Cargo jobs for every cargo command of this job, and for any cargo a build
-      # script starts; `cargo publish` also passes `--jobs 2`.
-      CARGO_BUILD_JOBS: '2'
+      # One Cargo job for every cargo command of this job, and for any cargo a build script
+      # starts; `cargo publish` also passes `--jobs 1`.
+      CARGO_BUILD_JOBS: '1'
       SLINT_NO_QT: '1'
       RUSTC_WRAPPER: ''
       RUSTC_WORKSPACE_WRAPPER: ''
@@ -202,7 +202,7 @@ jobs:
               print("Nothing to publish: every package of this release is on crates.io.")
           PY
 
-      - name: Publish (cargo publish, two jobs)
+      - name: Publish (cargo publish, one job)
         if: steps.pick.outputs.packages != ''
         env:
           PACKAGES: ${{ steps.pick.outputs.packages }}
@@ -211,5 +211,5 @@ jobs:
           args=()
           for package in $PACKAGES; do args+=(--package "$package"); done
           if [ -n "$DRY_RUN" ]; then args+=(--dry-run); fi
-          cargo publish --jobs 2 "${args[@]}"
+          cargo publish --jobs 1 "${args[@]}"
           df -h /
