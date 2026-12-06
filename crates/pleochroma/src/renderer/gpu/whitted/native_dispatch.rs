@@ -243,14 +243,9 @@ impl Pending {
             .get_mapped_range()
             .map_err(|error| WhittedGpuError::DeviceLost(error.to_string()))?;
         let floats: &[f32] = bytemuck::cast_slice(&data);
+        super::check_finite(floats)?;
         for xyz in floats.as_chunks::<3>().0 {
-            let value = Vec3::new(xyz[0], xyz[1], xyz[2]);
-            if !value.is_finite() {
-                return Err(WhittedGpuError::NonFinite(
-                    "Ray-Traced GPU returned non-finite output".into(),
-                ));
-            }
-            result.push(value);
+            result.push(Vec3::new(xyz[0], xyz[1], xyz[2]));
         }
         Ok(())
     }

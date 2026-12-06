@@ -16,7 +16,7 @@ use crate::{
 use pleochroma::render_setup::inclusion_scale;
 use pleochroma_web_core::{
     guide_events::changed_effects,
-    settings::{RenderSettings, render_material_is_biaxial},
+    settings::{RenderSettings, render_material_biaxial_text, render_material_is_biaxial},
 };
 use slint::ComponentHandle;
 
@@ -30,6 +30,14 @@ pub(super) fn push_panel(ui: &AppWindow, app: &WebApp) {
         app.design.as_ref().map(|design| &design.session.design),
         &app.custom_materials,
     ));
+    model.set_c_axis_biaxial_text(
+        render_material_biaxial_text(
+            settings,
+            app.design.as_ref().map(|design| &design.session.design),
+            &app.custom_materials,
+        )
+        .into(),
+    );
     model.set_exposure(settings.exposure);
     model.set_light_yaw_deg(settings.light_yaw_deg);
     model.set_light_pitch_deg(settings.light_pitch_deg);

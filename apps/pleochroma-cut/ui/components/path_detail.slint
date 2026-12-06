@@ -1,11 +1,11 @@
 import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
-import { PathsModel, PathsFigureRow, PathsFigureGroup, PathsRegionBar, PathsRegionSplit, PathsSheetRow } from "../models/paths.slint";
+import { PathsModel, PathsFigureRow, PathsFigureGroup, PathsRegionBar, PathsRegionSplit, PathsSheetRow, PathsStepRow } from "../models/paths.slint";
 import { WrapNote } from "editor_inspector/wrap_note.slint";
 import { ColumnHead } from "editor_inspector/candidate_row.slint";
 import { R3Link } from "kit/r3c.slint";
 import { KitIcon, KitIcons, KitBadge } from "kit/kit.slint";
-import { BadgeFlow, CardPicture, PathActions } from "path_card.slint";
+import { BadgeFlow, CardPicture, PathActions, PathChip } from "path_card.slint";
 import { PatternMapPair } from "pattern_map_pair.slint";
 
 // A three-part region bar: bright (the app's brilliance color), the viewer's reflection (the violet
@@ -220,6 +220,63 @@ component StepButton inherits Rectangle {
     }
 }
 
+// One step of a path of several steps: its number, its move, the chips of what it changed, and
+// "Apply up to Here" (the last step is the path itself and has none).
+component StepRow inherits Rectangle {
+    in property <PathsStepRow> s;
+    in property <string> path_title;
+    callback apply_here();
+
+    height: 46px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: "Step " + root.s.number + ": " + root.s.phrase;
+    HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            alignment: start;
+            Rectangle {
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                background: Theme.bg-elevated;
+                border-width: 1px;
+                border-color: Theme.border-medium;
+                Text { text: root.s.number; font-size: 10px; font-weight: 700; color: Theme.text-secondary; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: 8px;
+                height: 18px;
+                Text { horizontal-stretch: 1; min-width: 0px; text: root.s.phrase; font-size: 11px; font-weight: 600; color: Theme.text-primary; vertical-alignment: center; overflow: elide; }
+                if !root.s.last: VerticalLayout {
+                    alignment: center;
+                    // The id lets the UI harness count the link: its reader label names the path.
+                    apply_up_to_here := R3Link {
+                        text: "Apply up to Here";
+                        reader_label: "Apply " + root.path_title + " up to step " + root.s.number;
+                        hint: "Applies the design after this step as one undo step.";
+                        clicked => { root.apply_here(); }
+                    }
+                }
+                if root.s.last: Text { text: "This path"; font-size: 11px; color: Theme.text-muted; vertical-alignment: center; }
+            }
+            HorizontalLayout {
+                spacing: 5px;
+                alignment: start;
+                for c in root.s.chips: VerticalLayout {
+                    horizontal-stretch: 0;
+                    alignment: center;
+                    PathChip { chip: c; }
+                }
+            }
+        }
+    }
+}
+
 // The detail page of one path (blueprint 6.4, Advanced): "More" on a card replaces the grid with
 // this page inside the gallery. It shows `PathsModel.selected`.
 //
@@ -396,6 +453,19 @@ export component PathDetail inherits Rectangle {
                                 alt_caption: PathsModel.hover_label;
                                 tag: PathsModel.card_pictures[root.index].tag;
                             }
+                        }
+                    }
+
+                    // 0. Steps, for a path of several steps.
+                    if PathsModel.detail_steps.length > 1: SectionHead { label: "STEPS"; open <=> PathsModel.detail_steps_open; }
+                    if PathsModel.detail_steps.length > 1 && PathsModel.detail_steps_open: VerticalLayout {
+                        spacing: 2px;
+                        WrapNote { text: "Each step is a design you can cut. A step may look worse before a later one makes up for it."; font_size: 10px; }
+                        Rectangle { height: 2px; }
+                        for s in PathsModel.detail_steps: StepRow {
+                            s: s;
+                            path_title: root.title;
+                            apply_here => { PathsModel.apply_step(root.index, s.number); }
                         }
                     }
 

@@ -43,10 +43,11 @@ use std::{
     thread,
 };
 
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 
 use super::{
     frame::PathCacheFrame,
+    key::CacheKey,
     layout::{TileCache, tile_rect},
     record::COMB_LEN,
     shade::{PositionRef, Shader},
@@ -75,6 +76,10 @@ pub enum ReshadeError {
     Cancelled,
     /// The cache was built for another frame size than the scene's.
     SizeMismatch,
+    /// The cache was built for another stone, material, camera or setting than the scene's.
+    ///
+    /// Lighting and exposure are not part of the key, so a relit scene still passes.
+    SceneMismatch,
 }
 
 impl fmt::Display for ReshadeError {
@@ -82,6 +87,7 @@ impl fmt::Display for ReshadeError {
         f.write_str(match self {
             Self::Cancelled => "the re-shade was cancelled",
             Self::SizeMismatch => "the path cache was built for another frame size",
+            Self::SceneMismatch => "the path cache was built for another scene",
         })
     }
 }
@@ -208,7 +214,9 @@ fn shade_row(
 ///
 /// # Errors
 ///
-/// [`ReshadeError::SizeMismatch`] when `frame` was built for another size than `scene`'s, and
+/// [`ReshadeError::SizeMismatch`] when `frame` was built for another size than `scene`'s,
+/// [`ReshadeError::SceneMismatch`] when the cache key of `scene` (stone, material, camera and
+/// settings; not the lighting) differs from the one `frame` was built for, and
 /// [`ReshadeError::Cancelled`] when `cancel` was raised (checked once per row).
 pub fn reshade(
     frame: &PathCacheFrame<'_, '_>,
@@ -218,6 +226,9 @@ pub fn reshade(
 ) -> Result<Reshaded, ReshadeError> {
     if !frame.matches(scene.width, scene.height) {
         return Err(ReshadeError::SizeMismatch);
+    }
+    if CacheKey::from_scene(scene, Mat4::IDENTITY, frame.settings()) != frame.fingerprint() {
+        return Err(ReshadeError::SceneMismatch);
     }
     let (width, height) = (scene.width as usize, scene.height as usize);
     if width == 0 || height == 0 {

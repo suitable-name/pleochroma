@@ -157,26 +157,74 @@ mod tests {
                 x + 0.777,
                 0.0,
             ];
-            let got = exp_f32x8(lanes);
-            let scalar = exp_f32x8_scalar(lanes);
-            for lane in 0..8 {
-                assert_eq!(
-                    got[lane].to_bits(),
-                    scalar[lane].to_bits(),
-                    "lane {lane} at x={x}"
-                );
-                let reference = f64::from(lanes[lane]).exp();
-                if reference > 1e-30 {
-                    let rel = (f64::from(got[lane]) - reference).abs() / reference;
-                    worst_rel = worst_rel.max(rel);
-                }
-            }
+            check_lanes(lanes, &mut worst_rel);
             step += 1;
         }
+        // The upper range [10, EXP_HI], up to the clamp edge (lanes kept at or below it, so
+        // the f64 reference sees the same input), plus lanes at exactly `EXP_HI`/`EXP_LO`.
+        let mut x = 10.0f32;
+        loop {
+            if x >= EXP_HI {
+                break;
+            }
+            let lanes = [
+                x,
+                (x + 0.111).min(EXP_HI),
+                (x + 0.222).min(EXP_HI),
+                (x + 0.333).min(EXP_HI),
+                (x + 0.444).min(EXP_HI),
+                (x + 0.555).min(EXP_HI),
+                (x + 0.777).min(EXP_HI),
+                EXP_HI,
+            ];
+            check_lanes(lanes, &mut worst_rel);
+            x += 0.37;
+        }
+        check_lanes(
+            [EXP_HI, EXP_LO, EXP_HI, EXP_LO, 88.0, -87.0, 0.0, 1.0],
+            &mut worst_rel,
+        );
         assert!(
             worst_rel < 5e-7,
             "exp8 worst relative error {worst_rel} exceeds 5e-7"
         );
+    }
+
+    /// Asserts bit identity of the dispatch, the scalar lane and (on x86_64 with AVX2+FMA) the
+    /// AVX2 body called directly, and folds the relative error against `f64::exp` into `worst`.
+    fn check_lanes(lanes: [f32; 8], worst: &mut f64) {
+        let got = exp_f32x8(lanes);
+        let scalar = exp_f32x8_scalar(lanes);
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: guarded by runtime detection above.
+                let direct = unsafe { exp_f32x8_avx2(lanes) };
+                for lane in 0..8 {
+                    assert_eq!(
+                        direct[lane].to_bits(),
+                        scalar[lane].to_bits(),
+                        "avx2 body, lane {lane}, input {}",
+                        lanes[lane]
+                    );
+                }
+            }
+        }
+        for lane in 0..8 {
+            assert_eq!(
+                got[lane].to_bits(),
+                scalar[lane].to_bits(),
+                "lane {lane}, input {}",
+                lanes[lane]
+            );
+            let reference = f64::from(lanes[lane]).exp();
+            if reference > 1e-30 {
+                let rel = (f64::from(got[lane]) - reference).abs() / reference;
+                *worst = worst.max(rel);
+            }
+        }
     }
 
     /// NaN and infinite inputs must give the same bits at every dispatch level:
@@ -203,6 +251,23 @@ mod tests {
                 "lane {lane}, input {}",
                 lanes[lane]
             );
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: guarded by runtime detection above.
+                let direct = unsafe { exp_f32x8_avx2(lanes) };
+                for lane in 0..8 {
+                    assert_eq!(
+                        direct[lane].to_bits(),
+                        scalar[lane].to_bits(),
+                        "avx2 body, lane {lane}, input {}",
+                        lanes[lane]
+                    );
+                }
+            }
         }
         let high = exp_lane(EXP_HI).to_bits();
         let low = exp_lane(EXP_LO).to_bits();

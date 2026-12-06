@@ -25,13 +25,13 @@ impl GemMaterial {
         vec![
             // Aquamarine (Beryl, Be3Al2(SiO3)6:Fe2+). Beryl's dispersion is set by the host
             // lattice, so it keeps Emerald's Cauchy `b` and retargets only the constant `a`:
-            // a = 1.577 - 0.004273/0.5893^2 = 1.564698 gives n_d 1.577.
+            // a = 1.577 - 0.004273/0.5893^2 = 1.564696 gives n_d 1.577.
             Self {
                 name: "Aquamarine".to_string(),
                 crystal_system: CrystalSystem::Hexagonal,
                 optical_character: OpticalCharacter::UniaxialNegative,
                 dispersion: DispersionModel::Cauchy {
-                    a: 1.564_698,
+                    a: 1.564_696,
                     b: 0.004_273,
                     c: 0.0,
                 },
@@ -101,7 +101,7 @@ impl GemMaterial {
                 crystal_system: CrystalSystem::Hexagonal,
                 optical_character: OpticalCharacter::UniaxialNegative,
                 dispersion: DispersionModel::Cauchy {
-                    a: 1.564_698,
+                    a: 1.564_696,
                     b: 0.004_273,
                     c: 0.0,
                 },

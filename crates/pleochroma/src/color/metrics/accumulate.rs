@@ -167,7 +167,8 @@ pub(super) fn finish_metrics(
         extinction_pct,
         doubling_arcmin: acc.doubling.arcmin(),
         aset: Some(acc.aset.finish(n_total)),
-        measured: true,
+        // `total_rays` counts hits of the stone: a pose that hit nothing measured nothing.
+        measured: acc.total_rays > 0,
         fire_and_scintillation_measured: wanted.fire_and_scintillation,
     }
 }
@@ -206,4 +207,27 @@ fn fire_and_scintillation(
         );
     }
     (fire_index, scintillation_pct)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pose that hit nothing (no ray counted) measured nothing, whichever metrics were asked.
+    #[test]
+    fn accumulators_without_a_hit_are_not_measured() {
+        for wanted in [MetricsWanted::ALL, MetricsWanted::CONSUMED_ONLY] {
+            let metrics = finish_metrics(&MetricsAccumulators::default(), None, wanted);
+            assert!(!metrics.measured);
+            assert_eq!(
+                metrics.fire_and_scintillation_measured,
+                wanted.fire_and_scintillation
+            );
+        }
+        let hit = MetricsAccumulators {
+            total_rays: 1,
+            ..MetricsAccumulators::default()
+        };
+        assert!(finish_metrics(&hit, None, MetricsWanted::CONSUMED_ONLY).measured);
+    }
 }

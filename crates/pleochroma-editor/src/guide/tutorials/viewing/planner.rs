@@ -336,7 +336,7 @@ fn open_in_editor() -> Guide {
         )
         .actions([
             "The preform is the sawn piece the stone comes from: the stone's box plus the kerf and the allowances, clipped by the rough's outline. It may have any number of flat sides, and the number fields show its bounding box.",
-            "Girdle Diameter is set to the stone's real width, and the piece follows the orientation you chose in the plan.",
+            "Girdle Width is set to the stone's real width, and the piece follows the orientation you chose in the plan.",
             "Press Undo once to take the piece and the width back. Apply Preform replaces the piece with a Block or a Cylinder, and Undo brings the piece back.",
             "A plan that carries a rough color sets the color material in the same edit; the Rough Color lessons cover that.",
         ])

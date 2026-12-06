@@ -157,6 +157,8 @@ impl TrayShadowMap {
     /// tests, its only callers; the checks on its storage and geometry are debug assertions, so a
     /// render thread never panics in release. The precompute declines nonfinite data before it
     /// calls this.
+    ///
+    /// `key` must identify the content; tests must not reuse a key for different factors.
     #[cfg(any(test, feature = "stone-shadow"))]
     #[must_use]
     pub(crate) fn from_parts(

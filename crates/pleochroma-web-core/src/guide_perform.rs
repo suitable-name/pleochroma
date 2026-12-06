@@ -249,7 +249,7 @@ pub enum Atom {
     },
     /// Apply Material with this material picked.
     Material(String),
-    /// The Preform tab's Girdle Diameter and Apply Yield Inputs.
+    /// The Preform tab's Girdle Width and Apply Yield Inputs.
     Yield {
         /// The girdle diameter in millimetres.
         girdle_diameter_mm: f64,

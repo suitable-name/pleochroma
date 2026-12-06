@@ -5,8 +5,8 @@
 
 use super::{
     engine::{
-        BatchContext, DesignAccum, LaneShared, LiveProgress, LocalGpu, Tally, build_items,
-        run_batch_lanes,
+        BatchContext, DesignAccum, LaneShared, LiveProgress, LocalGpu, PreviewPipeline, Tally,
+        build_items, pipeline_for, producer_count, run_batch_lanes,
     },
     import_choice::{remember_choice, show_saved_choice},
     offer_quality::OfferRecount,
@@ -255,23 +255,32 @@ pub fn spawn_preview_batch(
         // full parallelism, not all of it. Only actually spawned below when
         // `plan.run_local` -- `RemoteOnly` computes this but never uses it beyond
         // reporting `0` as `preview_batch_local_lane_total`.
-        let local_lane_total = if plan.run_local {
-            u32::try_from(local_lane_count()).expect("a local lane count fits u32")
-        } else {
+        // The Stream pipeline runs producer threads instead (`engine::producer_count`); the
+        // dialog's lane total then only says there is a local side.
+        let pipeline = pipeline_for(solid, ray_draft || engine.is_ray());
+        let local_lane_total = if !plan.run_local {
             0
+        } else if pipeline == PreviewPipeline::Stream {
+            u32::try_from(producer_count(
+                std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+            ))
+            .expect("a producer count fits u32")
+        } else {
+            u32::try_from(local_lane_count()).expect("a local lane count fits u32")
         };
         // One remote dispatcher per picture kept in flight on the remote -- see
         // `batch_queue::remote_lane_count`. `RemoteOnly` and `Both` both use all of
         // them; `LocalOnly` runs none.
         //
-        // Unless the user chose a lane count, a GPU worker gets fewer dispatchers
-        // (`effective_remote_batch_lanes`): each keeps two batches of pictures queued on
+        // Unless the user chose a lane count, a GPU worker gets one dispatcher
+        // (`effective_remote_batch_lanes`): its batch credits keep the worker's stream fed on
         // one connection. Whether the worker has a GPU is read from one handshake probe.
         let remote_lane_total = if plan.run_remote {
-            let remote_is_gpu = !settings.remote_batch_lanes_user_set
-                && remote_worker
-                    .as_ref()
-                    .is_some_and(super::remote_lane::remote_is_gpu);
+            // One handshake probe, only when the user left the lane count alone.
+            let remote_is_gpu = remote_worker
+                .as_ref()
+                .filter(|_| !settings.remote_batch_lanes_user_set)
+                .is_some_and(super::remote_lane::remote_is_gpu);
             u32::try_from(remote_lane_count(effective_remote_batch_lanes(
                 settings.remote_batch_lanes,
                 settings.remote_batch_lanes_user_set,
@@ -294,6 +303,7 @@ pub fn spawn_preview_batch(
             remote_lane_total,
             remote_batch_size: clamp_remote_preview_batch_size(settings.remote_preview_batch_size)
                 as usize,
+            pipeline,
             sit_out_toasted: AtomicBool::new(false),
             thumbnail_cache: &thumbnail_cache,
         };
@@ -388,6 +398,8 @@ fn start_batch(
         .set_preview_design_total(slint_len(entry_ids.len()));
     ui.global::<BatchModel>().set_preview_local_active(0);
     ui.global::<BatchModel>().set_preview_local_lane_total(0);
+    ui.global::<BatchModel>().set_preview_stream_mode(false);
+    ui.global::<BatchModel>().set_preview_gpu_busy_percent(0);
     ui.global::<BatchModel>()
         .set_preview_remote_title(String::new().into());
     ui.global::<BatchModel>().set_preview_remote_active(false);

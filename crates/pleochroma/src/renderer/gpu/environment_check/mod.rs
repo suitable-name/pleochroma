@@ -161,6 +161,22 @@ impl<Case: Clone> UlpAccumulator<Case> {
         }
     }
 
+    /// [`Self::record`] for a degenerate input (a zero or NaN direction): the is-finite flag of
+    /// each side is compared exactly (0 against 0 on agreement, else 0 against 1), because the
+    /// ULP distance of a NaN is the maximum; the values themselves are compared in ULPs only
+    /// where both sides are finite.
+    fn record_degenerate(&mut self, case: &Case, component: &'static str, cpu: f32, gpu: f32) {
+        let mismatch = if cpu.is_finite() == gpu.is_finite() {
+            0.0
+        } else {
+            1.0
+        };
+        self.record(case, "finite flag", 0.0, mismatch);
+        if cpu.is_finite() && gpu.is_finite() {
+            self.record(case, component, cpu, gpu);
+        }
+    }
+
     fn finish(self) -> UlpCheckResult<Case> {
         UlpCheckResult {
             label: self.label,
@@ -174,6 +190,32 @@ impl<Case: Clone> UlpAccumulator<Case> {
             argmax: self.argmax,
         }
     }
+}
+
+/// True for a direction the lookups must survive but never normalise: zero or non-finite.
+fn is_degenerate_direction(dir: Vec3) -> bool {
+    dir == Vec3::ZERO || !dir.is_finite()
+}
+
+/// The part of the tray-shadow WGSL that precedes `fn ts_environment(`.
+///
+/// The tray checks append their own `ts_environment` after it, so the production text must hold
+/// the anchor exactly once.
+///
+/// # Panics
+///
+/// Panics when the anchor `fn ts_environment(` moved or doubled in the production text.
+fn tray_lookup_prefix() -> &'static str {
+    use crate::renderer::gpu::frame::tray_shadow_source::TRAY_SHADOW_WGSL;
+    assert_eq!(
+        TRAY_SHADOW_WGSL.matches("fn ts_environment(").count(),
+        1,
+        "anchor `fn ts_environment(` moved or doubled"
+    );
+    TRAY_SHADOW_WGSL
+        .split_once("fn ts_environment(")
+        .expect("the anchor was counted above")
+        .0
 }
 
 /// Fibonacci-sphere direction sampling shared by [`studio_env::build_studio_env_cases`]

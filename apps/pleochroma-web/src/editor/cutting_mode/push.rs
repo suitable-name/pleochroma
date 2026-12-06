@@ -146,6 +146,11 @@ fn push_axis_picture(model: &CuttingModeModel<'_>, mode: &CuttingMode) {
             .as_ref()
             .map_or_else(SharedString::new, |p| p.axis.as_str().into()),
     );
+    model.set_axis_optic(
+        picture
+            .as_ref()
+            .map_or_else(SharedString::new, |p| p.optic.as_str().into()),
+    );
     model.set_axis_description(
         picture
             .as_ref()
@@ -187,5 +192,6 @@ pub fn clear_page(ui: &AppWindow) {
     model.set_axis_shown(false);
     model.set_axis_frame(SharedString::new());
     model.set_axis_path(SharedString::new());
+    model.set_axis_optic(SharedString::new());
     model.set_axis_description(SharedString::new());
 }

@@ -389,6 +389,23 @@ mod tests {
         assert!(map.bitwise_eq(&divided(&plain, [1.0, 0.5, 2.0])));
     }
 
+    /// `EXPOSURE` and `COLORCORR` together divide per channel by their product, and a product
+    /// that overflows is a decode error.
+    #[test]
+    fn exposure_and_colorcorr_multiply_per_channel() {
+        let plain_bytes = synthetic_hdr(32, 16);
+        let plain = environment_from_hdr_bytes(&plain_bytes, HdrLimits::DEFAULT).unwrap();
+        let bytes = with_header_lines(&plain_bytes, &["EXPOSURE=2.0", "COLORCORR=1.0 0.5 2.0"]);
+        let (map, info) = decode_with_info(&bytes);
+        assert_eq!(info.exposure, 2.0);
+        assert!(map.bitwise_eq(&divided(&plain, [2.0, 1.0, 4.0])));
+
+        let overflow =
+            with_header_lines(&plain_bytes, &["EXPOSURE=1e30", "COLORCORR=1e30 1e30 1e30"]);
+        let err = environment_from_hdr_bytes(&overflow, HdrLimits::DEFAULT).unwrap_err();
+        assert!(matches!(err, EnvMapError::Decode(_)), "{err:?}");
+    }
+
     /// Neutral header values leave the map bit-identical to the plain file's.
     #[test]
     fn exposure_one_is_the_identity() {

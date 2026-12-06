@@ -33,6 +33,9 @@ default = ["sqlite"]
 # (`local::preview_axis_of_bytes`, `local::extras_of_bytes`) are not gated. Every native
 # consumer keeps it on.
 sqlite = ["dep:rusqlite"]
+# `test_designs`: the published designs the workspace's tests use, read from the design library
+# instead of from files in the repository. For tests and examples only; no application turns it on.
+test-designs = ["sqlite"]
 
 [dev-dependencies]
 # Tests only: the typed color-recipe round trip (`db::sqlite::tests::materials`) stores a real

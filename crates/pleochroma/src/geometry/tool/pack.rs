@@ -179,6 +179,47 @@ mod tests {
     }
 
     #[test]
+    fn out_of_range_discriminants_stay_out_of_range_through_f32() {
+        for kind in [4_u32, 7, u32::MAX] {
+            let mut tool = ToolPrimitive::ball(Vec3::ZERO, 1.0);
+            tool.kind = kind;
+            let rec = pack_tool_record(&tool);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "the shader's `u32(...)` conversion of the packed float"
+            )]
+            let k = rec[0][0] as u32;
+            assert!(k > 3, "kind {kind} came back as {k}");
+        }
+        for sweep in [3_u32, (1 << 24) + 1] {
+            let mut tool = ToolPrimitive::ball(Vec3::ZERO, 1.0);
+            tool.sweep_kind = sweep;
+            let rec = pack_tool_record(&tool);
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "the shader's `u32(...)` conversion of the packed float"
+            )]
+            let s = rec[0][1] as u32;
+            assert!(s > 2, "sweep {sweep} came back as {s}");
+        }
+    }
+
+    #[test]
+    fn the_packed_length_matches_the_entry_count_for_a_tool_list() {
+        let planes = [plane(1), plane(2)];
+        let tools = [
+            ToolPrimitive::ball(Vec3::ZERO, 0.25),
+            ToolPrimitive::cylinder(Vec3::X, Vec3::Z, 0.5, 0.75),
+            ToolPrimitive::bicone(Vec3::Y, Vec3::Z, 0.45, 0.5),
+        ];
+        let packed = pack_planes_and_tools(&planes, &tools);
+        assert_eq!(packed.len(), planes.len() + TOOL_RECORD_VECS * tools.len());
+        assert_eq!(packed.len(), packed_entry_count(planes.len(), tools.len()));
+    }
+
+    #[test]
     fn a_record_is_five_sixteen_byte_entries() {
         assert_eq!(size_of::<GpuFacetPlane>() * TOOL_RECORD_VECS, 80);
         assert_eq!(size_of::<ToolPrimitive>(), 80);

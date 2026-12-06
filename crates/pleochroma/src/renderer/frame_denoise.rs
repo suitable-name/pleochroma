@@ -224,8 +224,8 @@ mod tests {
 
     /// FNV-1a 64 over `bytes`: a dependency-free fingerprint for the pin below.
     fn fnv1a64(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &b| {
-            (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        bytes.iter().fold(crate::fnv::FNV1A_OFFSET, |hash, &b| {
+            (hash ^ u64::from(b)).wrapping_mul(crate::fnv::FNV1A_PRIME)
         })
     }
 
@@ -400,6 +400,86 @@ mod tests {
             reused, allocated,
             "a cancelled frame cannot contaminate the next frame"
         );
+    }
+
+    /// A flag raised from another thread mid-call: every call either reports the cancel or
+    /// returns the uncancelled bytes, and the scratch carries nothing into the next frame.
+    #[test]
+    fn a_concurrent_cancel_never_returns_a_partial_frame_as_complete() {
+        const SIDE: u32 = 256;
+        let pixels = (SIDE * SIDE) as usize;
+        let accum: Vec<Vec3> = (0..pixels)
+            .map(|i| {
+                Vec3::new(
+                    ((i * 37) % 101) as f32 * 0.03,
+                    ((i * 53) % 97) as f32 * 0.02,
+                    ((i * 71) % 89) as f32 * 0.025,
+                )
+            })
+            .collect();
+        let depth: Vec<f32> = (0..pixels)
+            .map(|i| ((i % 64) as f32).mul_add(0.01, 1.0))
+            .collect();
+        let normal = vec![Vec3::Y; pixels];
+        let facet_id: Vec<i32> = (0..pixels)
+            .map(|i| i32::try_from((i / 16) % 8).expect("the facet fits i32"))
+            .collect();
+        let snapshot = FirstHitSnapshot {
+            width: SIDE,
+            height: SIDE,
+            current_sample_count: 3,
+            accum_buffer: &accum,
+            first_hit_depth: &depth,
+            first_hit_normal: &normal,
+            first_hit_facet_id: &facet_id,
+            first_hit_path_sig: &[],
+        };
+
+        let mut denoiser = AtrousDenoiser::new();
+        let (mut avg_color_buf, mut filtered_buf) = (Vec::new(), Vec::new());
+        let mut scratch = DenoiseScratch {
+            denoiser: &mut denoiser,
+            avg_color_buf: &mut avg_color_buf,
+            filtered_buf: &mut filtered_buf,
+        };
+        let reference = denoise_and_tonemap_frame(snapshot, &mut scratch);
+
+        let cancel = AtomicBool::new(false);
+        let mut rgba = vec![0_u8; pixels * 4];
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..20_000 {
+                    std::hint::spin_loop();
+                }
+                cancel.store(true, Ordering::Relaxed);
+            });
+            // Whether a call finishes before the flag rises is a race; both outcomes are valid.
+            for _ in 0..100 {
+                rgba.fill(0);
+                let finished = denoise_and_tonemap_frame_with_params_into_cancellable(
+                    snapshot,
+                    &mut scratch,
+                    &AtrousParams::default(),
+                    &mut rgba,
+                    &cancel,
+                );
+                if finished {
+                    assert_eq!(rgba, reference, "a finished call is the uncancelled frame");
+                } else {
+                    break;
+                }
+            }
+        });
+
+        let mut after = vec![0_u8; pixels * 4];
+        assert!(denoise_and_tonemap_frame_with_params_into_cancellable(
+            snapshot,
+            &mut scratch,
+            &AtrousParams::default(),
+            &mut after,
+            &AtomicBool::new(false),
+        ));
+        assert_eq!(after, reference, "the scratch survives a cancelled frame");
     }
 
     /// At a high sample count the À-Trous taper drops its color sigma below

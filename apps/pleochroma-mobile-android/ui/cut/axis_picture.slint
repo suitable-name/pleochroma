@@ -14,6 +14,8 @@ export component AxisPicture inherits Rectangle {
     in property <string> frame;
     // The crystal axis in both views.
     in property <string> axis;
+    // The two optic axes of a two-axis stone, as dashes; empty for a one-axis stone.
+    in property <string> optic;
 
     accessible-role: AccessibleRole.image;
     accessible-label: "Crystal Axis in the Stone";
@@ -49,5 +51,25 @@ export component AxisPicture inherits Rectangle {
         stroke: ModeColors.accent;
         stroke-width: 3px;
         fill: ModeColors.accent;
+    }
+    if root.optic != "": Path {
+        x: root.origin-x;
+        y: root.origin-y;
+        width: root.picture-width;
+        height: root.picture-height;
+        fit: fill;
+        viewbox-width: 380;
+        viewbox-height: 190;
+        commands: root.optic;
+        stroke: ModeColors.ink;
+        stroke-width: 1.5px;
+        fill: transparent;
+    }
+    if root.optic != "": Text {
+        x: root.origin-x + 4px;
+        y: root.origin-y + 2px;
+        text: "Dashed: Optic Axes";
+        font-size: 12px;
+        color: ModeColors.ink;
     }
 }

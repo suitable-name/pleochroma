@@ -56,6 +56,13 @@ impl EwPipelines {
         self.indirect_dispatch
     }
 
+    /// Makes the bounce rounds dispatch over every ray slot, as an adapter without indirect
+    /// dispatch does (tests only).
+    #[cfg(test)]
+    pub(super) const fn force_direct_dispatch(&mut self) {
+        self.indirect_dispatch = false;
+    }
+
     /// Ensures that the pipeline for `(kernel, class)` is compiled and returns a reference to it.
     ///
     /// A class carrying `material_class::OPTICS_TABLES` compiles the optics-table variant of the

@@ -1,9 +1,12 @@
 //! Immediate axis projection over the picture of a design the editor does not own, independent
 //! of tracing.
 
-use super::{Shared, crystal_axis_overlay::view_of};
+use super::{
+    Shared,
+    crystal_axis_overlay::{OPTIC_LENGTH_FRACTION, THIRD_LENGTH_FRACTION, view_of},
+};
 use crate::{
-    CrystalAxisModel, MainWindow, SolidPreviewModel, ViewportModel,
+    CrystalAxisModel, MainWindow, SilkLine, SolidPreviewModel, ViewportModel,
     bridge::render_thread::RenderContext,
     gui::{
         render::{crystal_axis_ui, pose_camera::solid_camera},
@@ -13,7 +16,7 @@ use crate::{
 use glam::Vec3;
 use pleochroma::optics::raytracer::{Camera, DEFAULT_FOV_DEG};
 use pleochroma_editor::manipulate::{ScreenSize, project};
-use slint::ComponentHandle;
+use slint::{ComponentHandle, ModelRc, VecModel};
 
 fn line(
     camera: &Camera,
@@ -50,6 +53,8 @@ pub(super) fn refresh(ui: &MainWindow, shared: &Shared) {
     let model = ui.global::<CrystalAxisModel>();
     model.set_live_overlay_visible(false);
     model.set_live_second_visible(false);
+    model.set_live_third_lines(ModelRc::default());
+    model.set_live_optic_lines(ModelRc::default());
     if !model.get_show_axis() {
         return;
     }
@@ -120,7 +125,41 @@ pub(super) fn refresh(ui: &MainWindow, shared: &Shared) {
         model.set_live_second_y1(to.1);
         model.set_live_second_visible(true);
     }
+    let (third, optic) = derived_lines(&camera, size, &axes, length, offset);
+    model.set_live_third_lines(ModelRc::new(VecModel::from(third)));
+    model.set_live_optic_lines(ModelRc::new(VecModel::from(optic)));
     model.set_live_overlay_visible(true);
+}
+
+/// The read-only lines of a biaxial stone over the picture: Y (beta), zero or one, and the optic
+/// axes, zero or two, each with its upper end at `(x1, y1)`.
+fn derived_lines(
+    camera: &Camera,
+    size: ScreenSize,
+    axes: &crystal_axis_ui::EffectiveAxes,
+    length: f32,
+    offset: (f32, f32),
+) -> (Vec<SilkLine>, Vec<SilkLine>) {
+    let as_line = |[from, to]: [(f32, f32); 2]| SilkLine {
+        x0: from.0,
+        y0: from.1,
+        x1: to.0,
+        y1: to.1,
+    };
+    let third = axes
+        .beta()
+        .and_then(|beta| line(camera, size, beta, length * THIRD_LENGTH_FRACTION, offset))
+        .map(as_line)
+        .into_iter()
+        .collect();
+    let optic = axes
+        .optic_axes()
+        .into_iter()
+        .flatten()
+        .filter_map(|dir| line(camera, size, dir, length * OPTIC_LENGTH_FRACTION, offset))
+        .map(as_line)
+        .collect();
+    (third, optic)
 }
 
 #[cfg(test)]

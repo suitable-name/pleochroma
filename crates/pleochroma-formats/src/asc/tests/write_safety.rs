@@ -8,7 +8,8 @@
 //! since there is no sane single-line sanitisation for those fields.
 
 use super::super::{
-    AscSchedule, AscWriteError, asc_safe_tier_name, is_asc_safe_tier_name, parse_asc, to_asc_string,
+    AscSchedule, AscTier, AscWriteError, asc_safe_tier_name, is_asc_safe_tier_name, parse_asc,
+    to_asc_string,
 };
 
 const HDR: &str = "GemCad 5.0\ng 96 0.0\ny 8 y\nI 1.54\n";
@@ -287,4 +288,144 @@ fn a_version_with_the_keyword_is_not_doubled() {
     let first_line = text.lines().next().unwrap_or_default();
     assert_eq!(first_line.trim_end(), "GemCad 5.0", "{text}");
     assert_eq!(parse_asc(&text).expect("must parse").gemcad_version, "5.0");
+
+    // The keyword is stripped in any letter case, but only as a whole word.
+    for version in ["GEMCAD 5.0", "gemcad\t5.0", "  gEmCaD   5.0  "] {
+        schedule.gemcad_version = version.to_string();
+        let text = to_asc_string(&schedule).expect("must write");
+        assert_eq!(
+            text.lines().next(),
+            Some("GemCad 5.0"),
+            "{version:?}: {text}"
+        );
+    }
+    schedule.gemcad_version = "GemCadX".to_string();
+    let text = to_asc_string(&schedule).expect("must write");
+    assert_eq!(text.lines().next(), Some("GemCad GemCadX"), "{text}");
+}
+
+/// A lone carriage return in the version is a line break too.
+#[test]
+fn a_version_with_a_carriage_return_is_rejected() {
+    let mut schedule = one_tier_schedule();
+    schedule.gemcad_version = "5.0\rx".to_string();
+    assert!(matches!(
+        to_asc_string(&schedule),
+        Err(AscWriteError::VersionContainsNewline { .. })
+    ));
+}
+
+/// Non-breaking and ideographic spaces are whitespace to `char::is_whitespace`, so a
+/// name holding one is sanitised like a plain space.
+#[test]
+fn asc_safe_tier_name_handles_unicode_spaces() {
+    assert_eq!(asc_safe_tier_name("A\u{a0}B"), "A_B");
+    assert_eq!(asc_safe_tier_name("A\u{3000}B"), "A_B");
+}
+
+/// A tier of the given angle, mast and name, with the single index 96.
+fn named_tier(angle_deg: f64, mast: f64, name: &str) -> AscTier {
+    AscTier {
+        angle_deg,
+        mast,
+        name: name.to_string(),
+        indices: vec![96.0],
+        index_names: Vec::new(),
+        notes: String::new(),
+    }
+}
+
+/// Two blank-named tables get distinct automatic labels.
+#[test]
+fn two_blank_named_tables_get_distinct_labels() {
+    let mut schedule = one_tier_schedule();
+    schedule.tiers = vec![named_tier(0.0, 0.5, " "), named_tier(0.0, 0.5, " ")];
+    let text = to_asc_string(&schedule).expect("blank names are not rejected");
+    assert!(
+        text.contains(" n Table\n") || text.contains(" n Table\r\n"),
+        "{text}"
+    );
+    assert!(text.contains(" n Table2"), "{text}");
+}
+
+/// Two names that sanitise to the same token are both written as that token: the
+/// collision is documented behavior, not an error.
+#[test]
+fn names_that_sanitise_alike_collide_on_purpose() {
+    let mut schedule = one_tier_schedule();
+    schedule.tiers = vec![
+        named_tier(41.0, 0.5, "Crown Main"),
+        named_tier(30.0, 0.4, "Crown_Main"),
+    ];
+    let text = to_asc_string(&schedule).expect("must write");
+    assert_eq!(text.matches(" n Crown_Main").count(), 2, "{text}");
+}
+
+/// A gear outside the reader's range cannot be written, and the limits themselves can.
+#[test]
+fn to_asc_string_refuses_a_gear_the_reader_would_refuse() {
+    for gear_teeth in [0, 721, -721] {
+        let mut schedule = one_tier_schedule();
+        schedule.gear_teeth = gear_teeth;
+        assert_eq!(
+            to_asc_string(&schedule),
+            Err(AscWriteError::GearTeethOutOfRange { gear_teeth })
+        );
+    }
+    for gear_teeth in [1, 720, -720] {
+        let mut schedule = one_tier_schedule();
+        schedule.gear_teeth = gear_teeth;
+        let text = to_asc_string(&schedule).expect("the limits are writable");
+        assert_eq!(parse_asc(&text).expect("must parse"), schedule);
+    }
+}
+
+/// A symmetry order outside the reader's range cannot be written.
+#[test]
+fn to_asc_string_refuses_a_symmetry_order_the_reader_would_refuse() {
+    for symmetry_order in [0, 721] {
+        let mut schedule = one_tier_schedule();
+        schedule.symmetry_order = symmetry_order;
+        assert_eq!(
+            to_asc_string(&schedule),
+            Err(AscWriteError::SymmetryOrderOutOfRange { symmetry_order })
+        );
+    }
+    for symmetry_order in [1, 720] {
+        let mut schedule = one_tier_schedule();
+        schedule.symmetry_order = symmetry_order;
+        let text = to_asc_string(&schedule).expect("the limits are writable");
+        assert_eq!(parse_asc(&text).expect("must parse"), schedule);
+    }
+}
+
+/// A refractive index of 1 or less cannot be written, and one just above 1 can.
+#[test]
+fn to_asc_string_refuses_a_refractive_index_the_reader_would_refuse() {
+    for refractive_index in [1.0, 0.0, -1.0] {
+        let mut schedule = one_tier_schedule();
+        schedule.refractive_index = refractive_index;
+        let err = to_asc_string(&schedule).expect_err("an index of 1 or less is refused");
+        assert!(
+            matches!(err, AscWriteError::RefractiveIndexOutOfRange { .. }),
+            "{err:?}"
+        );
+    }
+    let mut schedule = one_tier_schedule();
+    schedule.refractive_index = 1.000_000_1;
+    let text = to_asc_string(&schedule).expect("an index just above 1 is writable");
+    assert_eq!(parse_asc(&text).expect("must parse"), schedule);
+}
+
+/// The derived default has no gear, so it is not writable as is.
+#[test]
+fn the_default_schedule_is_not_writable() {
+    let schedule = AscSchedule {
+        tiers: one_tier_schedule().tiers,
+        ..AscSchedule::default()
+    };
+    assert_eq!(
+        to_asc_string(&schedule),
+        Err(AscWriteError::GearTeethOutOfRange { gear_teeth: 0 })
+    );
 }

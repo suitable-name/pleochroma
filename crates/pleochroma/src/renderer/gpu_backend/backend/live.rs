@@ -200,6 +200,20 @@ impl GpuBackend {
         sums: &mut LiveSums<'_>,
     ) -> GpuAccumulate {
         let mut cursor = ChunkCursor::default();
+        self.run_step_turns(mutex, "adaptive pass", |renderer| {
+            renderer.accumulate_live_turn(request, pass, sums, &mut cursor)
+        })
+    }
+
+    /// Runs `turn` once per fairness turn until it completes, is cancelled or declines: the turn
+    /// loop of `run_live_turns` around any step of the renderer. `what` names the pass in the
+    /// decline message.
+    pub(super) fn run_step_turns(
+        &self,
+        mutex: &Mutex<GpuFrameRenderer>,
+        what: &'static str,
+        mut turn: impl FnMut(&mut GpuFrameRenderer) -> Result<ChunkTurnOutcome, GpuFrameError>,
+    ) -> GpuAccumulate {
         loop {
             // FIFO admission across every caller sharing this backend, a ticket per turn.
             let ticket = self.turnstile.take_ticket();
@@ -214,7 +228,7 @@ impl GpuBackend {
             if let Some(limits) = self.configured_limits() {
                 renderer.set_chunk_budget_bytes(limits.chunk_budget_bytes);
             }
-            let outcome = renderer.accumulate_live_turn(request, pass, sums, &mut cursor);
+            let outcome = turn(&mut renderer);
             drop(renderer);
 
             match outcome {
@@ -231,9 +245,7 @@ impl GpuBackend {
                     return GpuAccumulate::Declined;
                 }
                 Err(error) => {
-                    tracing::debug!(
-                        "GPU declined this adaptive pass, using the CPU tracer: {error}"
-                    );
+                    tracing::debug!("GPU declined this {what}, using the CPU tracer: {error}");
                     return GpuAccumulate::Declined;
                 }
             }

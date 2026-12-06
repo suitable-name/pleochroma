@@ -167,6 +167,41 @@ mod tests {
         );
     }
 
+    /// The first upward direction (scanned by height and by azimuth in 15 degree steps) that sees
+    /// no light of `light` and lies outside the head-shadow cone of an observer along +Z.
+    fn unlit_upward_exit(light: &AttributionLighting<'_>) -> Option<Vec3> {
+        for y in [0.5_f32, 0.7, 0.9] {
+            let radius = y.mul_add(-y, 1.0).sqrt();
+            for step in 0..24 {
+                let azimuth = (step as f32 * 15.0).to_radians();
+                let dir = Vec3::new(radius * azimuth.cos(), y, radius * azimuth.sin());
+                if !light.0.is_illuminated(dir) && dir.dot(Vec3::Z) <= light.0.head_shadow_cos() {
+                    return Some(dir);
+                }
+            }
+        }
+        None
+    }
+
+    /// An upward exit that looks at no light, outside the head-shadow cone, is extinct for
+    /// insufficient illumination: under a pinpoint studio rig (`DarkSpotlight`) and under
+    /// `Daylight`, where it points away from the key.
+    #[test]
+    fn an_unlit_upward_exit_is_extinct_for_insufficient_illumination() {
+        for preset in [LightingPreset::DarkSpotlight, LightingPreset::Daylight] {
+            let light = AttributionLighting::new(preset.studio(1.0, 0.85, 0.95));
+            let dir = unlit_upward_exit(&light)
+                .unwrap_or_else(|| panic!("{preset:?}: some upward direction is unlit"));
+            assert_eq!(
+                classify_path(&exiting(Vec3::Y, dir), Vec3::Z, &light),
+                Some(SpectralClass::Extinct(
+                    ExtinctionReason::InsufficientIllumination
+                )),
+                "{preset:?}: {dir:?}"
+            );
+        }
+    }
+
     #[test]
     fn paths_that_never_exit_are_labelled_by_how_they_stopped() {
         let light = lighting();

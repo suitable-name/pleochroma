@@ -74,6 +74,21 @@ fn transmission(bands: &[AbsorptionBand], lambda_nm: f32) -> f64 {
     (-alpha(bands, lambda_nm)).exp()
 }
 
+/// A zero path transmits everything: every colored material's swatch at path 0 is the same
+/// colorless white, whatever its bands, and every ray agrees with the unpolarised color.
+#[test]
+fn a_swatch_at_path_zero_is_colorless() {
+    let reference = swatch(SAPPHIRE, 0.0);
+    for name in [RUBY, PERIDOT, TANZANITE, EMERALD, SPESSARTINE] {
+        let colors = swatch(name, 0.0);
+        assert_eq!(colors.unpolarised, reference.unpolarised, "{name}");
+        assert_eq!(colors.o_ray, colors.unpolarised, "{name}: o ray");
+        assert_eq!(colors.e_ray, colors.unpolarised, "{name}: e ray");
+        let [l, c, _] = lch(&colors.unpolarised);
+        assert!(l >= 99.0 && c <= 1.0, "{name}: L* {l:.2} C* {c:.2}");
+    }
+}
+
 /// Peridot at 0.6 of the San Carlos crystal's strength, to match the dealer photos' saturation.
 #[test]
 fn peridot_swatch_is_yellow_green() {
@@ -293,6 +308,26 @@ fn refitted_entries_use_energy_bands_and_kept_entries_do_not() {
     }
 }
 
+/// The structural-color hosts use `AbsorptionBand::new`, so every band is a wavelength Gaussian.
+#[test]
+fn structural_color_hosts_use_wavelength_bands() {
+    for name in [
+        "Labradorite",
+        "Precious Opal (White)",
+        "Precious Opal (Black)",
+    ] {
+        let t = material(name).absorption;
+        assert!(
+            t.o_ray
+                .iter()
+                .chain(&t.e_ray)
+                .chain(t.beta_ray.iter().flatten())
+                .all(|b| b.shape == BandShape::GaussianWavelength),
+            "{name} must carry wavelength-domain bands"
+        );
+    }
+}
+
 /// Benitoite is cut with its c axis in the table: its blue is the e-ray, so a c axis along the
 /// table normal would show face-up only the nearly colorless o-ray.
 #[test]
@@ -504,7 +539,7 @@ fn tourmaline_iron_band_is_not_dichroic_but_the_blue_edge_is() {
     );
     // The measured GRR 1935 green crystal at 0.34 x over every band, the UV edge included (the
     // 2026-10-27 default; the dealer-photo mix of 2026-11-03 is reverted): a light bluish green,
-    // swatch L* 91.4 C* 20.4 h 148.1.
+    // swatch at fit time L* 91.4 C* 20.4 h 148.1; the test holds the windows below.
     let colors = swatch(TOURMALINE, 1.0);
     let [l, c, h] = lch(&colors.unpolarised);
     assert!((140.0..=156.0).contains(&h), "Tourmaline hue {h:.1}");

@@ -126,7 +126,12 @@ fn normal_weight_unit(a_n: Vec3, b_n: Vec3, power: f32) -> f32 {
 /// `exp(-0.0)` is exactly `1.0`, so the result is unchanged.
 #[inline]
 fn depth_weight(a: f32, b: f32, neg_inv_sigma_depth: f32) -> f32 {
-    let gap = (sanitize(a) - sanitize(b)).abs();
+    // A non-finite depth carries no information on one side: a neutral weight, like a missing
+    // normal in `normal_weight_unit`, not the weight of a gap to depth 0.
+    if !(a.is_finite() && b.is_finite()) {
+        return 1.0;
+    }
+    let gap = (a - b).abs();
     if gap == 0.0 {
         1.0
     } else {

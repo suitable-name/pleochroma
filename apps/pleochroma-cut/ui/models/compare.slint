@@ -76,7 +76,8 @@ export global CompareModel {
     in property <float> tilt_progress: 0.0;
     // The tilt averages are in the table.
     in property <bool> tilt_done: false;
-    // Starts / cancels the tilt average (a few seconds of work on a worker thread).
+    // Starts again / cancels the tilt average (a few seconds of work on a worker thread). Rust
+    // starts the first run by itself as soon as the strip is shown.
     callback tilt_requested();
     callback tilt_cancelled();
 
@@ -88,7 +89,8 @@ export global CompareModel {
     // row) stand: after Contrast, before the tilt rows.
     in property <int> pattern_first_row: 0;
     in property <int> pattern_row_count: 0;
-    // The line of the "Rate the Pattern" row, e.g. "Pattern (center): neither side has pattern figures".
+    // The line of the "Rate the Pattern" row: "Pattern (center): measuring both stones" while the
+    // rating runs, "Pattern (center): neither side has pattern figures" after a failure.
     in property <string> pattern_missing: "";
     // The sentence over the pair; empty unless both sides are rated.
     in property <string> pattern_sentence: "";
@@ -99,7 +101,8 @@ export global CompareModel {
     in property <image> pattern_after_reflection;
     // The pair's segment: 0 = Static When Rocked, 1 = Viewer's Reflection.
     in-out property <int> pattern_layer: 0;
-    // Measures both sides on a worker thread (about 66 units); never started by itself.
+    // Measures both sides again on a worker thread (about 66 units), after a failure. Rust starts
+    // the first rating by itself as soon as the strip is shown.
     callback pattern_requested();
 
     // Drag in logical pixels (orbits the ONE camera both sides share).

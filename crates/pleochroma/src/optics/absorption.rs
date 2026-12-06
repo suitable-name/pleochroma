@@ -80,6 +80,9 @@ impl AbsorptionBand {
     }
 
     /// This band's own contribution to the absorption coefficient at `lambda_nm`.
+    ///
+    /// Precondition: `width_nm` is finite and above 0 (enforced by material validation in
+    /// `materials/variants/validate.rs`); 0 gives NaN at the centre.
     #[must_use]
     pub fn evaluate(&self, lambda_nm: f32) -> f32 {
         self.peak * self.exponent(lambda_nm).exp()
@@ -90,6 +93,9 @@ impl AbsorptionBand {
     ///
     /// Callers that evaluate several wavelengths at once take the exponential of the eight
     /// exponents together.
+    ///
+    /// Precondition: `width_nm` is finite and above 0 (enforced by material validation in
+    /// `materials/variants/validate.rs`); 0 gives NaN at the centre.
     #[must_use]
     pub fn exponent(&self, lambda_nm: f32) -> f32 {
         match self.shape {
@@ -179,6 +185,30 @@ mod band_shape_tests {
             (energy_band.evaluate(620.0) - 1.5).abs() < 1e-6,
             "energy-domain band must also read exactly `peak` at its own center"
         );
+    }
+
+    /// The sign of the width does not matter: `t * t` is the same for `+w` and `-w`.
+    #[test]
+    fn a_negative_width_evaluates_like_the_positive_one() {
+        for shape in [BandShape::GaussianWavelength, BandShape::GaussianEnergy] {
+            let positive = AbsorptionBand {
+                center_nm: 560.0,
+                width_nm: 25.0,
+                peak: 1.0,
+                shape,
+            };
+            let negative = AbsorptionBand {
+                width_nm: -25.0,
+                ..positive
+            };
+            for lambda in [450.0_f32, 520.0, 560.0, 600.0, 700.0] {
+                assert_eq!(
+                    positive.evaluate(lambda).to_bits(),
+                    negative.evaluate(lambda).to_bits(),
+                    "{shape:?} at {lambda} nm"
+                );
+            }
+        }
     }
 
     /// The exponent is the Gaussian argument of each shape, written out here, and `evaluate` is
@@ -435,8 +465,14 @@ pub fn body_color_bands(amplitudes_per_mm: [f32; 7]) -> Vec<AbsorptionBand> {
         .zip(amplitudes_per_mm)
         .filter(|(_, a)| a.is_finite() && *a > 0.0)
         .map(|(&(centre, width), a)| {
-            let sigma_nu = width * 1.0e7 / (centre * centre);
-            AbsorptionBand::energy(centre, sigma_nu * 2.35482, a)
+            // The energy-domain sigma directly: `AbsorptionBand::energy` would divide a FWHM by
+            // 2.35482 again, so a round trip through it costs a few ULP for nothing.
+            AbsorptionBand {
+                center_nm: centre,
+                width_nm: width * 1.0e7 / (centre * centre),
+                peak: a,
+                shape: BandShape::GaussianEnergy,
+            }
         })
         .collect()
 }

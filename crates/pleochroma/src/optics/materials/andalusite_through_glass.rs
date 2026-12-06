@@ -14,7 +14,7 @@ impl GemMaterial {
     pub(super) fn built_in_materials_andalusite_through_glass() -> Vec<Self> {
         vec![
             // Andalusite (Al2SiO5): n_d=1.634, B-G 0.016 -> Delta n(F-C) = 0.00926,
-            // A=1.634-0.004849/0.5893^2=1.620041, B=0.004849. Abbe V_d~68.45. No
+            // A=1.634-0.004849/0.5893^2=1.620037, B=0.004849. Abbe V_d~68.45. No
             // primary Sellmeier fit is available; LOWER CONFIDENCE
             // 2-parameter Cauchy fallback. `birefringence_delta` stored as the
             // POSITIVE n_gamma-n_alpha magnitude (this field's own doc comment: "or
@@ -27,7 +27,7 @@ impl GemMaterial {
                 crystal_system: CrystalSystem::Orthorhombic,
                 optical_character: OpticalCharacter::BiaxialNegative,
                 dispersion: DispersionModel::Cauchy {
-                    a: 1.620_041,
+                    a: 1.620_037,
                     b: 0.004_849,
                     c: 0.0,
                 },
@@ -158,13 +158,13 @@ impl GemMaterial {
             // small hand-picked value, "~0.0, use a tiny
             // positive value," since opal's classical dispersion is minor and
             // visually dominated by the unmodelled structural play-of-color anyway).
-            // A=1.45-0.000523/0.5893^2=1.448493, B=0.000523.
+            // A=1.45-0.000523/0.5893^2=1.448494, B=0.000523.
             Self {
                 name: "Opal".to_string(),
                 crystal_system: CrystalSystem::Cubic,
                 optical_character: OpticalCharacter::Isotropic,
                 dispersion: DispersionModel::Cauchy {
-                    a: 1.448_493,
+                    a: 1.448_494,
                     b: 0.000_523,
                     c: 0.0,
                 },

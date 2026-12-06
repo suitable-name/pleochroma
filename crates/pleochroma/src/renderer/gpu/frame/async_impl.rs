@@ -29,19 +29,21 @@ use crate::{
 };
 
 use super::{
-    CHUNK_BUDGET_BYTES, GpuFrameError, GpuFrameScene, GpuPipelineKind, REDUCE_SHADER_SRC,
+    CHUNK_BUDGET_BYTES, ChunkFrameState, GpuFrameError, GpuFrameScene, GpuPipelineKind,
+    REDUCE_SHADER_SRC,
     bind_groups::{TransportDispatchArgs, build_bind_group},
     classify_material_with_tables,
     dispatch::{
-        EnvironmentParams, chunk_pixels_for, count_u32, environment_params, workgroups_for,
+        build_chunk_params, chunk_pixels_for, count_u32, environment_params, ring_slot,
+        workgroups_for,
     },
     readback::GpuReduceParams,
-    renderer::GpuFrameRenderer,
+    renderer::{DEFAULT_RING, GpuFrameRenderer, empty_slots},
 };
 
 // The async fns here hold wgpu web-backend types (browser-side Rc handles, so !Send). wasm32 is
 // single-threaded, so the lint does not apply; see GpuContext::acquire_async.
-#[allow(
+#[expect(
     clippy::future_not_send,
     reason = "wasm32-unknown-unknown has no second thread to send a future to; see the \
               module-level comment above this impl block"
@@ -91,17 +93,21 @@ impl GpuFrameRenderer {
             pipelines_specialised: std::collections::HashMap::new(),
             reduce_pipeline,
             adapter_label,
-            outputs: [None, None],
-            pixel_outputs: [None, None],
-            staging: [None, None],
-            params_buffers: [None, None],
-            reduce_params_buffers: [None, None],
+            ring: DEFAULT_RING,
+            outputs: empty_slots(DEFAULT_RING),
+            pixel_outputs: empty_slots(DEFAULT_RING),
+            staging: empty_slots(DEFAULT_RING),
+            params_buffers: empty_slots(DEFAULT_RING),
+            reduce_params_buffers: empty_slots(DEFAULT_RING),
             scene_buffers: None,
-            xyz_scratch: Vec::new(),
+            xyz_scratch: vec![Vec::new(); DEFAULT_RING],
             chunk_budget_bytes: CHUNK_BUDGET_BYTES,
             ns_per_tuple_ema: None,
             last_scene_key: None,
             measured_chunk_tuples: None,
+            timing_mode: super::workload::TimingKeyMode::default(),
+            timing_owner: None,
+            timing_inherited: false,
             timing_memory: Vec::new(),
             pipeline_kind: GpuPipelineKind::default(),
             wavefront_pipelines: std::collections::HashMap::new(),
@@ -228,26 +234,26 @@ impl GpuFrameRenderer {
     /// chunks here.
     fn submit_chunk_async(
         &self,
-        call: &AsyncCallInputs<'_, '_>,
+        call: &AsyncCallInputs<'_>,
         chunk_index: usize,
         first_pixel: usize,
         pixels_this_chunk: usize,
     ) -> wgpu::Buffer {
-        let spp = call.spp;
+        let spp = call.state.spp;
         let tuples = pixels_this_chunk * spp as usize;
         let (camera_params, params) = call.chunk_params(first_pixel, pixels_this_chunk);
 
-        let outputs = self.outputs[chunk_index % 2]
+        let outputs = self.outputs[ring_slot(chunk_index, self.ring)]
             .as_ref()
-            .expect("ensure_capacity just populated both slots");
+            .expect("ensure_capacity just populated every slot");
 
         let bind_args = TransportDispatchArgs {
             ctx: &self.ctx,
-            pipeline: self.pipeline_for_class(call.pipeline_class),
+            pipeline: self.pipeline_for_class(call.state.pipeline_class),
             camera_params: &camera_params,
             params: &params,
             material: &call.gpu_material,
-            planes: call.scene.planes,
+            planes: call.state.scene.planes,
             facet_finishes: &call.gpu_finishes,
             outputs,
             hdr_env: &call.hdr_env,
@@ -264,9 +270,9 @@ impl GpuFrameRenderer {
             (workgroups, 1, 1),
         );
 
-        let pixel_output = self.pixel_outputs[chunk_index % 2]
+        let pixel_output = self.pixel_outputs[ring_slot(chunk_index, self.ring)]
             .as_ref()
-            .expect("ensure_pixel_capacity just populated both slots");
+            .expect("ensure_pixel_capacity just populated every slot");
         let reduce_params = GpuReduceParams {
             num_pixels: count_u32(pixels_this_chunk),
             num_samples: spp,
@@ -314,27 +320,21 @@ impl GpuFrameRenderer {
 ///
 /// These are the environment and white-balance parameters, the encoded material and facet
 /// finishes, and the HDR environment upload. This path keeps no scene buffers across calls.
-struct AsyncCallInputs<'s, 'a> {
-    scene: &'a GpuFrameScene<'s>,
-    pipeline_class: u32,
-    spp: u32,
-    sample_offset: u32,
-    estimator: crate::optics::raytracer::Estimator,
-    ideal_surface: bool,
-    env: EnvironmentParams,
-    white_balance: Vec3,
+struct AsyncCallInputs<'a> {
+    /// The per-frame constants, built as the native path builds them.
+    state: ChunkFrameState<'a>,
     gpu_material: GpuGemMaterial,
     gpu_finishes: Vec<u32>,
     hdr_env: HdrEnvGpuData,
 }
 
-impl<'s, 'a> AsyncCallInputs<'s, 'a> {
+impl<'a> AsyncCallInputs<'a> {
     /// Encodes the per-call inputs. Declines [`GpuFrameError::UnsupportedEnvironment`] for an
     /// oversized HDR map, the same check as `build_hdr_env`, repeated because this path has
     /// no `FrameSceneBuffers`.
     fn new(
         renderer: &GpuFrameRenderer,
-        scene: &'a GpuFrameScene<'s>,
+        scene: &'a GpuFrameScene<'a>,
         pipeline_class: u32,
         spp: u32,
         sample_offset: u32,
@@ -348,19 +348,45 @@ impl<'s, 'a> AsyncCallInputs<'s, 'a> {
             }
             EnvironmentSource::Studio { .. } => HdrEnvGpuData::dummy(&renderer.ctx.device),
         };
-        Ok(Self {
+        let (
+            env_mode,
+            temp_k,
+            spot_mult,
+            exposure,
+            light_yaw,
+            light_pitch,
+            use_d65,
+            studio_model,
+            backdrop,
+        ) = environment_params(scene.environment);
+        // The same per-frame state the native path builds, so `build_chunk_params` is the one
+        // place the transport uniforms are assembled. This path traces no concave tools.
+        let state = ChunkFrameState {
             scene,
+            packed_len: scene.planes.len(),
+            tool_count: 0,
             pipeline_class,
-            spp,
             sample_offset,
+            spp,
+            env_mode,
+            temp_k,
+            spot_mult,
+            exposure,
+            light_yaw,
+            light_pitch,
+            // See `GpuFrameRenderer::prepare_turn`.
+            white_balance: environment_white_balance(scene.environment),
+            use_d65,
+            studio_model,
+            backdrop,
             // The renderer's own choice, else the process default (`set_estimator`). No
             // Tray Reflection guard is needed here: `accumulate_async` refuses a tray scene
             // (`TrayVariant`) before it gets this far.
             estimator: renderer.frame_estimator(),
             ideal_surface: renderer.surface.is_ideal_for_cpu(),
-            env: environment_params(scene.environment),
-            // See `GpuFrameRenderer::prepare_turn`.
-            white_balance: environment_white_balance(scene.environment),
+        };
+        Ok(Self {
+            state,
             gpu_material: renderer
                 .surface
                 .apply_to_material(GpuGemMaterial::encode(scene.material)),
@@ -377,18 +403,7 @@ impl<'s, 'a> AsyncCallInputs<'s, 'a> {
         first_pixel: usize,
         pixels_this_chunk: usize,
     ) -> (GpuCameraParams, GpuTransportParams) {
-        let scene = self.scene;
-        let (
-            env_mode,
-            temp_k,
-            spot_mult,
-            exposure,
-            light_yaw,
-            light_pitch,
-            use_d65,
-            studio_model,
-            backdrop,
-        ) = self.env;
+        let scene = self.state.scene;
         let camera_params = GpuCameraParams {
             origin: scene.camera.origin.to_array(),
             fov_tan: scene.camera.fov_tan,
@@ -397,33 +412,9 @@ impl<'s, 'a> AsyncCallInputs<'s, 'a> {
             right: scene.camera.right.to_array(),
             height: scene.height as f32,
             up: scene.camera.up.to_array(),
-            num_samples: self.spp,
+            num_samples: self.state.spp,
         };
-        let params = GpuTransportParams::new(
-            count_u32(pixels_this_chunk),
-            scene.max_bounces,
-            self.sample_offset,
-            env_mode,
-            0.0,
-            temp_k,
-            spot_mult,
-            exposure,
-            light_yaw,
-            light_pitch,
-            self.white_balance.to_array(),
-        )
-        .with_pixel_offset(count_u32(first_pixel))
-        .with_debug_buffers_disabled()
-        .with_studio_use_d65(use_d65)
-        .with_studio_model(studio_model)
-        .with_tent_of(scene.environment)
-        .with_hdr_of(scene.environment)
-        .with_backdrop(backdrop)
-        .with_surface_glare(scene.environment.surface_glare())
-        .with_head_shadow(crate::optics::raytracer::head_shadow_cosines(
-            scene.environment.head_shadow_deg(),
-        ))
-        .with_estimator(self.estimator, self.ideal_surface);
+        let params = build_chunk_params(&self.state, first_pixel, pixels_this_chunk);
         (camera_params, params)
     }
 }
@@ -441,7 +432,7 @@ impl<'s, 'a> AsyncCallInputs<'s, 'a> {
 /// unreadable mapped range, for [`GpuFrameRenderer::accumulate_async`] to propagate with
 /// `?`. No timeout bounds the wait, unlike `compute::GPU_WAIT_TIMEOUT` on native: a
 /// `mapAsync` that never resolves leaves this future pending.
-#[allow(
+#[expect(
     clippy::future_not_send,
     reason = "wgpu's web backend's buffer-mapping state is inherently !Send (browser-side \
               Rc handles); wasm32-unknown-unknown has no second thread to send this future \
@@ -468,18 +459,19 @@ async fn map_read_async<T: bytemuck::Pod>(
         .map_err(|e| GpuFrameError::DeviceLost(format!("wgpu buffer mapping failed: {e}")))?;
     // Mirrors compute::finish_map_read: staging was sized by copy_to_staging::<T> for
     // precisely `count` T's, so the mapped range's length already equals `count`; `count`
-    // is taken as a parameter so the assertion below can catch a size mismatch.
+    // is taken as a parameter so a size mismatch is reported instead of read past.
     let out = {
         let data = staging.slice(..).get_mapped_range().map_err(|e| {
             GpuFrameError::DeviceLost(format!("mapped buffer range could not be read: {e}"))
         })?;
         bytemuck::cast_slice::<u8, T>(&data).to_vec()
     };
-    debug_assert_eq!(
-        out.len(),
-        count,
-        "staging buffer length must match copy_to_staging's count"
-    );
     staging.unmap();
+    if out.len() != count {
+        return Err(GpuFrameError::DeviceLost(format!(
+            "staging buffer holds {} values, expected {count}",
+            out.len()
+        )));
+    }
     Ok(out)
 }

@@ -4,7 +4,8 @@
 //! our `MainActivity` instance) and calls its methods by name. Most Kotlin service methods
 //! return a `String?`: `null` on success, a sentence for the user on failure. The query
 //! methods (`thermalHeadroom`, `systemPowerSave`, `networkMetered`, `cacheDirPath`) return
-//! their value, and `loadRemoteCredentials` returns the stored bundle. A Java exception
+//! their value, `loadRemoteCredentials` returns the stored bundle, and `keepPictureCopy`
+//! answers `key=value` lines (where the copy went, or why it failed). A Java exception
 //! that escapes is turned into the same kind of message by `describe`.
 
 use jni::{
@@ -31,6 +32,10 @@ pub(super) const SIG_CREATE_DOCUMENT: MethodSignature =
     jni_sig!("(JLjava/lang/String;Ljava/lang/String;[B)Ljava/lang/String;");
 /// `share(name: String, mime: String, bytes: ByteArray): String?`
 pub(super) const SIG_SHARE: MethodSignature =
+    jni_sig!("(Ljava/lang/String;Ljava/lang/String;[B)Ljava/lang/String;");
+/// `keepPictureCopy(name: String, mime: String, bytes: ByteArray): String` (`key=value`
+/// lines, read by [`parse_picture_copy`])
+pub(super) const SIG_KEEP_PICTURE_COPY: MethodSignature =
     jni_sig!("(Ljava/lang/String;Ljava/lang/String;[B)Ljava/lang/String;");
 /// `printHtml(title: String, html: String): String?`
 pub(super) const SIG_PRINT_HTML: MethodSignature =
@@ -159,6 +164,20 @@ pub(super) fn parse_device_facts(text: &str) -> DeviceFacts {
         }
     }
     facts
+}
+
+/// Reads the answer of `MainActivity.keepPictureCopy`: `place=` where the copy went, as the
+/// user reads it, or `error=` a sentence for the user.
+pub(super) fn parse_picture_copy(text: &str) -> Result<String, PlatformError> {
+    let mut place = None;
+    for (key, value) in key_values(text) {
+        match key {
+            "place" => place = Some(value.to_owned()),
+            "error" => return Err(PlatformError::new(value)),
+            _ => {}
+        }
+    }
+    place.ok_or_else(|| PlatformError::new("The picture could not be kept on this phone."))
 }
 
 /// Reads the answer of `MainActivity.lastExitInfo`. `None` when the reason or the time is

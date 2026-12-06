@@ -1,4 +1,5 @@
-//! Azimuth conversion and the 57-facet Standard Round Brilliant reference cut.
+//! Azimuth conversion and the 57-facet (built as 74 half-spaces) Standard Round Brilliant
+//! reference cut.
 
 use std::f32::consts::PI;
 
@@ -36,12 +37,15 @@ impl StandardGemCuts {
         2.0 * PI * (index + gear_reference_angle) / gear_teeth
     }
 
-    /// Generates exact 3D half-space planes for a 57-facet Standard Round Brilliant (SRB)
+    /// Generates exact 3D half-space planes for the 57-facet Standard Round Brilliant (SRB)
     /// cut with standard ideal proportions (crown height ~15% diameter, table ~56% width,
     /// pavilion depth ~43%).
+    ///
+    /// 57 is the conventional facet count; the cut is built as 74 half-spaces, the girdle
+    /// as 16 planes and the culet as one.
     #[must_use]
     pub fn standard_round_brilliant() -> Vec<GpuFacetPlane> {
-        let mut planes = Vec::with_capacity(57);
+        let mut planes = Vec::with_capacity(74);
         let gear_teeth = 96.0f32;
 
         // 1. Crown Table Facet (Top flat facet at Y = +0.32)

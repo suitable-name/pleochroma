@@ -40,7 +40,7 @@ fn pass(
     let pose = [0.60_f32, 0.45, 2.4];
     let camera = Camera::new(pose[0], pose[1], pose[2], 42.0);
     let environment = LightingPreset::IsoHemisphere.studio(1.0, 0.85, 0.95);
-    bencher.bench_local(|| {
+    let evaluate = || {
         let request = OpticalImageRequest {
             camera: black_box(&camera),
             width,
@@ -56,15 +56,34 @@ fn pass(
             want_scintillation,
             pose: Some(pose),
         };
-        black_box(
-            if threads == 1 {
-                evaluate_optical_image(&request, || false)
-            } else {
-                evaluate_optical_image_threaded(&request, threads, || false)
-            }
-            .expect("the pass must complete"),
-        )
-    });
+        if threads == 1 {
+            evaluate_optical_image(&request, || false)
+        } else {
+            evaluate_optical_image_threaded(&request, threads, || false)
+        }
+        .expect("the pass must complete")
+    };
+    // One untimed run validates what is about to be timed: a case that silently traced
+    // nothing (or skipped a requested channel) would otherwise time an empty frame.
+    let image = evaluate();
+    assert_eq!(
+        image.pixels.len(),
+        (width * height) as usize,
+        "one pixel record per pixel"
+    );
+    assert!(image.total.hits > 0, "the pass traced no hit at all");
+    assert_eq!(image.fire_computed, want_fire, "the Fire channel flag");
+    assert_eq!(
+        image.scint_computed, want_scintillation,
+        "the scintillation channel flag"
+    );
+    if want_fire {
+        assert!(
+            image.total.fire_qualified + image.total.fire_rejected > 0,
+            "Fire was requested but no ray pair was examined"
+        );
+    }
+    bencher.bench_local(|| black_box(evaluate()));
 }
 
 const FRAME_16_9: [u32; 2] = [1920, 1080];

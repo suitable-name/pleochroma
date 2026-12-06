@@ -3,7 +3,7 @@
 use crate::{
     optics::{
         materials::GemMaterial,
-        raytracer::{EnvironmentSource, FacetFinish},
+        raytracer::{EnvironmentSource, FacetFinish, LightingPreset},
     },
     renderer::env_map::EnvironmentMap,
 };
@@ -92,6 +92,19 @@ pub fn equivalence_cases<'a>(
                 studio_env,
             ),
             case("Diamond, synthetic HDR", diamond.clone(), &[], hdr),
+            // Lighting models the Daylight studio bank does not reach (code coverage only).
+            case(
+                "Diamond, light tent",
+                diamond.clone(),
+                &[],
+                LightingPreset::LightTent.studio(1.0, 0.4, 0.35),
+            ),
+            case(
+                "Diamond, UV lamp 365",
+                diamond.clone(),
+                &[],
+                LightingPreset::UvLamp365.studio(1.0, 0.4, 0.35),
+            ),
             case(
                 "Spinel, scattering, synthetic HDR",
                 spinel_scattering,
@@ -125,6 +138,27 @@ pub fn equivalence_cases<'a>(
         ],
         3 => vec![
             case("Tanzanite, daylight", tanzanite.clone(), &[], studio_env),
+            case(
+                "Tanzanite, frosted girdle",
+                tanzanite.clone(),
+                frosted_finishes,
+                studio_env,
+            ),
+            case(
+                "Tanzanite, scattering",
+                tanzanite.clone().with_scattering(1.0, 0.3),
+                &[],
+                studio_env,
+            ),
+            TestCase {
+                max_bounces: 3,
+                ..case(
+                    "Tanzanite, max bounces 3 (survivors)",
+                    tanzanite.clone(),
+                    &[],
+                    studio_env,
+                )
+            },
             case("Tanzanite, synthetic HDR", tanzanite, &[], hdr),
         ],
         _ => vec![case("Diamond, daylight", diamond, &[], studio_env)],
@@ -134,10 +168,7 @@ pub fn equivalence_cases<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        optics::raytracer::LightingPreset,
-        renderer::gpu::frame::{classify_material, material_class},
-    };
+    use crate::renderer::gpu::frame::{classify_material, material_class};
 
     #[test]
     fn every_scene_uses_its_real_material_class() {

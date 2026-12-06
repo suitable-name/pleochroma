@@ -38,7 +38,7 @@ use std::{
 };
 
 /// What the dialog says is reset in each copy.
-const RESET_NOTE: &str = "Haze, crystal axes and the material's own inclusions and color zones are reset to each new material; stone width, edge rounding, lighting, camera and output folder are kept.";
+const RESET_NOTE: &str = "Haze, crystal axes and the material's own inclusions and color zones are reset to each new material; girdle width, edge rounding, lighting, camera and output folder are kept.";
 
 /// The sentence added for a tilt video.
 const VIDEO_NOTE: &str = " The tilt curves are measured again for each copy, one after the other.";

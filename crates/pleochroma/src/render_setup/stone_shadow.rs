@@ -1,11 +1,12 @@
 //! Stone Shadow resolution for a native render, at the quality the caller requests.
 
+use super::tray_mirror::{TrayScopeOff, tray_scope};
 use crate::{
     geometry::tool::StoneGeometry,
     optics::{
         materials::GemMaterial,
         raytracer::{
-            EnvironmentSource, LightingPreset,
+            EnvironmentSource,
             environment::tray_shadow::{
                 TrayShadowInput, TrayShadowMap, TrayShadowOff, TrayShadowQuality,
                 shared_tray_shadow_with_threads,
@@ -78,25 +79,21 @@ pub fn stone_shadow_for_with_threads(
     if !enabled {
         return Ok(None);
     }
+    tray_scope(environment).map_err(|off| match off {
+        TrayScopeOff::Hdr => TrayShadowOff::Hdr,
+        TrayScopeOff::Aset => TrayShadowOff::Aset,
+        TrayScopeOff::UvLamp => TrayShadowOff::UvLamp,
+        TrayScopeOff::NoBackdrop => TrayShadowOff::AsLit,
+    })?;
     let EnvironmentSource::Studio {
         preset,
         light_yaw,
         light_pitch,
-        backdrop,
         ..
     } = environment
     else {
         return Err(TrayShadowOff::Hdr);
     };
-    if preset == LightingPreset::Aset {
-        return Err(TrayShadowOff::Aset);
-    }
-    if preset.is_uv_lamp() {
-        return Err(TrayShadowOff::UvLamp);
-    }
-    if backdrop.is_nan() || backdrop <= 0.0 {
-        return Err(TrayShadowOff::AsLit);
-    }
     let input = TrayShadowInput {
         geom,
         material,

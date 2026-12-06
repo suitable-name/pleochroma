@@ -19,7 +19,7 @@ use pleochroma_cut_core::{
     explore::{
         BaseSummary, Cost, EXPLORE_MODEL_VERSION, ExploreBudget, ExploreProgress, ExploreResult,
         ExploreStage, FamilyTried, GateFailureKind, Gated, GirdleState, GuardedFigure, MoveFamily,
-        MoveParams, NotTried, Path, PathFigures, PathId, Region, ScoredOn, ShapeFigures,
+        MoveParams, NotTried, Path, PathFigures, PathId, PathStep, Region, ScoredOn, ShapeFigures,
         TableUpFigures, TriedSummary, Weakness, WeaknessKind, WeaknessValue,
     },
 };
@@ -111,6 +111,14 @@ fn path(number: u32, family: MoveFamily, floating: Vec<usize>, rated_deg: u16) -
         parent: None,
         family,
         params: params.clone(),
+        steps: vec![PathStep {
+            family,
+            params: params.clone(),
+            design: testing::template(),
+            utility: 0.42,
+            full_figures: true,
+            figures: Some(own.clone()),
+        }],
         chain: vec![params],
         design: testing::template(),
         addresses: WeaknessKind::ViewerReflection,
@@ -226,6 +234,228 @@ fn run_of<'a>(args: &'a ExploreArgs, result: &'a ExploreResult) -> Run<'a> {
         notes: vec!["an assumption".to_string()],
         written: Vec::new(),
     }
+}
+
+/// A path of a culet move then a table move: two steps with the utilities 0.42 and 0.61.
+fn two_step_path(number: u32) -> Path {
+    let mut own = path(number, MoveFamily::Culet, Vec::new(), 30);
+    let second = MoveParams {
+        amount: Some(0.9),
+        ..MoveParams::new(MoveFamily::Table)
+    };
+    own.steps.push(PathStep {
+        family: MoveFamily::Table,
+        params: second.clone(),
+        design: testing::template(),
+        utility: 0.61,
+        full_figures: true,
+        figures: Some(figures(2.0, 30, 67)),
+    });
+    own.family = MoveFamily::Table;
+    own.params = second.clone();
+    own.chain.push(second);
+    own.utility = 0.61;
+    own
+}
+
+#[test]
+fn a_json_path_lists_one_object_per_step() {
+    let args = args_from(&["explore", "a.psdd"]);
+    let result = result_of(
+        vec![two_step_path(1), path(2, MoveFamily::Split, Vec::new(), 30)],
+        30,
+        tried_summary(),
+    );
+    let value: Value =
+        serde_json::from_str(&json::report(&run_of(&args, &result))).expect("valid JSON");
+    let two = value["paths"][0]["steps"].as_array().expect("steps");
+    assert_eq!(two.len(), 2);
+    assert_eq!(two[0]["family"], "culet");
+    assert_eq!(two[0]["utility"], 0.42);
+    assert_eq!(two[0]["params"]["tier_codes"][0], "P3");
+    assert_eq!(two[0]["figures"]["table_up_brilliance_pct"], 91.0);
+    assert_eq!(two[1]["family"], "table");
+    assert_eq!(two[1]["utility"], 0.61);
+    assert_eq!(two[1]["params"]["amount"], 0.9);
+    assert_eq!(two[1]["figures"]["table_up_brilliance_pct"], 92.0);
+    let one = value["paths"][1]["steps"].as_array().expect("steps");
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0]["family"], "split");
+    assert_eq!(one[0]["utility"], 0.42);
+}
+
+#[test]
+fn a_step_without_figures_has_no_figures_key() {
+    let args = args_from(&["explore", "a.psdd"]);
+    let mut bare = path(1, MoveFamily::Culet, Vec::new(), 30);
+    bare.steps[0].figures = None;
+    let result = result_of(vec![bare], 30, tried_summary());
+    let value: Value =
+        serde_json::from_str(&json::report(&run_of(&args, &result))).expect("valid JSON");
+    let step = &value["paths"][0]["steps"][0];
+    assert!(step.get("figures").is_none(), "{step}");
+    assert_eq!(step["family"], "culet");
+}
+
+#[test]
+fn the_json_header_gives_the_depth_of_the_run() {
+    let quick = args_from(&["explore", "a.psdd", "--budget", "quick"]);
+    let result = three_paths(30);
+    let value: Value =
+        serde_json::from_str(&json::report(&run_of(&quick, &result))).expect("valid JSON");
+    let budget = ExploreBudget::quick();
+    assert_eq!(value["steps"], 1);
+    assert_eq!(value["carry"].as_array().map(Vec::len), Some(0));
+    assert_eq!(value["probe_per_family"], budget.probe_per_family);
+    assert_eq!(value["probe_evaluations"], budget.probe_evaluations);
+    assert_eq!(value["refine_scope"], "seed");
+    assert_eq!(
+        value["later_seeds_per_family"],
+        budget.later_seeds_per_family
+    );
+    assert_eq!(
+        value["later_probe_per_design"],
+        budget.later_probe_per_design
+    );
+    assert_eq!(value["later_keep_per_design"], budget.later_keep_per_design);
+
+    let deep = args_from(&["explore", "a.psdd", "--budget", "quick", "--steps", "3"]);
+    let value: Value =
+        serde_json::from_str(&json::report(&run_of(&deep, &result))).expect("valid JSON");
+    let wanted = ExploreBudget::quick().with_steps(3);
+    assert_eq!(value["steps"], 3);
+    let carry: Vec<usize> = value["carry"]
+        .as_array()
+        .expect("carry")
+        .iter()
+        .filter_map(|entry| entry.as_u64().and_then(|count| usize::try_from(count).ok()))
+        .collect();
+    assert_eq!(carry, wanted.carry[..2].to_vec());
+    assert!(carry.iter().all(|&count| count > 0), "{carry:?}");
+}
+
+#[test]
+fn the_tried_summary_counts_the_designs_that_were_the_same_as_earlier() {
+    let args = args_from(&["explore", "a.psdd"]);
+    let mut tried = tried_summary();
+    tried.families[MoveFamily::Culet.index()].same_as_earlier = 2;
+    let totals = super::facts::tried_totals(&tried);
+    assert_eq!(totals.same, 2);
+    assert_eq!(
+        super::facts::tried_line(&totals),
+        "2 move types, 15 designs tried: 4 could not be cut to meet points, 1 too sensitive to \
+         cutting error, 2 same as an earlier design, 7 worse than your design, 3 shown."
+    );
+    let result = result_of(vec![two_step_path(1)], 30, tried);
+    let report = text::report(&run_of(&args, &result));
+    assert!(
+        report.contains("2 same as an earlier design, 7 worse than your design, 3 shown."),
+        "{report}"
+    );
+    let value: Value =
+        serde_json::from_str(&json::report(&run_of(&args, &result))).expect("valid JSON");
+    assert_eq!(value["tried"]["families"][0]["same_as_earlier"], 2);
+    assert_eq!(value["tried"]["families"][1]["same_as_earlier"], 0);
+    let plain = super::facts::tried_line(&super::facts::tried_totals(&tried_summary()));
+    assert!(!plain.contains("same as an earlier"), "{plain}");
+}
+
+#[test]
+fn a_path_of_two_steps_lists_them_under_its_chain_line() {
+    let args = args_from(&["explore", "a.psdd"]);
+    let result = result_of(
+        vec![two_step_path(1), path(2, MoveFamily::Split, Vec::new(), 30)],
+        30,
+        tried_summary(),
+    );
+    let report = text::report(&run_of(&args, &result));
+    let lines: Vec<&str> = report.lines().map(str::trim_start).collect();
+    let chain = lines
+        .iter()
+        .position(|line| line.starts_with("Moves so far:"))
+        .unwrap_or_else(|| panic!("no chain line in:\n{report}"));
+    assert!(
+        lines[chain].ends_with("Culet facets, then Table size"),
+        "{report}"
+    );
+    assert_eq!(lines[chain + 1], "step 1: Culet facets  +0.42");
+    assert_eq!(lines[chain + 2], "step 2: Table size  +0.61");
+    assert_eq!(report.matches("step 1:").count(), 1, "{report}");
+    assert!(lines[chain + 3].starts_with("Badges:"), "{report}");
+}
+
+#[test]
+fn a_run_of_one_step_prints_no_step_lines() {
+    let args = args_from(&["explore", "a.psdd", "--budget", "quick"]);
+    let report = text::report(&run_of(&args, &three_paths(30)));
+    assert!(!report.contains("step 1:"), "{report}");
+    assert!(!report.contains("steps,"), "{report}");
+    assert!(!report.contains("same as an earlier"), "{report}");
+}
+
+#[test]
+fn the_run_line_names_the_steps_of_a_deep_run() {
+    let args = args_from(&["explore", "a.psdd", "--budget", "quick", "--steps", "3"]);
+    let result = three_paths(30);
+    let report = text::report(&run_of(&args, &result));
+    assert!(
+        field(&report, "Run").starts_with("quick, 3 steps, up to 8 paths"),
+        "{report}"
+    );
+}
+
+#[test]
+fn the_progress_lines_of_a_deep_run_name_the_step() {
+    let at = |step, steps, stage, done, total| ExploreProgress {
+        stage,
+        family: None,
+        done,
+        total,
+        step,
+        steps,
+    };
+    let mut lines = ProgressLines::default();
+    assert_eq!(
+        lines
+            .line(at(1, 3, ExploreStage::Trying, 0, 240))
+            .as_deref(),
+        Some("explore: step 1/3: Trying moves: 0 of 240")
+    );
+    assert_eq!(
+        lines
+            .line(at(2, 3, ExploreStage::Trying, 0, 240))
+            .as_deref(),
+        Some("explore: step 2/3: Trying moves: 0 of 240")
+    );
+    assert_eq!(
+        lines
+            .line(at(3, 3, ExploreStage::Choosing, 0, 0))
+            .as_deref(),
+        Some("explore: step 3/3: Choosing paths")
+    );
+    let mut single = ProgressLines::default();
+    assert_eq!(
+        single
+            .line(at(1, 1, ExploreStage::Choosing, 0, 0))
+            .as_deref(),
+        Some("explore: Choosing paths")
+    );
+}
+
+#[test]
+fn the_budget_depth_follows_the_steps_flag() {
+    let deep = config_for(&args_from(&[
+        "explore", "a.psdd", "--budget", "quick", "--steps", "3",
+    ]));
+    assert_eq!(deep.budget, ExploreBudget::quick().with_steps(3));
+    assert_eq!(deep.budget.steps, 3);
+    let thorough = config_for(&args_from(&["explore", "a.psdd", "--budget", "thorough"]));
+    assert_eq!(thorough.budget, ExploreBudget::thorough());
+    let shallow = config_for(&args_from(&[
+        "explore", "a.psdd", "--budget", "thorough", "--steps", "1",
+    ]));
+    assert_eq!(shallow.budget, ExploreBudget::thorough().with_steps(1));
+    assert_eq!(shallow.budget.steps, 1);
 }
 
 #[test]
@@ -547,6 +777,8 @@ fn the_progress_lines_name_the_stages_and_skip_repeats() {
         family,
         done,
         total,
+        step: 1,
+        steps: 1,
     };
     let mut lines = ProgressLines::default();
     let mut said = Vec::new();
@@ -715,6 +947,7 @@ fn explore_end_to_end_prints_the_shape_of_the_report() {
     assert_eq!(value["pattern_model_version"], PATTERN_MODEL_VERSION);
     assert_eq!(value["tilt_rating_range_deg"], 30);
     assert_eq!(value["budget"], "quick");
+    assert_eq!(value["steps"], 1);
     assert_eq!(value["seed"], 1);
     assert_eq!(value["scored_on"], "this_computer");
     assert!(value["status"].is_string(), "{}", outcome.stdout);
@@ -742,6 +975,7 @@ fn explore_end_to_end_prints_the_shape_of_the_report() {
         assert!(path["gate"]["badges"].is_array());
         assert!(path["utility"].is_number());
         assert!(path["params"]["move_id"].is_string());
+        assert_eq!(path["steps"].as_array().map(Vec::len), Some(1));
     }
     assert_eq!(
         value["tried"]["families"].as_array().map(Vec::len),

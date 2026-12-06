@@ -250,10 +250,12 @@ fn extraordinary_eigen_polarization(wave_normal: vec3<f32>, c_axis: vec3<f32>) -
     return normalize_or_zero(cross(wave_normal, o_hat));
 }
 
+// The three per-axis dot products are explicit non-fused sums, like `quadratic_form3`
+// (02_biaxial_eigenmodes.wgsl): a driver may contract the `dot()` builtin into an FMA chain.
 fn quadratic_form(alpha_o: f32, alpha_e: f32, a1: vec3<f32>, a2: vec3<f32>, c: vec3<f32>, e_hat: vec3<f32>) -> f32 {
-    let l0 = dot(a1, e_hat);
-    let l1 = dot(a2, e_hat);
-    let l2 = dot(c, e_hat);
+    let l0 = a1.x * e_hat.x + a1.y * e_hat.y + a1.z * e_hat.z;
+    let l1 = a2.x * e_hat.x + a2.y * e_hat.y + a2.z * e_hat.z;
+    let l2 = c.x * e_hat.x + c.y * e_hat.y + c.z * e_hat.z;
     return alpha_o * (l0 * l0) + alpha_o * (l1 * l1) + alpha_e * (l2 * l2);
 }
 

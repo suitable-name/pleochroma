@@ -84,18 +84,28 @@ pub(super) fn measure_from_arrangement(
     arr: &Arrangement,
     rings: Option<&[FaceRing]>,
 ) -> Option<(SolidMetrics, Vec<DVec3>)> {
-    let planes = &arr.deduped;
-    let verts = &arr.verts;
-    let scale = arr.scale;
     let volume: f64 = rings.map_or_else(
         || {
-            planes
+            arr.deduped
                 .iter()
-                .map(|&(n, m)| m * face_area(n, m, verts) / 3.0)
+                .map(|&(n, m)| m * face_area(n, m, &arr.verts) / 3.0)
                 .sum()
         },
         |rings| volume_from_rings(arr, rings),
     );
+    measure_from_arrangement_with_volume(arr, volume)
+}
+
+/// [`measure_from_arrangement`] for a caller that already summed the arrangement's volume
+/// (in the normalised frame): the same `m * area / 3` sum, so the result is bit for bit the
+/// same, without a second pass over the faces.
+pub(super) fn measure_from_arrangement_with_volume(
+    arr: &Arrangement,
+    volume: f64,
+) -> Option<(SolidMetrics, Vec<DVec3>)> {
+    let planes = &arr.deduped;
+    let verts = &arr.verts;
+    let scale = arr.scale;
     if !(volume.is_finite() && volume > 0.0) {
         return None;
     }

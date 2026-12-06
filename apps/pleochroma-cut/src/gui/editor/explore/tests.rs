@@ -3,11 +3,12 @@
 
 use super::{
     pictures::pose_camera,
-    rows::{badge, card, chip, direction_of, figure_row, sheet_row, tried_row},
+    rows::{badge, card, chip, direction_of, figure_row, sheet_row, step_row, tried_row},
     state::{
         FormValues, Level, MAX_STORED_RUNS, RunCache, RunProgress, StoredRun, breadcrumb_text,
         form_from_values, join_titles, move_selection, parse_count, stage_code, unhidden_positions,
     },
+    view::run_card_summary,
 };
 use pleochroma::color::metrics::{PatternFigures, TiltMeans, TiltWindow};
 use pleochroma_cut_core::explore::{
@@ -17,7 +18,7 @@ use pleochroma_cut_core::explore::{
 use pleochroma_editor::{
     explore_view::{
         BadgeTone, BadgeView, BlockChoice, CardView, ChipView, FigureRowView, RunSize,
-        SheetChangeRowView, SheetChangeTag, TiltRating, TriedRowView,
+        SheetChangeRowView, SheetChangeTag, StepRowView, TiltRating, TriedRowView,
     },
     live_deltas::DeltaTone,
 };
@@ -37,6 +38,7 @@ fn defaults() -> FormValues {
         max_paths: 8,
         seeds_text: String::new(),
         refine_text: String::new(),
+        steps_text: String::new(),
         seed_text: String::new(),
     }
 }
@@ -122,6 +124,8 @@ fn event(stage: ExploreStage, done: usize, total: usize) -> ExploreProgress {
         family: None,
         done,
         total,
+        step: 1,
+        steps: 1,
     }
 }
 
@@ -185,6 +189,51 @@ fn a_bad_field_is_refused_by_name() {
             .unwrap_err()
             .contains("Refine Steps")
     );
+}
+
+#[test]
+fn the_steps_field_reads_as_the_size_own_or_as_typed() {
+    let own = form_from_values(&defaults()).expect("the defaults read");
+    let standard = u32::try_from(RunSize::Standard.budget().steps).expect("small");
+    assert_eq!(own.steps, standard);
+    let typed = FormValues {
+        steps_text: "5".to_owned(),
+        ..defaults()
+    };
+    assert_eq!(form_from_values(&typed).expect("5 reads").steps, 5);
+    let one = FormValues {
+        steps_text: " 1 ".to_owned(),
+        ..defaults()
+    };
+    assert_eq!(form_from_values(&one).expect("1 reads").steps, 1);
+}
+
+#[test]
+fn a_steps_count_outside_one_to_five_is_refused_by_name() {
+    for text in ["0", "6", "many", "-1"] {
+        let values = FormValues {
+            steps_text: text.to_owned(),
+            ..defaults()
+        };
+        let message = form_from_values(&values).unwrap_err();
+        assert!(message.contains("Steps"), "{text}: {message}");
+    }
+}
+
+#[test]
+fn the_run_card_summary_names_the_steps_after_the_refine_steps() {
+    let values = FormValues {
+        steps_text: "4".to_owned(),
+        seed_text: "9".to_owned(),
+        ..defaults()
+    };
+    let form = form_from_values(&values).expect("typed values read");
+    let summary = run_card_summary(&form);
+    assert!(
+        summary.contains("refine steps \u{b7} 4 steps \u{b7} seed 9"),
+        "{summary}"
+    );
+    assert!(summary.starts_with("8 paths"), "{summary}");
 }
 
 // --- the stored runs ---
@@ -302,6 +351,93 @@ fn the_first_scoring_event_at_zero_is_not_a_restart() {
     assert!(RunProgress::default().as_event().is_none());
 }
 
+/// An event of step `step` of `steps`.
+fn at(
+    step: usize,
+    steps: usize,
+    stage: ExploreStage,
+    done: usize,
+    total: usize,
+) -> ExploreProgress {
+    ExploreProgress {
+        stage,
+        family: None,
+        done,
+        total,
+        step,
+        steps,
+    }
+}
+
+#[test]
+fn a_new_step_restarts_the_count_of_the_same_stage() {
+    let mut progress = RunProgress::default();
+    progress.apply(at(1, 3, ExploreStage::Trying, 0, 100));
+    progress.apply(at(1, 3, ExploreStage::Trying, 90, 100));
+    progress.apply(at(2, 3, ExploreStage::Trying, 3, 80));
+    assert_eq!((progress.step, progress.steps), (2, 3));
+    assert_eq!((progress.done, progress.total), (3, 80));
+    assert!(!progress.restarted);
+}
+
+#[test]
+fn the_next_design_of_a_step_restarts_the_count_at_its_opening_event() {
+    let mut progress = RunProgress::default();
+    progress.apply(at(2, 3, ExploreStage::Trying, 0, 80));
+    progress.apply(at(2, 3, ExploreStage::Trying, 60, 80));
+    progress.apply(at(2, 3, ExploreStage::Trying, 0, 80));
+    assert_eq!(progress.done, 0);
+    assert!(
+        !progress.restarted,
+        "only scoring restarts mean a fall back"
+    );
+    progress.apply(at(2, 3, ExploreStage::Trying, 2, 80));
+    assert_eq!(progress.done, 2);
+}
+
+#[test]
+fn a_late_smaller_count_of_a_step_does_not_lower_it() {
+    let mut progress = RunProgress::default();
+    progress.apply(at(2, 3, ExploreStage::Refining, 0, 40));
+    progress.apply(at(2, 3, ExploreStage::Refining, 25, 40));
+    progress.apply(at(2, 3, ExploreStage::Refining, 19, 40));
+    assert_eq!(progress.done, 25);
+}
+
+#[test]
+fn a_scoring_restart_inside_a_step_is_the_fall_back_but_a_new_step_is_not() {
+    let mut progress = RunProgress::default();
+    progress.apply(at(1, 3, ExploreStage::Scoring, 0, 10));
+    progress.apply(at(1, 3, ExploreStage::Scoring, 4, 10));
+    progress.apply(at(2, 3, ExploreStage::Scoring, 0, 10));
+    assert!(!progress.restarted);
+    progress.apply(at(2, 3, ExploreStage::Scoring, 4, 10));
+    progress.apply(at(2, 3, ExploreStage::Scoring, 0, 10));
+    assert!(progress.restarted);
+    assert_eq!(progress.done, 0);
+}
+
+#[test]
+fn the_event_carries_the_step_and_the_steps_of_the_run() {
+    let mut progress = RunProgress::default();
+    progress.apply(at(3, 5, ExploreStage::Choosing, 1, 1));
+    let event = progress.as_event().expect("an event came");
+    assert_eq!((event.step, event.steps), (3, 5));
+    assert_eq!(event.stage, ExploreStage::Choosing);
+}
+
+#[test]
+fn a_run_of_one_step_reads_as_it_always_did() {
+    let mut progress = RunProgress::default();
+    assert_eq!((progress.step, progress.steps), (1, 1));
+    progress.apply(event(ExploreStage::Trying, 0, 100));
+    progress.apply(event(ExploreStage::Trying, 40, 100));
+    progress.apply(event(ExploreStage::Trying, 38, 100));
+    assert_eq!(progress.done, 40);
+    let shown = progress.as_event().expect("an event came");
+    assert_eq!((shown.step, shown.steps), (1, 1));
+}
+
 // --- the mapping of the view types ---
 
 #[test]
@@ -353,13 +489,48 @@ fn a_card_maps_field_by_field() {
         has_warning: true,
         rocked_axis: 2,
         rocked_tilt_deg: -10,
+        steps: 3,
     };
     let mapped = card(&view);
     assert_eq!(mapped.id, 4);
     assert_eq!(mapped.title.as_str(), "Culet facets");
     assert!(mapped.angles_only && mapped.has_warning);
     assert_eq!((mapped.rocked_axis, mapped.rocked_tilt_deg), (2, -10));
+    assert_eq!(mapped.steps, 3);
     assert_eq!(slint::Model::row_count(&mapped.badges), 1);
+}
+
+#[test]
+fn a_step_row_maps_number_phrase_chips_and_last() {
+    let chip_view = ChipView {
+        label: "Brilliance".to_owned(),
+        value: "84.1".to_owned(),
+        change: "\u{2212}0.8".to_owned(),
+        text: "Brilliance 84.1 \u{2212}0.8".to_owned(),
+        tone: DeltaTone::Worse,
+        tooltip: String::new(),
+    };
+    let view = StepRowView {
+        number: 2,
+        phrase: "Smaller table".to_owned(),
+        chips: vec![chip_view],
+        last: true,
+    };
+    let mapped = step_row(&view);
+    assert_eq!(mapped.number, 2);
+    assert_eq!(mapped.phrase.as_str(), "Smaller table");
+    assert!(mapped.last);
+    assert_eq!(slint::Model::row_count(&mapped.chips), 1);
+    let first = slint::Model::row_data(&mapped.chips, 0).expect("one chip");
+    assert_eq!((first.tone, first.direction), (2, -1));
+    let open = step_row(&StepRowView {
+        number: 1,
+        phrase: "Culet facets".to_owned(),
+        chips: Vec::new(),
+        last: false,
+    });
+    assert!(!open.last);
+    assert_eq!(slint::Model::row_count(&open.chips), 0);
 }
 
 #[test]

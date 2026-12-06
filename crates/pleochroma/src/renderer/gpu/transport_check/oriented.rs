@@ -367,3 +367,20 @@ pub fn run_oriented(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<Or
     }
     acc.finish()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oriented_bank_has_both_outcomes() {
+        // Anti-vacuous guard: the bank must hold scattered and unscattered cases.
+        let cases = build_cases();
+        let scattered = cases
+            .iter()
+            .filter(|case| cpu_outputs(case)[20] == 1.0)
+            .count();
+        assert!(scattered > 0, "no case scatters");
+        assert!(scattered < cases.len(), "every case scatters");
+    }
+}

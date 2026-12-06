@@ -65,6 +65,53 @@ pub(in crate::gui) struct EffectiveAxes {
     pub(in crate::gui) gamma: Vec3,
     /// The Second Axis (alpha) of a biaxial stone: perpendicular to `gamma`.
     pub(in crate::gui) alpha: Option<Vec3>,
+    /// The angle `V` in radians between each optic axis of a biaxial stone and `gamma`, at
+    /// [`OPTIC_AXIS_WAVELENGTH_NM`]; `None` for a uniaxial stone.
+    pub(in crate::gui) optic_half_angle: Option<f32>,
+}
+
+/// The wavelength, in nm, at which the optic axes are shown: the sodium D line, where gem
+/// indices are quoted.
+const OPTIC_AXIS_WAVELENGTH_NM: f32 = 589.3;
+
+impl EffectiveAxes {
+    /// The Y (beta) direction of a biaxial stone, `gamma x alpha` as the indicatrix frame builds it.
+    #[must_use]
+    pub(in crate::gui) fn beta(&self) -> Option<Vec3> {
+        self.alpha
+            .map(|alpha| self.gamma.normalize_or_zero().cross(alpha))
+    }
+
+    /// The two optic axes of a biaxial stone: in the plane of `gamma` and `alpha`, at `V` on
+    /// either side of `gamma`.
+    #[must_use]
+    pub(in crate::gui) fn optic_axes(&self) -> Option<[Vec3; 2]> {
+        let alpha = self.alpha?;
+        let (sin, cos) = self.optic_half_angle?.sin_cos();
+        let gamma = self.gamma.normalize_or_zero();
+        Some([gamma * cos + alpha * sin, gamma * cos - alpha * sin])
+    }
+}
+
+/// The angle `V` in radians between each optic axis and the `n_gamma` direction.
+///
+/// From `cos^2 V = n_alpha^2 (n_gamma^2 - n_beta^2) / (n_beta^2 (n_gamma^2 - n_alpha^2))`: `0` when
+/// `n_beta` equals `n_alpha` (both axes along gamma), a right angle when it equals `n_gamma`.
+/// `None` when the indices do not spread.
+fn optic_axis_angle(n_alpha: f32, n_beta: f32, n_gamma: f32) -> Option<f32> {
+    let (a, b, g) = (n_alpha * n_alpha, n_beta * n_beta, n_gamma * n_gamma);
+    let denominator = b * (g - a);
+    if denominator <= 0.0 || !denominator.is_finite() {
+        return None;
+    }
+    let cos_squared = (a * (g - b) / denominator).clamp(0.0, 1.0);
+    Some(cos_squared.sqrt().acos())
+}
+
+/// The optic-axis angle of `material`, `None` unless it is biaxial.
+fn material_optic_axis_angle(material: &GemMaterial) -> Option<f32> {
+    let indicatrix = material.biaxial_indicatrix(OPTIC_AXIS_WAVELENGTH_NM)?;
+    optic_axis_angle(indicatrix.n_alpha, indicatrix.n_beta, indicatrix.n_gamma)
 }
 
 /// The material the render context traces, as the Stone tab sees it.
@@ -128,7 +175,11 @@ pub(in crate::gui) fn effective_axes(
                 turn,
             )
         });
-        return Some(EffectiveAxes { gamma, alpha });
+        return Some(EffectiveAxes {
+            gamma,
+            alpha,
+            optic_half_angle: material_optic_axis_angle(material),
+        });
     }
     let gamma = material.c_axis;
     let alpha = biaxial.then(|| {
@@ -136,7 +187,11 @@ pub(in crate::gui) fn effective_axes(
             .alpha_axis
             .unwrap_or_else(|| alpha_axis_from_turn(gamma, 0.0))
     });
-    Some(EffectiveAxes { gamma, alpha })
+    Some(EffectiveAxes {
+        gamma,
+        alpha,
+        optic_half_angle: material_optic_axis_angle(material),
+    })
 }
 
 // --- The design's width direction ---------------------------------------------------------
@@ -263,6 +318,7 @@ pub(in crate::gui) fn refresh_section(ui: &MainWindow, render_ctx: &Arc<Mutex<Re
     let model = ui.global::<CrystalAxisModel>();
     let Some(material) = material.filter(is_c_axis_override_available) else {
         model.set_biaxial(false);
+        model.set_biaxial_text(SharedString::new());
         set_color_presets(&model, &[]);
         model.set_width_preset_available(false);
         model.set_active_preset(-1);
@@ -288,6 +344,11 @@ pub(in crate::gui) fn refresh_section(ui: &MainWindow, render_ctx: &Arc<Mutex<Re
         )
     });
     model.set_biaxial(biaxial);
+    model.set_biaxial_text(
+        pleochroma_cut_core::biaxial_axes_text(&material)
+            .unwrap_or_default()
+            .into(),
+    );
     set_color_presets(&model, &presets);
     model.set_width_preset_available(width_azimuth.is_some());
     model.set_active_preset(active_preset(axis, second, width_azimuth, &presets));
@@ -511,6 +572,40 @@ pub(in crate::gui) fn setup(ui: &MainWindow, render_ctx: &Arc<Mutex<RenderContex
 mod tests {
     use super::*;
     use pleochroma_cut_core::{ColorPresetId, PrincipalDirection, orientation_through_table};
+
+    /// The optic-axis angle meets its limits and a textbook value: forsterite-rich peridot
+    /// (1.654, 1.672, 1.690) has 2V close to 90 degrees.
+    #[test]
+    fn the_optic_axis_angle_meets_its_limits() {
+        let degrees = |n: [f32; 3]| optic_axis_angle(n[0], n[1], n[2]).map(f32::to_degrees);
+        assert!(degrees([1.5, 1.5, 1.6]).is_some_and(|v| v.abs() < 1e-3));
+        assert!(degrees([1.5, 1.6, 1.6]).is_some_and(|v| (v - 90.0).abs() < 1e-3));
+        assert!(degrees([1.654, 1.672, 1.690]).is_some_and(|v| (v - 45.0).abs() < 1.5));
+        assert_eq!(optic_axis_angle(1.6, 1.6, 1.6), None);
+    }
+
+    /// The two optic axes lie in the gamma-alpha plane at V either side of gamma, and beta is
+    /// perpendicular to both gamma and alpha.
+    #[test]
+    fn the_optic_axes_and_beta_follow_the_frame() {
+        let axes = EffectiveAxes {
+            gamma: Vec3::Y,
+            alpha: Some(Vec3::X),
+            optic_half_angle: Some(30.0_f32.to_radians()),
+        };
+        let [first, second] = axes.optic_axes().expect("a biaxial stone");
+        assert!((first.dot(Vec3::Y) - 30.0_f32.to_radians().cos()).abs() < 1e-6);
+        assert!((first.x + second.x).abs() < 1e-6 && first.z.abs() < 1e-6);
+        let beta = axes.beta().expect("a biaxial stone");
+        assert!(beta.dot(Vec3::Y).abs() < 1e-6 && beta.dot(Vec3::X).abs() < 1e-6);
+        let uniaxial = EffectiveAxes {
+            gamma: Vec3::Y,
+            alpha: None,
+            optic_half_angle: None,
+        };
+        assert_eq!(uniaxial.optic_axes(), None);
+        assert_eq!(uniaxial.beta(), None);
+    }
 
     fn tanzanite() -> GemMaterial {
         GemMaterial::by_name("Tanzanite").expect("a built-in material")

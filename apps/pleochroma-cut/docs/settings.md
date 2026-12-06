@@ -408,12 +408,14 @@ there longer than 60 s is given up by the desktop (rendered locally under
 
 `remote_batch_lanes_user_set` (default `false`, set to `true` by the spin box) records
 that the user chose a lane count. Until then a preview batch against a remote GPU worker
-uses 2 dispatchers instead of `remote_batch_lanes` (a CPU worker or coordinator keeps it):
-the batched requests below keep the GPU busy with few connections. `remote_preview_batch_size`
+uses 1 dispatcher instead of `remote_batch_lanes` (a CPU worker or coordinator keeps it): the
+batched requests below keep the GPU busy on one connection. `remote_preview_batch_size`
 (default `10`, limited to 1..=32) is the "Pictures per Preview Request" spin box: how many
-pictures one protocol v24 `BatchRenderRequest` carries; each dispatcher keeps two such
-requests in flight on one persistent connection. A coordinator takes no batches, so
-previews against one are sent a picture at a time.
+pictures one `BatchRenderRequest` carries at most. A dispatcher keeps as many pictures
+outstanding on one persistent connection as the worker's batch credits (the `batch_credits`
+of its `WELCOME`) allow, whole designs per request, and sends again as pictures are answered.
+The worker delivers each picture as it finishes. A coordinator takes no batches, so previews
+against one are sent a picture at a time.
 
 **Migration.** A file written before the single-endpoint model carries a
 `[[settings.remote_workers]]` list. It still loads: the FIRST entry becomes `remote` (it was the only one any

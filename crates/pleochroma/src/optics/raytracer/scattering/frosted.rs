@@ -39,10 +39,13 @@ use glam::Vec3;
 /// `pub(crate)`: `renderer::gpu::transport_check`'s Tier 2 ULP check compares this real
 /// function against `shaders/transport_physics/03_dispersion_absorption_frosted.wgsl`'s
 /// translation. Visibility only.
-#[allow(
-    dead_code,
-    reason = "the CPU tracer's ground events go through `surface::ground`; this is the reference \
-              the frosted GPU checks and the tests call"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the CPU tracer's ground events go through `surface::ground`; only the tests \
+                  call this reference of the frosted GPU twin"
+    )
 )]
 pub(crate) fn cosine_weighted_hemisphere(u1: f32, u2: f32, n: Vec3) -> Vec3 {
     let r = u1.sqrt();
@@ -102,10 +105,13 @@ pub(crate) fn cosine_weighted_hemisphere(u1: f32, u2: f32, n: Vec3) -> Vec3 {
 /// `/t_unpol` rescale, exactly like
 /// [`nee_contribution_hg_scatter`](super::nee_contribution_hg_scatter)'s identical
 /// precondition on its own `stokes` argument).
-#[allow(
-    dead_code,
-    reason = "the CPU tracer's ground events go through `surface::ground`; this is the reference \
-              the frosted GPU checks and the tests call"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the CPU tracer's ground events go through `surface::ground`; only the tests \
+                  call this reference of the frosted GPU twin"
+    )
 )]
 #[expect(
     clippy::too_many_arguments,
@@ -291,10 +297,13 @@ pub(crate) fn nee_contribution_frosted_exterior(
 // `pub(crate)`: `renderer::gpu::transport_check`'s Tier 2 ULP check compares this real
 // function against `shaders/transport_physics/03_dispersion_absorption_frosted.wgsl`'s
 // translation. Visibility only.
-#[allow(
-    dead_code,
-    reason = "the CPU tracer's ground events go through `surface::ground`; this is the reference \
-              the frosted GPU checks and the tests call"
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the CPU tracer's ground events go through `surface::ground`; only the tests \
+                  call this reference of the frosted GPU twin"
+    )
 )]
 #[expect(
     clippy::too_many_arguments,

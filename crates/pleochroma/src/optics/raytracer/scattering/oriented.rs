@@ -47,7 +47,7 @@ use super::{
         color::{integrate_channels_to_xyz, integrate_channels_to_xyz_families},
         environment::EnvironmentSource,
         refraction::{RayMaterialContext, RayWavelengthCache},
-        sampling::{DISTANCE_SAMPLE_STREAM, PHASE_DIR_U_STREAM, PHASE_DIR_V_STREAM, hash_u32},
+        sampling::{DISTANCE_SAMPLE_STREAM, PHASE_DIR_U_STREAM, PHASE_DIR_V_STREAM, unit_draw},
         transport::apply_russian_roulette,
     },
     NeeContext,
@@ -91,9 +91,11 @@ static RANDOM_AXES: LazyLock<[Vec3; RANDOM_NEEDLE_AXES]> = LazyLock::new(|| {
     std::array::from_fn(|i| {
         let z = (i as f32 + 0.5) / RANDOM_NEEDLE_AXES as f32;
         // Separate multiply and subtract, as in the WGSL twins (`11_oriented_scattering.wgsl`,
-        // `12_bragg_domains.wgsl`): a fused `mul_add` rounds differently. `allow`, not `expect`,
-        // because some clippy versions do not raise this lint.
-        #[allow(clippy::suboptimal_flops)]
+        // `12_bragg_domains.wgsl`): a fused `mul_add` rounds differently.
+        #[expect(
+            clippy::suboptimal_flops,
+            reason = "the WGSL twins and the pinned goldens use this exact arithmetic"
+        )]
         let r = (1.0 - z * z).max(0.0).sqrt();
         let (sin, cos) = (i as f32 * GOLDEN_ANGLE).sin_cos();
         Vec3::new(r * cos, r * sin, z)
@@ -124,8 +126,8 @@ fn unit(x: f32) -> f32 {
 
 /// The unit random of the RNG stream `stream` at `(rng_seed, bounce)`, exactly as the other
 /// streams of this tree draw theirs.
-pub(super) fn stream_draw(rng_seed: u32, bounce: u32, stream: u32) -> f32 {
-    (hash_u32(rng_seed ^ hash_u32(bounce ^ stream)) as f32) / 4_294_967_295.0
+pub(super) const fn stream_draw(rng_seed: u32, bounce: u32, stream: u32) -> f32 {
+    unit_draw(rng_seed, bounce, stream)
 }
 
 /// The direction-dependent factor of a family's extinction for the propagation direction `w`:

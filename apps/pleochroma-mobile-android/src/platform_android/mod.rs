@@ -10,8 +10,8 @@
 //!   the tracer log while its switch is on.
 //!
 //! Requests the user must answer (pick, save) are asynchronous: the Kotlin call returns
-//! at once and the answer arrives later through `natives`. The other services (share,
-//! print, clipboard, keep-awake, thermal, open URL, device facts, last exit, e-mail) are
+//! at once and the answer arrives later through `natives`. The other services (share, the
+//! kept copy of an exported picture, print, clipboard, keep-awake, thermal, open URL, device facts, last exit, e-mail) are
 //! synchronous JNI calls; Kotlin hops to the UI thread itself where Android requires it.
 
 pub mod back;
@@ -30,9 +30,9 @@ use pleochroma_mobile_core::platform::{
 use slint::android::AndroidApp;
 
 use jvm::{
-    Jvm, SIG_CACHE_DIR, SIG_COMPOSE_EMAIL, SIG_CREATE_DOCUMENT, SIG_KEEP_SCREEN_ON, SIG_LAST_EXIT,
-    SIG_ONE_STRING, SIG_OPEN_DOCUMENTS, SIG_PRINT_HTML, SIG_SHARE, SIG_THERMAL_HEADROOM,
-    error_message, into_unit, new_byte_array,
+    Jvm, SIG_CACHE_DIR, SIG_COMPOSE_EMAIL, SIG_CREATE_DOCUMENT, SIG_KEEP_PICTURE_COPY,
+    SIG_KEEP_SCREEN_ON, SIG_LAST_EXIT, SIG_ONE_STRING, SIG_OPEN_DOCUMENTS, SIG_PRINT_HTML,
+    SIG_SHARE, SIG_THERMAL_HEADROOM, error_message, into_unit, new_byte_array,
 };
 
 pub use logging::init as init_logging;
@@ -174,6 +174,26 @@ impl pleochroma_mobile_core::platform::Platform for AndroidPlatform {
             )?;
             error_message(env, value)
         }))
+    }
+
+    fn keep_picture_copy(&self, file: &OutgoingFile) -> Result<String, PlatformError> {
+        let answer = self.jvm.with_env(|env, activity| {
+            let name = JString::new(env, &file.suggested_name)?;
+            let mime = JString::new(env, &file.mime)?;
+            let bytes = new_byte_array(env, &file.bytes)?;
+            let value = env.call_method(
+                activity,
+                jni_str!("keepPictureCopy"),
+                SIG_KEEP_PICTURE_COPY,
+                &[
+                    JValue::Object(&name),
+                    JValue::Object(&mime),
+                    JValue::Object(&bytes),
+                ],
+            )?;
+            error_message(env, value)
+        })?;
+        jvm::parse_picture_copy(answer.as_deref().unwrap_or_default())
     }
 
     fn print_html(&self, title: &str, html: &str) -> Result<(), PlatformError> {

@@ -423,8 +423,8 @@ mod tests {
 
     /// FNV-1a 64 over `bytes` -- a dependency-free fingerprint for the pin below.
     fn fnv1a64(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, &b| {
-            (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        bytes.iter().fold(crate::fnv::FNV1A_OFFSET, |hash, &b| {
+            (hash ^ u64::from(b)).wrapping_mul(crate::fnv::FNV1A_PRIME)
         })
     }
 

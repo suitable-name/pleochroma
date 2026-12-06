@@ -65,6 +65,7 @@ fn girdle_mm(design: &Design) -> (Option<(f64, f64)>, f64) {
 
 /// Tier indices in [`ConstraintTier::standard_round_brilliant`]'s own table.
 const TABLE: usize = 0;
+const UPPER_GIRDLE: usize = 3;
 const GIRDLE: usize = 4;
 const PAVILION_MAIN: usize = 5;
 const LOWER_GIRDLE: usize = 6;
@@ -126,6 +127,46 @@ fn girdle_thickness_mm_target_reaches_the_girdle_line_thickness() {
     );
     // The band, V-scallops and all, is much thicker: it is not what was targeted.
     assert!(band > 0.4, "band {band:.4} mm");
+}
+
+/// A girdle thickness on a crown tier above what the other tiers leave is refused by name:
+/// the brilliant's crown mains, at their fixed scale value, hold its girdle, and its upper
+/// girdle facets can only cut into it. The refusal names the thickest girdle a trial measured
+/// and sends the cutter to the girdle tier.
+#[test]
+fn a_crown_tiers_girdle_thickness_beyond_its_reach_is_refused_by_name() {
+    let mut design = standard_round_brilliant_6_5mm_girdle();
+    author_target_as_the_editor_does(
+        &mut design,
+        UPPER_GIRDLE,
+        TierTarget::GirdleThicknessRatio(0.5),
+    );
+    let Err(error) = design.resolved_meet_tier_inputs() else {
+        panic!("no crown tier makes a girdle half as thick as the stone is wide");
+    };
+    let TargetResolveError::GirdleOutOfReach {
+        tier_index,
+        wanted,
+        closest,
+    } = &error
+    else {
+        panic!("expected GirdleOutOfReach, got {error:?}");
+    };
+    assert_eq!(*tier_index, UPPER_GIRDLE);
+    assert_eq!(wanted, "50%");
+    let thickest: f64 = closest
+        .strip_suffix('%')
+        .and_then(|number| number.parse().ok())
+        .unwrap_or_else(|| panic!("the thickest girdle is a share: {closest}"));
+    assert!(
+        thickest > 0.0 && thickest < 50.0,
+        "thickest girdle {closest}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("put the thickness on the girdle tier"),
+        "{message}"
+    );
 }
 
 /// An unlevel girdle is targeted at its thinnest line point: where G1 meets G2 on

@@ -87,6 +87,11 @@ fn solve_candidate(design: Design) -> Result<Work, GateFailure> {
     {
         return Err(GateFailure::whole(GateFailureKind::Solve));
     }
+    work_from_solved(design, solved)
+}
+
+/// Step 2: reads the closed stone of a design and its solve, without solving again.
+fn work_from_solved(design: Design, solved: Vec<SolvedTier>) -> Result<Work, GateFailure> {
     let Some(reading) = read_stone(&design, &solved) else {
         return Err(GateFailure::whole(GateFailureKind::NotClosed));
     };
@@ -166,6 +171,15 @@ fn level_step(
 
 /// Step 5: the girdle band, its walls and the outline. Returns whether the outline changed.
 fn band_step(base: &BaseAnalysis, work: &Work, family: MoveFamily) -> Result<bool, GateFailure> {
+    band_checks(base, work, family.changes_outline())
+}
+
+/// The checks of step 5, with the outline allowed to change or not.
+fn band_checks(
+    base: &BaseAnalysis,
+    work: &Work,
+    outline_may_change: bool,
+) -> Result<bool, GateFailure> {
     let overall = work.reading.metrics.girdle_thickness;
     if let Some(start) = base.girdle_thickness.filter(|start| *start > 0.0)
         && !overall.is_some_and(|now| now > 0.0 && now >= GATE_MIN_GIRDLE_FRACTION * start)
@@ -192,7 +206,7 @@ fn band_step(base: &BaseAnalysis, work: &Work, family: MoveFamily) -> Result<boo
         }
     }
     let changed = !outline_equal(&base.outline, &outline_of(&work.design, &work.solved));
-    if changed && !family.changes_outline() {
+    if changed && !outline_may_change {
         return Err(GateFailure::whole(GateFailureKind::OutlineChanged));
     }
     Ok(changed)
@@ -423,6 +437,43 @@ pub fn check_stone(
         design: work.design,
         solved: work.solved,
     })
+}
+
+/// Gate steps 3 to 5 of a stone that passed the gate against its parent, held against the run's
+/// base: no slow drift over several steps.
+///
+/// Step 3 compares the floating tiers the stone holds with the base's (no second snap: the stone is
+/// already gated), step 4 the girdle state, step 5 rebuilds the stone's reading from its design and
+/// solve (no new solve) and runs the band checks against `root`. The outline may change only when
+/// `chain_has_girdle_move`.
+///
+/// # Errors
+///
+/// The [`GateFailure`] of the first step the stone fails against `root`.
+pub(super) fn root_guard(
+    root: &BaseAnalysis,
+    stone: &GatedStone,
+    rules: GateRules,
+    chain_has_girdle_move: bool,
+) -> Result<(), GateFailure> {
+    if rules.keep_meet_points && stone.gated.floating.len() > root.floating.len() {
+        return Err(GateFailure::new(
+            GateFailureKind::MoreFloatingTiers,
+            stone.gated.floating.clone(),
+        ));
+    }
+    let work = work_from_solved(stone.design.clone(), stone.solved.clone())?;
+    if root.girdle_state() == GirdleState::Level && stone.gated.girdle != GirdleState::Level {
+        let level = work.design.girdle_level_in(
+            &work.solved,
+            &work.reading.planes,
+            &work.reading.mesh,
+            &work.reading.metrics,
+        );
+        let cut_in = level.as_ref().map_or_default(|held| held.cut_in.clone());
+        return Err(GateFailure::new(GateFailureKind::GirdleNotLevel, cut_in));
+    }
+    band_checks(root, &work, chain_has_girdle_move).map(|_| ())
 }
 
 /// [`check`] with the switches of a run: `rules.keep_meet_points` off lets a candidate float more

@@ -327,7 +327,9 @@ impl GpuTransportParams {
     /// map, not the Daylight + Sun rig) and for a convex stone (no tools: the kernels do not
     /// probe a leaf for re-entry). The CPU tracer declines exactly the same stones (a stone with
     /// tools runs the branching estimator on every engine), so a hybrid frame never mixes
-    /// estimators. Any other dispatch runs [`Estimator::Branching`], which is every dispatch as
+    /// estimators. This function cannot see a Tray Reflection (it has no mirror input); the CPU
+    /// tracer declines that too, and the frame layer applies the same gate before any dispatch
+    /// (`gpu::frame::renderer::collect_applies`, its `tray_mirror` term). Any other dispatch runs [`Estimator::Branching`], which is every dispatch as
     /// it was. Call this LAST in a builder chain: it reads the environment
     /// mode, the studio model and the tool count.
     #[must_use]

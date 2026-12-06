@@ -197,13 +197,13 @@ export component TierFormTab inherits VerticalLayout {
         text: "Scale value: a plane offset along this facet's normal, in model units (girdle half-width = 1) -- not a caliper dimension.";
     }
     if InspectorModel.tier-constraint-kind == 3: InfoLine {
-        text: "Depth: this facet's plane offset in mm, converted through the design's girdle diameter (set one in the Preform tab).";
+        text: "Depth: this facet's plane offset in mm, converted through the design's girdle width (set it on the Preform tab).";
     }
     if InspectorModel.tier-constraint-kind == 4: InfoLine {
-        text: "Girdle thickness: this tier's mast is searched until the girdle is this thick at its girdle line, at the thinnest point there. Type millimeters (needs a girdle diameter), or a share of the stone's width with a percent sign, for example 2% (needs no stone size). Costs several solves.";
+        text: "Girdle thickness: this tier's mast is searched until the girdle is this thick at its girdle line, at the thinnest point there. Type millimeters (needs a girdle width), or a share of the stone's width with a percent sign, for example 2% (needs no stone size). Costs several solves.";
     }
     if InspectorModel.tier-constraint-kind == 5: InfoLine {
-        text: "Table width: this tier's mast is searched until the table facet is this wide. Type millimeters (needs a girdle diameter), or a share of the stone's width with a percent sign, for example 55% (needs no stone size). Costs several solves.";
+        text: "Table width: this tier's mast is searched until the table facet is this wide. Type millimeters (needs a girdle width), or a share of the stone's width with a percent sign, for example 55% (needs no stone size). Costs several solves.";
     }
     if InspectorModel.tier-constraint-kind == 6: InfoLine {
         text: "Center point: the facets of this tier are cut until they meet in one point on the stone's axis, the way a pavilion or a crown is started. It needs no number: the program places the tier, and where it places it changes nothing about the stone. When another tier of the same block states a depth, this tier follows from its meets instead.";

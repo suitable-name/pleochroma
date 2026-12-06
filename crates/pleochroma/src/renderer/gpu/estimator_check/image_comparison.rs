@@ -47,8 +47,9 @@ pub struct ImageComparisonResult {
     /// Gpu samples per pixel.
     pub gpu_samples_per_pixel: u32,
     /// Image-aggregate mean z (averaged over every pixel's per-pixel z). The per-pixel
-    /// statistics below are luminance; a comparison built by `compute_image_comparison_result`
-    /// reports the aggregate of whichever of X, Y and Z is farthest from zero here.
+    /// statistics below are luminance, or those of X or Z when only that component fails them; a
+    /// comparison built by `compute_image_comparison_result` reports the aggregate of whichever
+    /// of X, Y and Z is farthest from zero here.
     pub mean_z: f64,
     /// Over 3 sigma count.
     pub over_3_sigma_count: usize,
@@ -747,10 +748,12 @@ pub(super) fn run_image_comparison_hdr_for(
 
 /// The comparison of two sample sets on luminance (Y), with the aggregate rule over X, Y and Z.
 ///
-/// The per-pixel statistics (failing count, clusters, maximum) are those of Y. The reported
-/// `mean_z` is the image-aggregate mean z of the component whose magnitude is largest, X, Y or
-/// Z, so a uniform factor error or a color shift that leaves Y alone fails the aggregate bound
-/// of [`ImageComparisonResult::passed`]. A non-finite mean z of any component wins.
+/// The per-pixel statistics (failing count, clusters, maximum) are those of Y, unless Y passes the
+/// per-pixel criteria and X or Z does not: then that component's statistics are reported, so a
+/// color error that is zero-mean over the image still fails. The reported `mean_z` is the
+/// image-aggregate mean z of the component whose magnitude is largest, X, Y or Z, so a uniform
+/// factor error or a color shift that leaves Y alone fails the aggregate bound of
+/// [`ImageComparisonResult::passed`]. A non-finite mean z of any component wins.
 pub(super) fn compute_image_comparison_result(
     width: u32,
     height: u32,
@@ -768,11 +771,27 @@ pub(super) fn compute_image_comparison_result(
             channel,
         )
     };
+    let per_pixel_passes = |r: &ImageComparisonResult| {
+        passes_z_criteria(
+            r.over_3_sigma_count,
+            r.total_pixels,
+            r.over_3_sigma_expected,
+            &r.cluster_sizes,
+        )
+    };
     let mut result = component(1);
     for channel in [0, 2] {
-        let mean_z = component(channel).mean_z;
-        if mean_z.is_nan() || mean_z.abs() > result.mean_z.abs() {
-            result.mean_z = mean_z;
+        let other = component(channel);
+        if other.mean_z.is_nan() || other.mean_z.abs() > result.mean_z.abs() {
+            result.mean_z = other.mean_z;
+        }
+        // A color-only error that is zero-mean over the image (X high on one half and low on the
+        // other) passes the aggregate and Y: its per-pixel failures and clusters must fail.
+        if per_pixel_passes(&result) && !per_pixel_passes(&other) {
+            result.over_3_sigma_count = other.over_3_sigma_count;
+            result.cluster_sizes = other.cluster_sizes;
+            result.max_abs_z = other.max_abs_z;
+            result.max_abs_z_pixel = other.max_abs_z_pixel;
         }
     }
     result
@@ -888,6 +907,32 @@ mod aggregate_tests {
         let shifted = compute_image_comparison_result(SIDE, SIDE, SAMPLES, SAMPLES, &cpu, &gpu);
         assert!(shifted.mean_z > 1.0, "mean z {}", shifted.mean_z);
         assert!(!shifted.passed());
+    }
+
+    #[test]
+    fn a_zero_mean_color_bias_fails_the_per_pixel_rule() {
+        // X is high by `delta` on the left half and low by `delta` on the right half: the image
+        // mean is zero and Y is untouched, so only the per-pixel statistics of X can fail it.
+        let delta = 0.2f32;
+        let pixels = (SIDE * SIDE) as usize;
+        let per_pixel = SAMPLES as usize;
+        let mut cpu = Vec::with_capacity(pixels * per_pixel);
+        let mut gpu = Vec::with_capacity(pixels * per_pixel * 3);
+        for pixel in 0..pixels {
+            let left = (pixel % SIDE as usize) < (SIDE / 2) as usize;
+            let shift = if left { delta } else { -delta };
+            for sample in 0..per_pixel {
+                let v = pattern(pixel, sample);
+                cpu.push(Vec3::splat(v));
+                gpu.extend_from_slice(&[v + shift, v, v]);
+            }
+        }
+        let result = compute_image_comparison_result(SIDE, SIDE, SAMPLES, SAMPLES, &cpu, &gpu);
+        assert!(
+            result.over_3_sigma_count > 0,
+            "the X failures must be reported: {result:?}"
+        );
+        assert!(!result.passed(), "{result:?}");
     }
 }
 

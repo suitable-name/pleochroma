@@ -113,8 +113,13 @@ pub fn compare_2(sc: &mut Sc<'_, '_>) -> Result<Shot, String> {
     settle_compare(sc);
     let ui = sc.ui();
     let model = ui.global::<CompareModel>();
-    if model.get_tilt_available() {
-        press_pill(sc, "Tilt Average")?;
+    // The tilt average starts by itself with the comparison; the button is only there after a
+    // Cancel or a failure.
+    let going = model.get_tilt_running() || model.get_tilt_done();
+    if going || model.get_tilt_available() {
+        if !going {
+            press_pill(sc, "Tilt Average")?;
+        }
         let done = Sc::wait(TILT_SECS, || model.get_tilt_done());
         if !done {
             sc.note(format!(

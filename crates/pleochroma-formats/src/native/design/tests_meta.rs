@@ -597,6 +597,46 @@ fn the_writer_checks_the_attachment_lengths_without_decoding() {
     ));
 }
 
+/// The writer holds a hand-edited attachment table to its size and the shape of its hash only;
+/// the reader decodes and hashes it.
+#[test]
+fn a_hand_edited_hash_is_written_but_refused_on_read() {
+    let mut file = sample().with_attachments(&[blob("a.bin", vec![1, 2, 3, 4])]);
+    file.attachments[0].sha256 = "0".repeat(64);
+    let text = to_string(&file).expect("the writer checks the shape of the hash only");
+    assert!(matches!(
+        parse(&text),
+        Err(DesignFileError::Attachments(AttachmentsError::Entry {
+            problem: AttachmentProblem::HashMismatch,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        validate_extras(&file),
+        Err(DesignFileError::Attachments(AttachmentsError::Entry {
+            problem: AttachmentProblem::HashMismatch,
+            ..
+        }))
+    ));
+}
+
+/// Only names the writer accepts are safe to use as a path.
+#[test]
+fn extraction_safe_names_follow_the_writer_rules() {
+    for name in ["..", "a:b", "CON.pdf", "x.", "a/b", "", "tab\t.pdf"] {
+        assert!(!is_extraction_safe_name(name), "{name:?}");
+    }
+    assert!(is_extraction_safe_name("a.pdf"));
+}
+
+/// Padding is at most two characters: a run of four is not base64, whatever the size.
+#[test]
+fn a_run_of_padding_is_a_bad_encoding_not_a_size_mismatch() {
+    let mut table = AttachmentTable::from_blob(&blob("a.bin", Vec::new()));
+    table.data = "====".to_string();
+    assert_eq!(table.to_blob(), Err(AttachmentProblem::BadEncoding));
+}
+
 #[test]
 fn parse_verified_returns_the_blobs_of_one_pass() {
     let blobs = vec![

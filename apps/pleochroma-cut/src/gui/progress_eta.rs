@@ -96,6 +96,26 @@ impl EtaEstimator {
     /// better than a wrong one.
     #[must_use]
     pub fn eta(&self, now: Instant) -> Option<Duration> {
+        let fit = self.fit()?;
+        let now_x = now.duration_since(fit.first_time).as_secs_f64();
+        let fitted_now = fit.slope.mul_add(now_x, fit.intercept).max(0.0);
+        let remaining_fraction = (1.0 - fitted_now).max(0.0);
+        let remaining_secs = remaining_fraction / fit.slope;
+        if !remaining_secs.is_finite() {
+            return None;
+        }
+        Some(Duration::from_secs_f64(remaining_secs))
+    }
+
+    /// The fitted progress rate in fraction per second, under the same conditions as
+    /// [`Self::eta`] (`None` without a trustworthy forward slope).
+    #[must_use]
+    pub fn rate(&self) -> Option<f64> {
+        self.fit().map(|fit| fit.slope)
+    }
+
+    /// The least-squares line across the window, `None` when [`Self::eta`] has nothing to say.
+    fn fit(&self) -> Option<Fit> {
         let &(first_time, _) = self.observations.front()?;
         let &(last_time, _) = self.observations.back()?;
         let span = last_time.duration_since(first_time);
@@ -128,14 +148,11 @@ impl EtaEstimator {
         }
 
         let intercept = slope.mul_add(-mean_x, mean_y);
-        let now_x = now.duration_since(first_time).as_secs_f64();
-        let fitted_now = slope.mul_add(now_x, intercept).max(0.0);
-        let remaining_fraction = (1.0 - fitted_now).max(0.0);
-        let remaining_secs = remaining_fraction / slope;
-        if !remaining_secs.is_finite() {
-            return None;
-        }
-        Some(Duration::from_secs_f64(remaining_secs))
+        Some(Fit {
+            first_time,
+            slope,
+            intercept,
+        })
     }
 
     /// Clears every recorded observation -- called when a new, unrelated run starts
@@ -148,6 +165,71 @@ impl EtaEstimator {
         {
             self.opening = false;
         }
+    }
+}
+
+/// A least-squares line over an [`EtaEstimator`] window.
+struct Fit {
+    first_time: Instant,
+    slope: f64,
+    intercept: f64,
+}
+
+/// Two estimators for one batch whose designs finish on two engines: the local GPU or CPU and
+/// the remote worker.
+///
+/// Each is fed its own engine's completion count; the remaining time is what is left divided by
+/// the two rates added together, so a fast remote that joins late pulls the estimate down.
+#[derive(Debug, Default, Clone)]
+pub struct SplitEta {
+    local: EtaEstimator,
+    remote: EtaEstimator,
+}
+
+impl SplitEta {
+    /// Records the designs `local_done` and `remote_done` finished so far out of `total`.
+    pub fn observe(&mut self, now: Instant, local_done: u32, remote_done: u32, total: u32) {
+        if total == 0 {
+            return;
+        }
+        self.local
+            .observe(now, f64::from(local_done) / f64::from(total));
+        self.remote
+            .observe(now, f64::from(remote_done) / f64::from(total));
+    }
+
+    /// The time left for the `total - completed` designs still open, from the summed rates.
+    ///
+    /// An engine that has finished nothing yet adds no rate; one that has but lacks a trustworthy
+    /// fit makes the whole estimate `None` ("estimating"). `None` also when the summed rate is
+    /// not positive.
+    #[must_use]
+    pub fn eta(
+        &self,
+        local_done: u32,
+        remote_done: u32,
+        completed: u32,
+        total: u32,
+    ) -> Option<Duration> {
+        if total == 0 || completed >= total {
+            return None;
+        }
+        let rate = |estimator: &EtaEstimator, done: u32| {
+            if done == 0 {
+                Some(0.0)
+            } else {
+                estimator.rate()
+            }
+        };
+        let rate_sum = rate(&self.local, local_done)? + rate(&self.remote, remote_done)?;
+        if rate_sum <= 0.0 {
+            return None;
+        }
+        let remaining_fraction = f64::from(total - completed) / f64::from(total);
+        let remaining_secs = remaining_fraction / rate_sum;
+        remaining_secs
+            .is_finite()
+            .then(|| Duration::from_secs_f64(remaining_secs))
     }
 }
 
@@ -207,8 +289,49 @@ pub fn batch_eta_label(completed: u32, total: u32, eta: Option<Duration>) -> Str
 
 #[cfg(test)]
 mod tests {
-    use super::{EtaEstimator, batch_eta_label, format_eta};
+    use super::{EtaEstimator, SplitEta, batch_eta_label, format_eta};
     use std::time::{Duration, Instant};
+
+    /// Local and remote at 0.01 design fraction per second each add up: 0.5 left at 0.02 per
+    /// second is 25 s, where the local rate alone would say 50 s.
+    #[test]
+    fn split_eta_adds_the_local_and_remote_rates() {
+        let start = Instant::now();
+        let mut eta = SplitEta::default();
+        // Total 1000 designs: 10 per second would be 0.01 fraction; use 10 each per 1 s.
+        for t in 0..=9u32 {
+            eta.observe(
+                start + Duration::from_secs(u64::from(t)),
+                10 * t,
+                10 * t,
+                1000,
+            );
+        }
+        // After 9 s: 90 local + 90 remote = 180 done; 820 left at 20 per second = 41 s.
+        let remaining = eta.eta(90, 90, 180, 1000).expect("both rates are known");
+        assert!(
+            (remaining.as_secs_f64() - 41.0).abs() < 1e-6,
+            "expected 41 s, got {remaining:?}"
+        );
+    }
+
+    #[test]
+    fn split_eta_ignores_an_engine_that_finished_nothing_and_waits_for_one_that_did() {
+        let start = Instant::now();
+        let mut eta = SplitEta::default();
+        for t in 0..=9u32 {
+            eta.observe(start + Duration::from_secs(u64::from(t)), 10 * t, 0, 1000);
+        }
+        // Local only: 10 per second, 910 left is 91 s.
+        let local_only = eta.eta(90, 0, 90, 1000).expect("local rate alone");
+        assert!((local_only.as_secs_f64() - 91.0).abs() < 1e-6);
+        // The remote claims a finished design but has no window yet: no estimate.
+        let fresh = SplitEta::default();
+        assert!(fresh.eta(0, 1, 1, 1000).is_none());
+        // Nothing finished anywhere, or everything finished: no estimate.
+        assert!(eta.eta(0, 0, 0, 1000).is_none());
+        assert!(eta.eta(500, 500, 1000, 1000).is_none());
+    }
 
     /// Perfectly linear progress (a constant rate the whole way) must produce an
     /// exact ETA: a least-squares fit across points that already lie exactly on one

@@ -52,7 +52,7 @@ exclude = ["vendor"]
 # `crates/pleochroma-mobile-core`, its UI-free core (app state, compute threads, platform trait).
 
 [workspace.package]
-version = "0.12.3"
+version = "0.12.4"
 edition = "2024"
 rust-version = "1.100"
 authors = ["Suitable-Name"]
@@ -158,7 +158,7 @@ toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # `default-features = false` lives here for the same reason `image`'s does above -- 
-# see that comment. `crates/pleochroma`'s native target arm re-enables wgpu 30.0.1's
+# see that comment. `crates/pleochroma`'s native target arm re-enables wgpu 30.0.2's
 # own default set verbatim; its wasm32 arm names only the browser backend.
 wgpu = { version = "30.0.2", default-features = false }
 # Embeds the Windows .ico resource into each app binary -- see either app's
@@ -181,21 +181,21 @@ zip = { version = "9.9.0", default-features = false }
 flate2 = { version = "1.1", default-features = false }
 
 # Workspace members
-pleochroma-vault = { path = "crates/pleochroma-vault", version = "0.12.3" }
-pleochroma = { path = "crates/pleochroma", version = "0.12.3" }
-pleochroma-net = { path = "crates/pleochroma-net", version = "0.12.3" }
-pleochroma-ui-kit = { path = "crates/pleochroma-ui-kit", version = "0.12.3" }
-pleochroma-dispatch = { path = "crates/pleochroma-dispatch", version = "0.12.3" }
-pleochroma-formats = { path = "crates/pleochroma-formats", version = "0.12.3" }
-pleochroma-library-mirror = { path = "crates/pleochroma-library-mirror", version = "0.12.3" }
-pleochroma-cut-core = { path = "crates/pleochroma-cut-core", version = "0.12.3" }
-pleochroma-solid = { path = "crates/pleochroma-solid", version = "0.12.3" }
-pleochroma-editor = { path = "crates/pleochroma-editor", version = "0.12.3" }
-pleochroma-web-core = { path = "crates/pleochroma-web-core", version = "0.12.3" }
-pleochroma-update = { path = "crates/pleochroma-update", version = "0.12.3" }
-pleochroma-render-jobs = { path = "crates/pleochroma-render-jobs", version = "0.12.3" }
-pleochroma-cut = { path = "apps/pleochroma-cut", version = "0.12.3" }
-pleochroma-mobile-core = { path = "crates/pleochroma-mobile-core", version = "0.12.3" }
+pleochroma-vault = { path = "crates/pleochroma-vault", version = "0.12.4" }
+pleochroma = { path = "crates/pleochroma", version = "0.12.4" }
+pleochroma-net = { path = "crates/pleochroma-net", version = "0.12.4" }
+pleochroma-ui-kit = { path = "crates/pleochroma-ui-kit", version = "0.12.4" }
+pleochroma-dispatch = { path = "crates/pleochroma-dispatch", version = "0.12.4" }
+pleochroma-formats = { path = "crates/pleochroma-formats", version = "0.12.4" }
+pleochroma-library-mirror = { path = "crates/pleochroma-library-mirror", version = "0.12.4" }
+pleochroma-cut-core = { path = "crates/pleochroma-cut-core", version = "0.12.4" }
+pleochroma-solid = { path = "crates/pleochroma-solid", version = "0.12.4" }
+pleochroma-editor = { path = "crates/pleochroma-editor", version = "0.12.4" }
+pleochroma-web-core = { path = "crates/pleochroma-web-core", version = "0.12.4" }
+pleochroma-update = { path = "crates/pleochroma-update", version = "0.12.4" }
+pleochroma-render-jobs = { path = "crates/pleochroma-render-jobs", version = "0.12.4" }
+pleochroma-cut = { path = "apps/pleochroma-cut", version = "0.12.4" }
+pleochroma-mobile-core = { path = "crates/pleochroma-mobile-core", version = "0.12.4" }
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }

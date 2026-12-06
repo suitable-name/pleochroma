@@ -85,7 +85,7 @@ lands from the depth the tier was pinned to:
 - Tiers that stayed pinned as the fixed depth of their block: "P1, G1 and
   C1 stay pinned, because every block needs one fixed depth."
 
-Lengths are in millimetres when the design has a girdle diameter, otherwise
+Lengths are in millimetres when the design has a girdle width, otherwise
 a percentage of the stone's size. A move within the tolerance of a meet
 (0.005 % of the stone's size, half a micrometre at 10 mm) counts as "on":
 the five decimals of a file's depths round within it. The message is amber
@@ -341,8 +341,8 @@ picture shows). The swatch is that light's color as your screen shows it.
 - In **Custom**, the **Tone** slider mixes either goal in with the other
   weights.
 
-A stone's color depends on its size, so set the **girdle diameter** in
-Design settings: the search sizes the body color by it, like the traced
+A stone's color depends on its size, so set the **Girdle width** on
+the Stone tab (or the Preform tab): the search sizes the body color by it, like the traced
 picture does. A line under the objective says which size is used, or that none is set
 (the color is then worked out for a 7 mm stone).
 A material with no body color gives the objective nothing to do, and the same

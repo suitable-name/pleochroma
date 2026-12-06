@@ -10,7 +10,14 @@ export global BatchModel {
     // `gui::progress_eta::batch_eta_label`.
     in property <string> preview_eta: "";
     in property <int> preview_local_active: 0;
+    // The local lane total (Legacy lanes, or the producer count in Stream); 0 means no local
+    // side (`RemoteOnly`), which hides the local row.
     in property <int> preview_local_lane_total: 0;
+    // Whether the local side runs the Stream pipeline (`preview_local_active` is then the number
+    // of pictures in flight on the GPU) rather than the Legacy lanes.
+    in property <bool> preview_stream_mode: false;
+    // The GPU's busy share in whole percent while `preview_stream_mode` is on, else 0.
+    in property <int> preview_gpu_busy_percent: 0;
     // The title of the picture a remote dispatcher started most recently (or a pause
     // notice while the remote is being waited out). `preview_remote_active` is whether
     // any remote dispatcher is running, and `preview_remote_in_flight` how many pictures

@@ -283,6 +283,9 @@ pub(super) fn join_once_observed(
             jobs: None,
             // The coordinator lists the render this chunk belongs to; a chunk is not a viewer's.
             viewer: None,
+            // A coordinator never forwards a batch to a joined worker.
+            batch: None,
+            granted_credits: 0,
         },
     );
     Ok(Session {

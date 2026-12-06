@@ -493,7 +493,9 @@ pub(super) fn build(planes: &[Plane], tools: &[ToolPrimitive], mesh: &SolidMesh)
         let normal = mesh.normals[base];
         let fan_centre = mesh.positions[base];
         base += 1 + ring.len();
-        let offset = normal.dot(ring[0]);
+        // The facet's own offset, not one vertex's reading of it: a vertex may sit off its
+        // face by up to `EPS_FACE`, which would skew the bounding-sphere reject below.
+        let offset = planes[*facet].1;
         let mut pieces = vec![Poly::new(ring.clone(), Edge::Visible)];
         for pt in polytopes.iter().flatten() {
             // The ring lies in its plane, so a plane that misses the bounding

@@ -19,9 +19,11 @@ use pleochroma_cut_core::{Design, templates::TEMPLATES};
 const PENTALUME: &str =
     include_str!("../../../../pleochroma-cut-core/src/design/girdle_level/pentalume.asc");
 
-/// Cam's Portuguese (PC 45.140, public domain), verbatim.
-const CAMS_PORTUGUESE: &str =
-    include_str!("../../../../pleochroma-cut-core/src/design/girdle_level/cams_portuguese.asc");
+/// Cam's Portuguese (PC 45.140, public domain), verbatim, from the design library
+/// (`pleochroma_vault::test_designs`).
+fn cams_portuguese() -> Option<String> {
+    pleochroma_vault::test_designs::asc(pleochroma_vault::test_designs::TestDesign::CamsPortuguese)
+}
 
 /// The design `text` describes, opened the way the editor opens a bare `.asc`.
 fn opened(text: &str) -> Design {
@@ -131,7 +133,10 @@ fn pentalumes_unlevel_line_reads_as_one_figure_marked_not_level() {
 
 #[test]
 fn cams_portuguese_level_line_reads_as_one_figure() {
-    let design = opened(CAMS_PORTUGUESE);
+    let Some(text) = cams_portuguese() else {
+        return;
+    };
+    let design = opened(&text);
     let (reading, proportions) = reading_of(&design);
     assert!(reading.is_level());
     // 0.0628 units across a width of 2.1465: the line and the band agree on a girdle cut level

@@ -526,7 +526,7 @@ fn the_y_offset_slider_is_off_until_a_girdle_diameter_is_set() {
         assert!(!slider.usable, "{girdle:?}");
         assert_eq!(
             slider.note,
-            "Set a Girdle Diameter (Yield section below) to use this slider."
+            "Set a Girdle Width (Yield section below) to use this slider."
         );
         assert_eq!(slider.value, Some(0.0));
     }

@@ -345,7 +345,7 @@ component StoneSettings inherits PageScroll {
             spacing: Theme.space-sm;
 
             Text {
-                text: "Stone Width";
+                text: "Girdle Width";
                 color: Theme.on-surface;
                 font-size: Theme.text-body-large;
                 vertical-alignment: center;
@@ -354,8 +354,8 @@ component StoneSettings inherits PageScroll {
             }
 
             InfoButton {
-                info-title: "Stone Width";
-                info-body: "The width of the stone across the girdle in millimeters. A bigger stone is physically deeper in color (twice the width, twice the optical density); the built-in colors are tuned for about 7 mm. It is saved in the design, you can undo it, and it is the same value as the Girdle Diameter on the Checks tab. Use Clear Value to leave it unset.";
+                info-title: "Girdle Width";
+                info-body: "The width of the stone across the girdle in millimeters, the short side of a long outline. A bigger stone is physically deeper in color (twice the width, twice the optical density); the built-in colors are tuned for about 7 mm. It is saved in the design, you can undo it, and it is the same value as the Girdle Width on the Checks tab. Use Clear Value to leave it unset.";
             }
 
             NumberField {
@@ -363,7 +363,7 @@ component StoneSettings inherits PageScroll {
                 max-width: 160px;
                 horizontal-stretch: 0;
                 key: "stone-width";
-                caption: "Stone Width";
+                caption: "Girdle Width";
                 text <=> PropsModel.width-text;
                 placeholder: "not set";
                 unit: "mm";
@@ -517,6 +517,18 @@ component StoneSettings inherits PageScroll {
             }
         }
 
+        if PropsModel.axis-available && PropsModel.axis-biaxial-text != "": HorizontalLayout {
+            padding-left: Theme.space-lg;
+            padding-right: Theme.space-lg;
+
+            Text {
+                text: PropsModel.axis-biaxial-text;
+                color: Theme.on-surface-variant;
+                font-size: Theme.text-body;
+                wrap: word-wrap;
+            }
+        }
+
         if PropsModel.axis-on && PropsModel.axis-available: SliderBlock {
             title: "Axis Tilt";
             value-text: Math.round(PropsModel.axis-tilt) + "°";
@@ -551,7 +563,7 @@ component StoneSettings inherits PageScroll {
 
             InfoButton {
                 info-title: "Second Axis";
-                info-body: "A two-axis crystal has three principal directions. The crystal axis fixes one; the Second Axis turns the other two about it, from 0 to 180 degrees. It decides which colors show looking down through the table. Off leaves the material's own choice. Saved in the design.";
+                info-body: "A two-axis crystal has three principal directions. The crystal axis fixes one, Z (γ); the Second Axis is X (α), and the Second Axis turns the other two about it, from 0 to 180 degrees. It decides which colors show looking down through the table. Off leaves the material's own choice. Saved in the design.";
             }
 
             Toggle {

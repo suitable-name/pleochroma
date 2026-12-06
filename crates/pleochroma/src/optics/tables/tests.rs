@@ -1,14 +1,17 @@
 //! Accuracy, off-identity, layout and variant tests of the optics lookup tables.
 
 use super::{
-    EXP_TABLE_MIN_ARG, EXP_VALUES, ExpTable, FRESNEL_REL_TOLERANCE, FresnelAmplitudes, FresnelSide,
-    GPU_BRANCH_DATA, GPU_EXP_BASE, GPU_HEADER_ENTRY, GPU_HEADER_EXIT, OPTICS_TABLES_BINDING,
-    OPTICS_TABLES_WGSL, OpticsTableSet, OpticsTables, beer_lambert_factors, closed_form_reflection,
-    default_optics_tables, exp_table_variant, fresnel_amplitudes, gpu::OPTICS_TABLES_CHECK_WGSL,
+    EXP_TABLE_MIN_ARG, EXP_VALUES, ExpTable, FRESNEL_REL_TOLERANCE, FresnelAmplitudes,
+    FresnelBranch, FresnelSide, GPU_BRANCH_DATA, GPU_EXP_BASE, GPU_HEADER_ENTRY, GPU_HEADER_EXIT,
+    OPTICS_TABLES_BINDING, OPTICS_TABLES_WGSL, OpticsTableSet, OpticsTables, beer_lambert_factors,
+    closed_form_reflection, default_optics_tables, exp_table_variant,
+    fresnel::{INDEX_FLOOR, INDEX_MARGIN},
+    fresnel_amplitudes,
+    gpu::{GPU_FORMAT_VERSION, OPTICS_TABLES_CHECK_WGSL},
     material_index_range, optics_tables_variant, pack_disabled_gpu_words, pack_gpu_words,
     reflection_amplitudes,
 };
-use crate::optics::materials::GemMaterial;
+use crate::optics::{dispersion::DispersionModel, materials::GemMaterial};
 use naga::{
     front::wgsl,
     valid::{Capabilities, ValidationFlags, Validator},
@@ -449,9 +452,9 @@ fn the_tables_text_holds_no_function_scope_array_and_no_unitialised_var() {
     }
 }
 
-#[test]
-fn the_variants_of_the_shipped_units_validate() {
-    let units: [(&str, &str); 6] = [
+/// The generated shipped units the variants are built from, as `(name, source)`.
+fn shipped_units() -> [(&'static str, &'static str); 6] {
+    [
         (
             "spectral_transport.generated.wgsl",
             include_str!(concat!(
@@ -485,8 +488,12 @@ fn the_variants_of_the_shipped_units_validate() {
             "ew_surface.generated.wgsl",
             include_str!(concat!(env!("OUT_DIR"), "/ew_surface.generated.wgsl")),
         ),
-    ];
-    for (name, source) in units {
+    ]
+}
+
+#[test]
+fn the_variants_of_the_shipped_units_validate() {
+    for (name, source) in shipped_units() {
         let variant = exp_table_variant(source)
             .unwrap_or_else(|| panic!("{name} does not define exp_poly exactly once"));
         assert!(
@@ -556,4 +563,135 @@ fn the_full_variant_routes_the_fresnel_groups_and_refuses_a_partial_unit() {
     assert!(optics_tables_variant(&variant).is_none());
     // The exponential-only variant needs no Fresnel site.
     assert!(exp_table_variant(exp).is_some());
+}
+
+#[test]
+fn the_index_range_of_a_near_air_material_sits_on_the_floor_and_a_non_finite_one_is_refused() {
+    let low = GemMaterial::new_custom("low", 1.0005, 0.0, 0.0, [0.0; 3]);
+    let (n_lo, n_hi) = material_index_range(&low).expect("a finite range");
+    assert_eq!(n_lo.to_bits(), INDEX_FLOOR.to_bits());
+    assert_eq!(
+        n_hi.to_bits(),
+        INDEX_MARGIN.mul_add(2.0, INDEX_FLOOR).to_bits()
+    );
+    // An infinite index is not a range: `f32::min` and `f32::max` alone would not notice a NaN.
+    let infinite = GemMaterial::new_custom_with_dispersion(
+        "infinite",
+        DispersionModel::Cauchy {
+            a: f32::INFINITY,
+            b: 0.0,
+            c: 0.0,
+        },
+        0.0,
+        [0.0; 3],
+    );
+    assert!(material_index_range(&infinite).is_none());
+}
+
+#[test]
+fn a_fresnel_branch_refuses_non_finite_ranges_and_keeps_its_tolerance_contract() {
+    for (n_lo, n_hi) in [(1.5, f32::INFINITY), (f32::NAN, 2.0), (1.5, f32::NAN)] {
+        assert!(
+            FresnelBranch::build(FresnelSide::Entry, n_lo, n_hi).is_none(),
+            "[{n_lo}, {n_hi}]"
+        );
+    }
+    // A wide range either builds within the tolerance or is left out.
+    if let Some(branch) = FresnelBranch::build(FresnelSide::Entry, 1.001, 1.0e4) {
+        assert!(branch.max_rel_error() <= FRESNEL_REL_TOLERANCE);
+    }
+}
+
+#[test]
+fn the_gpu_format_version_word_is_the_documented_constant() {
+    let words = pack_gpu_words(&OpticsTableSet::exponential_only());
+    assert_eq!(words[2].to_bits(), GPU_FORMAT_VERSION.to_bits());
+    assert_eq!(words[2], 1.0);
+}
+
+#[test]
+fn the_wgsl_log2e_is_the_cpu_constant() {
+    let line = OPTICS_TABLES_WGSL
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("const OT_LOG2E: f32 = "))
+        .expect("the WGSL declares OT_LOG2E");
+    let literal = line
+        .trim_start_matches("const OT_LOG2E: f32 = ")
+        .trim_end_matches(';');
+    // WGSL reads the literal as an abstract float and converts it once to f32.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the f32 conversion is the point"
+    )]
+    let parsed = literal.parse::<f64>().expect("a decimal literal") as f32;
+    assert_eq!(parsed.to_bits(), std::f32::consts::LOG2_E.to_bits());
+    assert_eq!(parsed.to_bits(), 0x3FB8_AA3B);
+}
+
+/// `text` with every whole identifier found in `renames` replaced by its spelling.
+fn rename_identifiers(text: &str, renames: &[(&str, &str)]) -> String {
+    fn spelled(word: &str, renames: &[(&str, &str)]) -> String {
+        renames
+            .iter()
+            .find(|(from, _)| *from == word)
+            .map_or_else(|| word.to_owned(), |(_, to)| (*to).to_owned())
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut word = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            word.push(ch);
+            continue;
+        }
+        out.push_str(&spelled(&word, renames));
+        word.clear();
+        out.push(ch);
+    }
+    out.push_str(&spelled(&word, renames));
+    out
+}
+
+/// The identifier renames of one fallback group and the `res.*` fields it checks.
+type RenameGroup<'a> = (&'a [(&'a str, &'a str)], [&'a str; 2]);
+
+#[test]
+fn the_wgsl_closed_form_fallback_is_what_the_shipped_units_compute_inline() {
+    let start = OPTICS_TABLES_WGSL
+        .find("if (res.ok == 0u) {")
+        .expect("ot_amplitudes has the fallback block");
+    let block = OPTICS_TABLES_WGSL[start..]
+        .split('}')
+        .next()
+        .expect("the block ends");
+    let rhs_of = |field: &str| -> String {
+        let prefix = format!("res.{field} = ");
+        block
+            .lines()
+            .map(str::trim)
+            .find_map(|line| line.strip_prefix(prefix.as_str()))
+            .and_then(|rest| rest.strip_suffix(';'))
+            .unwrap_or_else(|| panic!("no `res.{field} = ...;` in the fallback block"))
+            .to_owned()
+    };
+    let per_channel = [("n1", "n1k"), ("n2", "n2k"), ("cos_t", "cos_t_k")];
+    let groups: [RenameGroup; 3] = [
+        (&[("n2", "n2_decision")], ["r_s", "r_p"]),
+        (&per_channel, ["r_s", "r_p"]),
+        (&per_channel, ["t_s", "t_p"]),
+    ];
+    for (name, source) in shipped_units() {
+        if name == "transport_functions.generated.wgsl" {
+            continue;
+        }
+        for (renames, fields) in groups {
+            for field in fields {
+                let spelled = rename_identifiers(&rhs_of(field), renames);
+                assert!(
+                    source.contains(&spelled),
+                    "{name}: the fallback `{field}` is not computed inline as `{spelled}`"
+                );
+            }
+        }
+    }
 }

@@ -68,6 +68,8 @@ struct Worklist {
     slots: [Option<Branch>; WORKLIST_CAPACITY],
     len: usize,
     cutoff: f32,
+    /// Branches within the depth cap that `push` dropped because their weight was under `cutoff`.
+    pruned: u32,
 }
 
 impl Worklist {
@@ -76,14 +78,22 @@ impl Worklist {
             slots: [None; WORKLIST_CAPACITY],
             len: 0,
             cutoff,
+            pruned: 0,
         }
     }
 
     fn push(&mut self, branch: Branch, max_depth: u32) {
-        if branch.depth <= max_depth && branch.weight.max_element() >= self.cutoff {
+        if branch.depth > max_depth {
+            return;
+        }
+        if branch.weight.max_element() >= self.cutoff {
+            // The callers keep the last slot free (`emit_outside`, `resolve_escape`); a push past
+            // the capacity would panic on the bounds-checked index, in release as well.
             debug_assert!(self.len < WORKLIST_CAPACITY);
             self.slots[self.len] = Some(branch);
             self.len += 1;
+        } else {
+            self.pruned = self.pruned.saturating_add(1);
         }
     }
 
@@ -338,10 +348,46 @@ pub(super) fn trace_chain_with_cutoff(
     camera_ray: Ray,
     n: f32,
     observer: Vec3,
-    mut primary_hit_out: Option<&mut Option<HitRecord>>,
+    primary_hit_out: Option<&mut Option<HitRecord>>,
     cutoff: f32,
     primary: Option<Intersection>,
 ) -> Vec3 {
+    trace_chain_counting_pruned(
+        scene,
+        tools,
+        plane_soa,
+        prep,
+        camera_ray,
+        n,
+        observer,
+        primary_hit_out,
+        cutoff,
+        primary,
+    )
+    .0
+}
+
+/// [`trace_chain_with_cutoff`], and with the radiance the number of branches the cutoff dropped
+/// (a branch whose weight was under `cutoff` and within the depth cap).
+///
+/// Each dropped branch would have added at most its weight, under `cutoff` in every channel, to a
+/// uniform unit environment, so `cutoff * count` bounds what the cutoff took away.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "trace_chain's parameters plus the explicit cutoff and shared intersection"
+)]
+pub(super) fn trace_chain_counting_pruned(
+    scene: &FrameScene<'_>,
+    tools: &[ToolPrimitive],
+    plane_soa: &PlanesSoA32,
+    prep: &WhittedPrep<'_>,
+    camera_ray: Ray,
+    n: f32,
+    observer: Vec3,
+    mut primary_hit_out: Option<&mut Option<HitRecord>>,
+    cutoff: f32,
+    primary: Option<Intersection>,
+) -> (Vec3, u32) {
     if let Some(out) = primary_hit_out.as_deref_mut() {
         *out = None;
     }
@@ -400,7 +446,7 @@ pub(super) fn trace_chain_with_cutoff(
             &mut work, &mut sum, prep, tools, branch, point, normal, observer, n,
         );
     }
-    sum
+    (sum, work.pruned)
 }
 
 #[cfg(test)]

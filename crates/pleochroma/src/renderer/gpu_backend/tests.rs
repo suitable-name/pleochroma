@@ -381,6 +381,46 @@ fn a_lost_backend_recovers_after_the_cool_down_and_renders_again() {
     );
 }
 
+/// A failed re-acquisition keeps the backend lost, records the attempt (so the cool-down starts
+/// again), and a later attempt without the failure recovers.
+#[test]
+fn a_failed_reacquisition_stays_lost_and_the_next_one_after_the_cool_down_recovers() {
+    let Some(backend) = acquire_or_skip(
+        "a_failed_reacquisition_stays_lost_and_the_next_one_after_the_cool_down_recovers",
+    ) else {
+        return;
+    };
+    let Some(aged) = Instant::now().checked_sub(COOL_DOWN * 2) else {
+        println!("skipping: the monotonic clock is younger than the cool-down");
+        return;
+    };
+    let age_the_loss = || {
+        backend
+            .recovery
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record_loss(aged);
+    };
+    backend.mark_lost_for_test();
+    age_the_loss();
+    backend.fail_next_acquire.store(true, Ordering::Relaxed);
+    assert!(!backend.try_recover(), "the injected failure must fail it");
+    assert!(backend.is_lost());
+    assert!(
+        !backend.fail_next_acquire.load(Ordering::Relaxed),
+        "the attempt consumed the injected failure"
+    );
+    assert!(
+        !backend.try_recover(),
+        "the failed attempt was recorded, so the cool-down holds the next one back"
+    );
+    assert!(backend.is_lost());
+
+    age_the_loss();
+    assert!(backend.try_recover(), "after another cool-down it recovers");
+    assert!(!backend.is_lost());
+}
+
 /// A backend that never had a renderer has nothing to lose or recover, and declines
 /// without touching `accum`.
 #[test]

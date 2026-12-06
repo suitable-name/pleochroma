@@ -20,17 +20,126 @@ fn adversarial_01_bom_plus_crlf() {
     assert_eq!(schedule.warnings, Vec::<String>::new());
 }
 
-/// `NaN`/`inf` in an `a` record's angle field.
+/// `NaN` in an `a` record's angle field (the mast is `inf` too, but the angle is read first).
 ///
 /// Rejected outright: these feed the meet solver and stone measurement directly.
 #[test]
-fn adversarial_02_nan_inf_angle_and_mast() {
+fn adversarial_02_nan_angle() {
     let content = format!("{HDR}a NaN inf 0 12\n");
     let err = parse_asc(&content).expect_err("NaN angle must be rejected");
     assert!(
         matches!(err, AscParseError::NonFiniteValue { field: "angle", .. }),
         "{err:?}"
     );
+}
+
+/// `inf` in an `a` record's mast field.
+///
+/// Rejected with the mast's own field name and the token as written.
+#[test]
+fn adversarial_02b_inf_mast() {
+    let content = format!("{HDR}a 41 inf 0\n");
+    let err = parse_asc(&content).expect_err("an infinite mast must be rejected");
+    assert!(
+        matches!(
+            err,
+            AscParseError::NonFiniteValue { line: 5, field: "mast distance", ref token, .. }
+                if token == "inf"
+        ),
+        "{err:?}"
+    );
+}
+
+/// `NaN` as an index position, on a continuation line.
+///
+/// Rejected, naming the line the token sits on (not the line the record opened on).
+#[test]
+fn adversarial_02c_nan_index_names_its_own_line() {
+    let content = format!("{HDR}a 1 1 NaN\n");
+    let err = parse_asc(&content).expect_err("a NaN index must be rejected");
+    assert!(
+        matches!(
+            err,
+            AscParseError::NonFiniteValue {
+                line: 5,
+                field: "index",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+
+    let wrapped = format!("{HDR}a 41 0.5 1\n2 NaN\n");
+    let err = parse_asc(&wrapped).expect_err("a NaN index on a continuation line must be rejected");
+    assert!(
+        matches!(
+            err,
+            AscParseError::NonFiniteValue {
+                line: 6,
+                field: "index",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+/// Comment lines (`;` and `#`) between the header and the tiers.
+///
+/// Skipped silently: no warning, and the tier after them still reads.
+#[test]
+fn adversarial_02d_comment_lines_are_silent() {
+    let content = format!("{HDR}; comment\n# other\na 41 0.5 0\n");
+    let schedule = parse_asc(&content).expect("comment lines must not be fatal");
+    assert_eq!(schedule.warnings, Vec::<String>::new());
+    assert_eq!(schedule.tiers.len(), 1);
+}
+
+/// A stray token on a continuation line is warned about with that line's number.
+#[test]
+fn adversarial_02e_stray_token_warning_names_its_own_line() {
+    let content = format!("{HDR}a 41 0.5 1\n2 x3\n");
+    let schedule = parse_asc(&content).expect("a stray token must not be fatal");
+    assert_eq!(schedule.warnings.len(), 1);
+    assert!(
+        schedule.warnings[0].starts_with("line 6:"),
+        "{:?}",
+        schedule.warnings
+    );
+}
+
+/// Extra fields after the values of a `g`, `y` or `I` line.
+///
+/// Dropped as before, but each is warned about.
+#[test]
+fn adversarial_02f_extra_header_fields_are_warned_about() {
+    let content = "GemCad 5.0\ng 96 0.0 extra\ny 8 y more here\nI 1.54 tail\na 41 0.5 0\n";
+    let schedule = parse_asc(content).expect("extra header fields must not be fatal");
+    assert_eq!(schedule.gear_teeth, 96);
+    assert_eq!(schedule.symmetry_order, 8);
+    assert_eq!(schedule.warnings.len(), 3, "{:?}", schedule.warnings);
+    assert!(schedule.warnings[0].contains("'g'"));
+    assert!(schedule.warnings[0].contains("extra"));
+    assert!(schedule.warnings[1].contains("'y'"));
+    assert!(schedule.warnings[1].contains("more here"));
+    assert!(schedule.warnings[2].contains("'I'"));
+    assert!(schedule.warnings[2].contains("tail"));
+}
+
+/// A wrapped record whose name sits alone on lines is read in time linear in its length.
+///
+/// Lines alternating `5 n` and a lone keyword keep one record open the whole time; the
+/// name scan must resume, not restart, so this finishes at once and every keyword is a name.
+#[test]
+fn adversarial_02g_alternating_name_and_keyword_lines() {
+    let mut content = format!("{HDR}a 41 0.5 0\n");
+    for _ in 0..2000 {
+        content.push_str("5 n\ng\n");
+    }
+    let schedule = parse_asc(&content).expect("alternating lines must parse");
+    assert_eq!(schedule.tiers.len(), 1);
+    assert_eq!(schedule.tiers[0].name, "g");
+    assert_eq!(schedule.tiers[0].index_names.len(), 2000);
 }
 
 /// A garbage index token (neither numeric nor an `n`/`G` marker).
@@ -74,6 +183,7 @@ fn adversarial_05_trailing_free_text_annotation() {
     assert_eq!(schedule.tiers[0].name, "");
     assert_eq!(schedule.warnings.len(), 1);
     assert!(schedule.warnings[0].contains("Designed"));
+    assert!(schedule.warnings[0].contains("inside or after an 'a' record"));
 }
 
 /// A zero symmetry order.
@@ -94,14 +204,24 @@ fn adversarial_06_symmetry_order_zero() {
 /// Rejected: it has no physical meaning for a faceted gemstone.
 #[test]
 fn adversarial_07_refractive_index_zero_or_negative() {
-    let content = "GemCad 5.0\ng 96 0.0\ny 8 n\nI -1\na 41 0.5 0\n";
-    let err = parse_asc(content).expect_err("a non-positive refractive index must be rejected");
-    assert!(
-        matches!(
-            err,
-            AscParseError::RefractiveIndexOutOfRange { value, .. } if value.total_cmp(&-1.0).is_eq()
-        ),
-        "{err:?}"
+    for ri in ["-1", "0", "1", "1.0"] {
+        let content = format!("GemCad 5.0\ng 96 0.0\ny 8 n\nI {ri}\na 41 0.5 0\n");
+        let err = parse_asc(&content).expect_err("an index of 1 or less must be rejected");
+        let expected: f64 = ri.parse().expect("the table holds numbers");
+        assert!(
+            matches!(
+                err,
+                AscParseError::RefractiveIndexOutOfRange { line: 4, value }
+                    if value.total_cmp(&expected).is_eq()
+            ),
+            "{ri}: {err:?}"
+        );
+    }
+    let just_above = "GemCad 5.0\ng 96 0.0\ny 8 n\nI 1.0000001\na 41 0.5 0\n";
+    let schedule = parse_asc(just_above).expect("an index just above 1 is accepted");
+    assert_eq!(
+        schedule.refractive_index.to_bits(),
+        1.000_000_1_f64.to_bits()
     );
 }
 
@@ -253,8 +373,9 @@ fn adversarial_17_duplicate_gear_lines_last_wins_with_a_warning() {
 
 /// A gear of two billion teeth.
 ///
-/// Fits an `i32`, but every consumer does work per tooth, so it is rejected with a typed
-/// error naming the limit, on the `g` line and on the bare-gear-line fallback alike.
+/// Fits an `i32`, but every consumer does work per tooth, so it is rejected on the `g` line
+/// with `GearTeethTooLarge`. The bare-gear-line fallback does not take it as a gear (it is
+/// skipped with an "unrecognized line" warning), so that file fails with `MissingGearLine`.
 #[test]
 fn adversarial_18_gear_of_two_billion_teeth() {
     let content = "GemCad 5.0\ng 2000000000 0\ny 8 y\nI 1.5\na 1 1 0\n";

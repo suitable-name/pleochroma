@@ -8,9 +8,11 @@ use pleochroma::{
     geometry::{GpuFacetPlane, cuts::StandardGemCuts},
     optics::{
         materials::GemMaterial,
-        raytracer::{LightingPreset, Ray, hash_u32, trace_spectral_ray},
+        raytracer::{LightingPreset, Ray},
     },
 };
+
+use crate::fixtures::fixed_ray_mean_xyz;
 
 /// Returns the CIE xy chromaticity of `material` under `lighting_preset`, averaged over
 /// `samples` spectral samples through the same fixed ray.
@@ -26,21 +28,7 @@ fn render_chromaticity_under_preset(
     samples: u32,
     seed_salt: u32,
 ) -> (f32, f32) {
-    let mut xyz_sum = Vec3::ZERO;
-    for i in 0..samples {
-        let seed = hash_u32(seed_salt ^ hash_u32(i ^ 0x9E37_79B9));
-        xyz_sum += trace_spectral_ray(
-            ray,
-            planes,
-            material,
-            12,
-            lighting_preset.studio(1.0, 0.85, 0.95),
-            seed,
-            (hash_u32(seed) as f32) / 4_294_967_295.0,
-            None,
-        );
-    }
-    let xyz_avg = xyz_sum / samples as f32;
+    let xyz_avg = fixed_ray_mean_xyz(material, planes, ray, lighting_preset, samples, seed_salt);
     let sum = xyz_avg.x + xyz_avg.y + xyz_avg.z;
     (xyz_avg.x / sum, xyz_avg.y / sum)
 }

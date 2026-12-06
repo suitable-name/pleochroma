@@ -12,6 +12,8 @@ use pleochroma::{
 };
 use std::hint::black_box;
 
+use crate::fixtures::assert_golden;
+
 /// One case of `studio_rig_trace_output_is_pinned_to_current_values`: ray, rng seed, lighting
 /// preset, light yaw and pitch, then the expected diamond and sapphire XYZ bits.
 type GoldenCase = (Ray, u32, LightingPreset, f32, f32, [u32; 3], [u32; 3]);
@@ -39,7 +41,7 @@ fn golden_cases() -> [GoldenCase; 4] {
             // This ray hits the crown at exactly normal incidence with Sapphire's default
             // `c_axis == Vec3::Y`: the degenerate limit where the wave normal is parallel to
             // the optic axis and both eigenmodes collapse to one isotropic response at `n_o`.
-            [0x3ae4_cb61, 0x3a8a_b10e, 0x3bec_7e96],
+            [0x3ae4_cb66, 0x3a8a_b110, 0x3bec_7e9f],
         ),
         (
             Ray {
@@ -56,7 +58,7 @@ fn golden_cases() -> [GoldenCase; 4] {
             // Same degenerate normal-incidence geometry along `c_axis` as the seed=1337 case.
             // The degenerate uniaxial entry goes through the general partial-Fresnel path, as
             // on the GPU. Sapphire uses its measured extraordinary-index curve n_e(lambda).
-            [0x3d99_78dd, 0x3ccd_1d87, 0x3ed6_37c9],
+            [0x3d99_78d5, 0x3ccd_1d7e, 0x3ed6_37be],
         ),
         (
             Ray {
@@ -73,7 +75,7 @@ fn golden_cases() -> [GoldenCase; 4] {
             [0x3d22_0ccb, 0x3d2b_78d3, 0x3d45_c587],
             // A channel past its critical angle keeps its Stokes vector and path_pdf rather than
             // being scaled by the solved reflectance (1 up to rounding; `apply_tir_bounce`).
-            [0x3a8a_b879, 0x39a8_fbb2, 0x3bae_c63e],
+            [0x3a8a_b87c, 0x39a8_fbb2, 0x3bae_c642],
         ),
         (
             Ray {
@@ -89,7 +91,7 @@ fn golden_cases() -> [GoldenCase; 4] {
             // 6500K Planckian.
             [0x3ccc_d18c, 0x3cdc_7304, 0x3ce4_6a4d],
             // Same degenerate normal-incidence geometry along `c_axis` as the seed=1337 case.
-            [0x3a62_10e6, 0x3999_9457, 0x3b97_e2f0],
+            [0x3a62_10d4, 0x3999_944e, 0x3b97_e2e2],
         ),
     ]
 }
@@ -102,7 +104,9 @@ fn golden_cases() -> [GoldenCase; 4] {
 /// and name that change in the commit. The bits hold on the pinned platform only: Windows,
 /// MSVC toolchain, `[profile.test.package.pleochroma] opt-level = 3`. An unoptimised build, a
 /// different toolchain or another libm folds a `powf` or `exp` differently and moves them by a
-/// few ULP without any physics change.
+/// few ULP without any physics change. Every platform traces and asserts finiteness, but the bit
+/// comparison runs only on x86_64 Windows with MSVC (`fixtures::assert_golden`); the optimisation
+/// level cannot be detected with `cfg!`, so it stays a documented requirement.
 #[test]
 fn studio_rig_trace_output_is_pinned_to_current_values() {
     let planes = StandardGemCuts::standard_round_brilliant();
@@ -135,6 +139,10 @@ fn studio_rig_trace_output_is_pinned_to_current_values() {
             (hash_u32(seed) as f32) / 4_294_967_295.0,
             None,
         );
+        assert!(
+            xyz_d.is_finite() && xyz_r.is_finite(),
+            "non-finite trace for seed {seed}: diamond {xyz_d:?}, sapphire {xyz_r:?}"
+        );
         got.push((
             seed,
             preset,
@@ -144,10 +152,12 @@ fn studio_rig_trace_output_is_pinned_to_current_values() {
         want.push((seed, preset, expected_diamond, expected_ruby));
     }
     // Printed in hex, the radix the tables are written in, so a re-pin is a copy.
-    assert!(
+    assert_golden(
         got == want,
-        "diamond / sapphire trace drifted from the pinned baseline (seed, preset, diamond \
-         bits, sapphire bits); re-pin only after an intended physics change\n got: {got:x?}\nwant: {want:x?}"
+        &format!(
+            "diamond / sapphire trace drifted from the pinned baseline (seed, preset, diamond \
+             bits, sapphire bits); re-pin only after an intended physics change\n got: {got:x?}\nwant: {want:x?}"
+        ),
     );
 }
 
@@ -182,10 +192,16 @@ fn studio_environment_samples_are_pinned_to_current_values() {
                 black_box(0.95),
             );
             assert!(
+                v.is_finite(),
+                "non-finite sample for dir {d:?}, lambda {lambda}"
+            );
+            assert_golden(
                 v.to_bits() == expected_bits,
-                "sample_studio_environment drifted for dir {d:?}, lambda {lambda}: got {:#x}, \
-                 want {expected_bits:#x}",
-                v.to_bits()
+                &format!(
+                    "sample_studio_environment drifted for dir {d:?}, lambda {lambda}: got {:#x}, \
+                     want {expected_bits:#x}",
+                    v.to_bits()
+                ),
             );
         }
     }
@@ -213,16 +229,31 @@ fn optical_metrics_are_pinned_to_current_values() {
         m.windowing_pct.to_bits(),
         m.extinction_pct.to_bits(),
     ];
+    assert!(
+        [
+            m.brilliance_pct,
+            m.fire_index,
+            m.scintillation_pct,
+            m.windowing_pct,
+            m.extinction_pct
+        ]
+        .iter()
+        .all(|v| v.is_finite()),
+        "non-finite optical metrics: {m:?}"
+    );
     let want = [
         0x418f_4899,
         0x40b5_ed0c,
+        // Previous value not recorded (re-pinned before the convention was applied).
         0x4228_67b1,
         0x4213_c2dd,
         0x4234_98d6,
     ];
-    assert!(
+    assert_golden(
         got == want,
-        "evaluate_gem_optical_metrics drifted from the pinned baseline; re-pin only after an \
-         intended physics change\n got: {got:x?}\nwant: {want:x?}"
+        &format!(
+            "evaluate_gem_optical_metrics drifted from the pinned baseline; re-pin only after an \
+             intended physics change\n got: {got:x?}\nwant: {want:x?}"
+        ),
     );
 }

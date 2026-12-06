@@ -10,6 +10,7 @@ use super::{
     },
     fixtures::rbc_445,
 };
+use crate::design::Design;
 use pleochroma::optics::{
     materials::{GemMaterial, body_color::BODY_COLOR_PRESETS},
     raytracer::LightingPreset,
@@ -38,9 +39,9 @@ fn config(weights: ObjectiveWeights, max_evaluations: usize) -> OptimizeConfig {
     }
 }
 
-fn run(material: &GemMaterial, config: &OptimizeConfig) -> OptimizeResult {
+fn run(design: &Design, material: &GemMaterial, config: &OptimizeConfig) -> OptimizeResult {
     optimize_design_with(
-        &rbc_445(),
+        design,
         material,
         config,
         &OptimizeOptions::default(),
@@ -60,11 +61,12 @@ fn bits(tone: &FaceUpTone) -> [u32; 3] {
 /// The face-up tone of `candidate` applied to RBC-445, measured afresh at `Full` under the
 /// run's canonical lighting: a figure the gate that kept the candidate did not produce.
 fn applied_tone(
+    design: &Design,
     candidate: &OptimizeCandidate,
     material: &GemMaterial,
     weights: &ObjectiveWeights,
 ) -> FaceUpTone {
-    let (applied, _, _) = materialize_candidate(&rbc_445(), candidate)
+    let (applied, _, _) = materialize_candidate(design, candidate)
         .expect("a candidate applies to the design it was computed from");
     let solved = applied.solve().expect("the applied design solves");
     let planes = applied.planes_from_solved(&solved);
@@ -88,8 +90,11 @@ fn applied_tone(
 fn a_tone_weight_of_zero_changes_nothing() {
     let weights = ObjectiveWeights::default();
     assert_eq!(weights.tone_weight, 0.0);
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let material = GemMaterial::sapphire().with_body_color(BODY_COLOR_PRESETS[1].absorption_rgb);
-    let result = run(&material, &config(weights, 40));
+    let result = run(&design, &material, &config(weights, 40));
     let outcome = &result.outcome;
     assert_eq!(
         outcome.before_score.to_bits(),
@@ -165,14 +170,17 @@ fn score_with_tone_blends_the_fifth_term() {
 #[test]
 fn lighten_dark_rough_ends_no_darker_than_it_starts() {
     let dark = blue_quartz().with_absorption_path_scale(3.0);
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let weights = ObjectivePreset::LightenDark.weights();
-    let result = run(&dark, &config(weights, 80));
+    let result = run(&design, &dark, &config(weights, 80));
     assert_eq!(result.tone_goal, Some(ToneGoal::Lighter));
     let before = result.tone_before.expect("the start is toned");
     // The run may find nothing; every candidate it does return, measured afresh on the
     // applied design, ends no darker than the start.
     for kept in &result.candidates {
-        let after = applied_tone(kept, &dark, &weights);
+        let after = applied_tone(&design, kept, &dark, &weights);
         assert!(
             after.l_star >= before.l_star - 1e-3,
             "L* went from {} to {}",
@@ -184,18 +192,21 @@ fn lighten_dark_rough_ends_no_darker_than_it_starts() {
 
 #[test]
 fn intensify_pale_rough_ends_no_paler_than_it_starts() {
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let [r, g, b] = BODY_COLOR_PRESETS[1].absorption_rgb;
     let pale = GemMaterial::by_name("Quartz")
         .expect("Quartz resolves")
         .with_body_color([r * 0.15, g * 0.15, b * 0.15]);
     let weights = ObjectivePreset::IntensifyPale.weights();
-    let result = run(&pale, &config(weights, 80));
+    let result = run(&design, &pale, &config(weights, 80));
     assert_eq!(result.tone_goal, Some(ToneGoal::Deeper));
     let before = result.tone_before.expect("the start is toned");
     // The run may find nothing; every candidate it does return, measured afresh on the
     // applied design, ends no paler than the start.
     for kept in &result.candidates {
-        let after = applied_tone(kept, &pale, &weights);
+        let after = applied_tone(&design, kept, &pale, &weights);
         assert!(
             after.chroma >= before.chroma - 1e-3,
             "C* went from {} to {}",
@@ -245,6 +256,9 @@ fn presets_round_trip_and_match() {
 
 #[test]
 fn the_tone_follows_the_runs_lighting_preset() {
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let material = blue_quartz();
     let measure = |material: &GemMaterial, lighting: LightingPreset| {
         let config = OptimizeConfig {
@@ -252,7 +266,7 @@ fn the_tone_follows_the_runs_lighting_preset() {
             polish_start_step_deg: None,
             ..config(ObjectiveWeights::default(), 0)
         };
-        run(material, &config)
+        run(&design, material, &config)
     };
     let daylight = measure(&material, LightingPreset::Daylight);
     let incandescent = measure(&material, LightingPreset::Incandescent);

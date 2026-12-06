@@ -1,6 +1,64 @@
-//! Tests of the version rules and the release parsing (no network).
+//! Tests of the version rules, the release parsing and the HTTP answers (against a local server
+//! on the loopback address; nothing leaves the machine).
 
 use super::*;
+use std::{
+    io::{Read, Write},
+    net::TcpListener,
+    time::Instant,
+};
+
+/// A folder removed when it goes out of scope, so a failing test leaves nothing behind.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A one-answer HTTP server on the loopback address: it reads one request up to its blank line,
+/// writes `response` and closes. Returns the URL to ask.
+fn serve_once(response: Vec<u8>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut seen = Vec::new();
+            let mut chunk = [0_u8; 1024];
+            while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => seen.extend_from_slice(&chunk[..count]),
+                }
+            }
+            // The client may have given up already (an oversize body); nothing to do then.
+            let _ = stream.write_all(&response);
+        }
+    });
+    format!("http://{address}/")
+}
+
+/// An HTTP/1.1 answer with `status` (`"404 Not Found"`), the header lines `headers` (each ending
+/// in `\r\n`) and `body`.
+fn http(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let mut answer = format!(
+        "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    answer.extend_from_slice(body);
+    answer
+}
+
+fn ask(response: Vec<u8>) -> Result<Release, CheckError> {
+    fetch_from(
+        &serve_once(response),
+        "test/0",
+        Duration::from_secs(5),
+        false,
+    )
+}
 
 fn v(text: &str) -> Version {
     Version::parse(text).unwrap()
@@ -159,8 +217,10 @@ fn a_command_line_tool_prints_from_the_cache_and_asks_once_a_day() {
 
 #[test]
 fn the_state_file_round_trips_and_a_missing_one_is_empty() {
-    let dir = std::env::temp_dir().join(format!("pleochroma-update-test-{}", std::process::id()));
-    let path = dir.join("update-check.json");
+    let dir = TempDir(
+        std::env::temp_dir().join(format!("pleochroma-update-test-{}", std::process::id())),
+    );
+    let path = dir.0.join("update-check.json");
     assert_eq!(CliCheckState::load(&path), CliCheckState::default());
     let state = CliCheckState {
         last_check_unix: 1_800_000_000,
@@ -168,13 +228,14 @@ fn the_state_file_round_trips_and_a_missing_one_is_empty() {
     };
     state.save(&path);
     assert_eq!(CliCheckState::load(&path), state);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn a_fresh_state_file_makes_the_cli_check_answer_from_the_cache_without_a_request() {
-    let dir = std::env::temp_dir().join(format!("pleochroma-update-cache-{}", std::process::id()));
-    let path = dir.join("update-check.json");
+    let dir = TempDir(
+        std::env::temp_dir().join(format!("pleochroma-update-cache-{}", std::process::id())),
+    );
+    let path = dir.0.join("update-check.json");
     CliCheckState {
         last_check_unix: now_unix(),
         last_seen_tag: Some("v0.7.3".to_owned()),
@@ -191,7 +252,6 @@ fn a_fresh_state_file_makes_the_cli_check_answer_from_the_cache_without_a_reques
     let up_to_date = start_cli_check("pleochroma-cli", "0.7.3", Some(&path));
     assert_eq!(up_to_date.finish(), None);
     assert_eq!(start_cli_check("x", "0.7.2", None).finish(), None);
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -283,7 +343,110 @@ fn the_environment_variable_skips_the_check_whatever_its_value() {
 
 #[test]
 fn the_constants_agree() {
-    assert!(LATEST_RELEASE_URL.contains(REPOSITORY));
-    assert!(RELEASE_PAGE_PREFIX.contains(REPOSITORY));
+    assert_eq!(
+        LATEST_RELEASE_URL,
+        format!("https://api.github.com/repos/{REPOSITORY}/releases/latest")
+    );
+    assert_eq!(
+        RELEASE_PAGE_PREFIX,
+        format!("https://github.com/{REPOSITORY}/releases/")
+    );
     assert!(CLI_TIMEOUT < GUI_TIMEOUT);
+}
+
+#[test]
+fn a_release_json_without_a_tag_is_a_bad_response() {
+    assert!(matches!(
+        parse_release(r#"{"draft":false}"#),
+        Err(CheckError::BadResponse(_))
+    ));
+}
+
+/// The answer of this run's request wins over the cached notice, even when it says "up to date";
+/// without an answer the cached notice stays.
+#[test]
+fn a_fresh_answer_overrides_the_cached_notice() {
+    let (sender, receiver) = mpsc::channel();
+    sender.send(Some("fresh".to_owned())).unwrap();
+    let fresh = CliCheck {
+        cached: Some("old".to_owned()),
+        receiver: Some(receiver),
+    };
+    assert_eq!(fresh.finish(), Some("fresh".to_owned()));
+
+    let (sender, receiver) = mpsc::channel();
+    sender.send(None).unwrap();
+    let up_to_date = CliCheck {
+        cached: Some("old".to_owned()),
+        receiver: Some(receiver),
+    };
+    assert_eq!(up_to_date.finish(), None);
+
+    let (_sender, receiver) = mpsc::channel::<Option<String>>();
+    let silent = CliCheck {
+        cached: Some("old".to_owned()),
+        receiver: Some(receiver),
+    };
+    assert_eq!(silent.finish(), Some("old".to_owned()));
+}
+
+#[test]
+fn http_statuses_become_the_check_errors() {
+    assert_eq!(
+        ask(http("429 Too Many Requests", "", b"")),
+        Err(CheckError::RateLimited)
+    );
+    assert_eq!(
+        ask(http("403 Forbidden", "x-ratelimit-remaining: 0\r\n", b"")),
+        Err(CheckError::RateLimited)
+    );
+    assert_eq!(
+        ask(http("403 Forbidden", "retry-after: 60\r\n", b"")),
+        Err(CheckError::RateLimited)
+    );
+    assert_eq!(
+        ask(http("404 Not Found", "", b"")),
+        Err(CheckError::NoRelease)
+    );
+    assert_eq!(
+        ask(http("500 Internal Server Error", "", b"")),
+        Err(CheckError::BadResponse("HTTP status 500".to_owned()))
+    );
+}
+
+#[test]
+fn an_oversize_or_non_text_answer_is_a_bad_response() {
+    let oversize = vec![b' '; usize::try_from(MAX_BODY_BYTES).unwrap() + 1];
+    assert_eq!(
+        ask(http("200 OK", "", &oversize)),
+        Err(CheckError::BadResponse(
+            "the answer is too large".to_owned()
+        ))
+    );
+    assert!(matches!(
+        ask(http("200 OK", "", &[0xFF, 0xFE])),
+        Err(CheckError::BadResponse(_))
+    ));
+}
+
+#[test]
+fn a_good_answer_is_read_as_a_release() {
+    let url = format!("{RELEASE_PAGE_PREFIX}tag/v0.7.3");
+    let body = json("v0.7.3", &url, false, false);
+    assert_eq!(
+        ask(http("200 OK", "", body.as_bytes())),
+        Ok(release("0.7.3"))
+    );
+}
+
+/// A server that accepts the connection and never answers: the request ends at its timeout.
+#[test]
+fn a_silent_server_ends_at_the_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let started = Instant::now();
+    let result = fetch_from(&url, "test/0", Duration::from_millis(300), false);
+    assert!(matches!(result, Err(CheckError::Network(_))), "{result:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    drop(listener);
 }

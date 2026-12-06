@@ -152,7 +152,8 @@ fn ground_event(
 
 /// The probability a channel's own technique draws the halo branch with: the larger of its
 /// reflection and transmission scatter fractions, clamped. The halo weight `TIS / P` of either
-/// outcome is then at most 1 for that channel.
+/// outcome is then at most 1 for the hero channel; a companion carries `TIS_c / P_hero`, at most
+/// about `(780/380)^2` (the scatter fraction goes as the inverse square of the wavelength).
 const fn halo_probability(tis_r: f32, tis_t: f32) -> f32 {
     tis_r.max(tis_t).clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX)
 }
@@ -325,5 +326,55 @@ pub(crate) fn finish_facet_surface(
             split_radiance[c] =
                 (split_radiance[c] - rough.split_before[c]).mul_add(scale, rough.split_before[c]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The halo weight `TIS / P` of a channel is at most 1 for the hero and, for any companion,
+    /// at most `(780 / 380)^2` (a little more than 4.2): the scatter fraction goes as the inverse
+    /// square of the wavelength and `1 - exp(-x)` is concave, so a shorter wavelength gains at most
+    /// the squared wavelength ratio. Swept over polish roughness, incidence, both sides of the
+    /// interface and every hero and companion wavelength pair of the visible band, at one fixed
+    /// index (a dispersive index moves a transmission by a few percent more).
+    #[test]
+    fn the_halo_weight_of_any_channel_stays_within_the_wavelength_ratio_bound() {
+        let n = 1.76f32;
+        let wavelengths: Vec<f32> = (0..=20).map(|i| 20.0f32.mul_add(i as f32, 380.0)).collect();
+        let mut worst = 0.0f32;
+        for rq in [1.0f32, 2.5, 6.0, 25.0, 102.3] {
+            for cos_i in [0.1f32, 0.5, 0.9, 1.0] {
+                for inside in [false, true] {
+                    let (n1, n2) = if inside { (n, 1.0) } else { (1.0, n) };
+                    let tis_at = |lambda: f32| {
+                        (
+                            tis_reflection(rq, n1, cos_i, lambda),
+                            tis_transmission(rq, n1, n2, cos_i, lambda),
+                        )
+                    };
+                    for &hero in &wavelengths {
+                        let (hero_r, hero_t) = tis_at(hero);
+                        let p_hero = halo_probability(hero_r, hero_t);
+                        let own = hero_r.max(hero_t) / p_hero;
+                        assert!(
+                            own <= 1.0 + 1e-3,
+                            "hero weight {own} (rq {rq}, cos {cos_i})"
+                        );
+                        for &companion in &wavelengths {
+                            let (r, t) = tis_at(companion);
+                            worst = worst.max(r / p_hero).max(t / p_hero);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            worst <= 4.3,
+            "the largest halo weight is {worst}, the bound 4.3"
+        );
+        // The sweep reaches the bound's neighbourhood, so the test would see a loosened one.
+        assert!(worst > 3.0, "the sweep never gets near the bound: {worst}");
     }
 }

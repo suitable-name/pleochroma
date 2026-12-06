@@ -52,13 +52,20 @@ impl VertexAccumulator {
 ///
 /// Two planes are duplicates when their normals coincide under
 /// [`normals_coincide`] (the `.asc` plane builder's rule) and their offsets
-/// differ by less than `1e-9`.
+/// differ by at most a relative `1e-9` of the larger offset magnitude (`<=`, so
+/// exact repeats at offset `0` still merge), as in the CPU twin
+/// `pleochroma::geometry::stone_metrics` `vertices.rs`.
+///
+/// The threshold only separates exact repeats from everything else. It runs before
+/// the offsets are normalised, and it is relative so that it does not grow past
+/// [`EPS_FACE`] on a small design; planes that are merely close are merged
+/// afterwards, at normalised scale, by [`merge_near_parallel`].
 pub(super) fn dedup_planes(planes: &[(DVec3, f64)]) -> Vec<(DVec3, f64)> {
     let mut out: Vec<(DVec3, f64)> = Vec::with_capacity(planes.len());
     for &(n, m) in planes {
-        let dup = out
-            .iter()
-            .any(|&(n2, m2)| normals_coincide(n, n2) && (m - m2).abs() < 1e-9);
+        let dup = out.iter().any(|&(n2, m2)| {
+            normals_coincide(n, n2) && (m - m2).abs() <= 1e-9 * m.abs().max(m2.abs())
+        });
         if !dup {
             out.push((n, m));
         }

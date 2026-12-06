@@ -83,6 +83,10 @@ fn median_relative_difference(a: &[Vec3], b: &[Vec3], stone: &[bool]) -> f32 {
         .filter(|&(_, &on)| on)
         .map(|((a, b), _)| (a.y - b.y).abs() / a.y.abs().max(b.y.abs()).max(1e-6))
         .collect();
+    assert!(
+        !diffs.is_empty(),
+        "median_relative_difference: no stone pixels; callers gate on MIN_STONE_PIXELS"
+    );
     diffs.sort_by(f32::total_cmp);
     diffs[diffs.len() / 2]
 }

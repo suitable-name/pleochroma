@@ -8,7 +8,7 @@
 //! megakernel's own Tier 3 image comparisons for a loaded HDR map. A second pass runs the same
 //! cases with a map exposure and a map yaw against `radiance_rgb_rotated`.
 
-use glam::Vec3;
+use glam::{Quat, Vec3};
 
 use crate::{
     optics::raytracer::hdr_rgb_at_exposure,
@@ -18,7 +18,9 @@ use crate::{
     },
 };
 
-use super::{SHADER_SRC, UlpAccumulator, UlpCheckResult, fibonacci_sphere};
+use super::{
+    SHADER_SRC, UlpAccumulator, UlpCheckResult, fibonacci_sphere, is_degenerate_direction,
+};
 
 /// One input case for the hdr env check.
 #[repr(C)]
@@ -119,7 +121,30 @@ pub fn build_hdr_env_cases() -> Vec<HdrEnvCase> {
         Vec3::new(1e-4, 0.0, -1.0).normalize(),
         Vec3::new(-1e-4, 0.0, -1.0).normalize(),
     ];
-    for dir in adversarial_dirs {
+    // The seam directions again, turned about +Y by the yaw of the rotated pass in both signs, so
+    // the rotated pass's lookups straddle the seam whichever way `EnvRotation` turns.
+    let seam_dirs = [
+        Vec3::new(1e-4, 0.0, -1.0).normalize(),
+        Vec3::new(-1e-4, 0.0, -1.0).normalize(),
+    ];
+    let turned_seam_dirs = [ROTATED_PASS_YAW, -ROTATED_PASS_YAW]
+        .into_iter()
+        .flat_map(|yaw| {
+            let turn = Quat::from_rotation_y(yaw);
+            seam_dirs.map(|dir| turn * dir)
+        });
+    // Degenerate directions (zero, NaN components): `run_hdr_env_radiance` compares their
+    // is-finite flags instead of ULPs.
+    let degenerate_dirs = [
+        Vec3::ZERO,
+        Vec3::new(f32::NAN, 0.0, 1.0),
+        Vec3::new(0.3, f32::NAN, 0.5),
+    ];
+    for dir in adversarial_dirs
+        .into_iter()
+        .chain(turned_seam_dirs)
+        .chain(degenerate_dirs)
+    {
         for &lambda_nm in &lambdas {
             cases.push(HdrEnvCase {
                 dir: dir.to_array(),
@@ -221,11 +246,16 @@ pub fn run_hdr_env_radiance(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckR
     for (idx, case) in cases.iter().enumerate() {
         let dir = Vec3::from_array(case.dir);
         let cpu = map.radiance_at(dir, case.lambda_nm);
-        acc.record(case, "radiance", cpu, plain[idx]);
         let lit = map.radiance_rgb_rotated(dir, rotation);
         let rgb = hdr_rgb_at_exposure(lit, ROTATED_PASS_EXPOSURE);
         let cpu_turned = rgb_to_spectral_radiance(rgb, case.lambda_nm);
-        acc.record(case, "radiance rotated", cpu_turned, turned[idx]);
+        if is_degenerate_direction(dir) {
+            acc.record_degenerate(case, "radiance", cpu, plain[idx]);
+            acc.record_degenerate(case, "radiance rotated", cpu_turned, turned[idx]);
+        } else {
+            acc.record(case, "radiance", cpu, plain[idx]);
+            acc.record(case, "radiance rotated", cpu_turned, turned[idx]);
+        }
     }
     acc.finish()
 }

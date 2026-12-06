@@ -323,6 +323,7 @@ mod tests {
             tilt_curves: true,
             registration: None,
             payload_encoding: crate::messages::PayloadEncoding::Raw,
+            batch_credits: 0,
             #[cfg(feature = "render")]
             zoning: false,
         }

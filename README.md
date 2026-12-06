@@ -263,7 +263,21 @@ Build an AVX2 desktop GPU variant on Windows with:
 Each build is emitted as `<binary>-<os>-<isa>-<gpu>`, so the variants can coexist in
 one output directory. `--native` (bash) / `-Native` (PowerShell) builds only the
 host-CPU tier (`-C target-cpu=native`) instead of the generic tiers, for a quick
-"this machine only" build. The ISA tier is a compile-time `-C target-cpu` baseline and is
+"this machine only" build.
+
+`--experimental` (bash) / `-Experimental` (PowerShell), off by default, builds the
+experimental features in as well: each app's `experimental` feature (see
+[Feature flags](#feature-flags)), so the desktop app gets the physical color editor, beam
+tracing and adaptive sampling, and the worker beam tiles and adaptive live passes. Everything
+of such a build carries `-experimental` in its name (build directories, profiles, binaries such
+as `pleochroma-cut-win-avx2-gpu-experimental.exe`), so it sits next to the standard build and
+never mixes profiles with it. It combines with every other option, for example:
+
+```powershell
+.\scripts\pgo-build.ps1 -Cpu avx2 -Gpu gpu -Target cut -Experimental
+```
+
+The ISA tier is a compile-time `-C target-cpu` baseline and is
 independent of `pleochroma`'s runtime SIMD dispatch, which detects AVX-512/AVX2 on any
 build unless `PLEOCHROMA_SIMD` caps it; the training run sets that variable to match the
 tier being built, which means a profile trained under `PLEOCHROMA_SIMD=avx2` leaves the
@@ -357,8 +371,8 @@ All of the following are **off by default**, except `pleochroma-net`'s `compress
 | `pleochroma` | `serde` | `Serialize`/`Deserialize` on the scene-description types (`GemMaterial`, `GpuFacetPlane`, `LightingPreset`) that `pleochroma-net`'s wire protocol needs. |
 | `pleochroma-net` | `render` | `SceneState`/`RenderRequest` and everything else that needs `pleochroma`'s resolved scene/material types. Off by default so a library-only `pleochroma-worker` build never compiles `pleochroma` in at all. |
 | `apps/pleochroma-cut` | `gpu` | Routes the viewport's progressive accumulation and the high-resolution export worker through `pleochroma`'s GPU megakernel, falling back to the CPU tracer per frame whenever it declines. See [`apps/pleochroma-cut/docs/gpu.md`](apps/pleochroma-cut/docs/gpu.md). |
-| `apps/pleochroma-cut` | `physical-color` | Shows the physics-based color editor in the Gem Material Editor (the Fantasy/Physics toggle and the host-crystal and element-recipe section). UI only: a material's stored color mode and recipe are kept and rendered in every build, with or without this feature; without it the editor always shows the plain Fantasy colors. Not part of the shipped or PGO builds. |
-| `apps/pleochroma-cut` | `experimental` | Bundle that turns on `physical-color`. |
+| `apps/pleochroma-cut` | `physical-color` | Shows the physics-based color editor in the Gem Material Editor (the Fantasy/Physics toggle and the host-crystal and element-recipe section). UI only: a material's stored color mode and recipe are kept and rendered in every build, with or without this feature; without it the editor always shows the plain Fantasy colors. Not part of the shipped builds; the PGO scripts build it only with their experimental switch. |
+| `apps/pleochroma-cut` | `experimental` | Bundle of every feature that is off in shipped builds: `physical-color`, `beam` and `adaptive-sampling`. The PGO scripts' experimental switch turns it on. |
 | `apps/pleochroma-worker` | `worker` | Render capacity: the coordinator's worker port and job execution on `serve`, `serve --render`, the `join` subcommand, and the `render` subcommand actually working. Turns on `pleochroma-net/render`. Without it, `pleochroma-worker` serves a read-only design library only. |
 | `apps/pleochroma-worker` | `gpu` | Implies `worker`. Routes `render`/`serve --render`/`join` tracing through `pleochroma`'s GPU megakernel, falling back to the CPU tracer whenever it declines. |
 | `pleochroma` | `beam` | The retired beam tracer of faceted stones. The code is kept and keeps compiling; off by default. Its tests run only through `scripts/run_beam_tests.sh`, never under `cargo test`, not even with `--all-features`. |
@@ -368,6 +382,8 @@ All of the following are **off by default**, except `pleochroma-net`'s `compress
 | `apps/pleochroma-cli` | `adaptive-sampling` | Enables `pleochroma-cut/adaptive-sampling`. Adds `--adaptive`, `--target-noise`, `--min-spp`, `--noise-metric` and `--gpu-convergence` to `render` and `tilt-video`; without it they are unknown flags. Off by default. |
 | `apps/pleochroma-worker` | `adaptive-sampling` | Implies `worker`. The adaptive live-pass rendering of a worker and coordinator. Off by default; a build without it answers live-pass requests with "unsupported request" (code 5). |
 | `apps/pleochroma-worker` | `beam` | Implies `worker`. The retired beam-tile rendering of a worker and coordinator; with `gpu` it gives the GPU beam engine. Off by default; a build without it answers beam-tile requests with "unsupported request" (code 5). Tests only through `scripts/run_beam_tests.sh`. |
+| `apps/pleochroma-worker` | `experimental` | Bundle of `beam` and `adaptive-sampling`, the worker's half of `pleochroma-cut`'s `experimental`, so an experimental desktop build finds workers that answer its beam tiles and live passes. The PGO scripts' experimental switch turns it on. |
+| `apps/pleochroma-cli` | `experimental` | Bundle of `physical-color`, `beam` and `adaptive-sampling` (and `pleochroma-cut/experimental`). A quick build with the experimental switch turns it on. |
 
 ## Screenshots
 
@@ -523,8 +539,9 @@ crate's own README, then its `docs/` folder if it has one:
 
 The people who have helped shape Pleochroma:
 
-- **Daniel Vandewalle**: thank you for supporting me with testing, ideas and feedback. Your time
-  and care help make Pleochroma a better program.
+- **Daniel Vandewalle**: independent testing and technical contributions, focused on solver
+  validation, meet-point detection, facet topology preservation and practical gem-cutting
+  workflows. Thank you for your time and care: they help make Pleochroma a better program.
 
 ## License
 

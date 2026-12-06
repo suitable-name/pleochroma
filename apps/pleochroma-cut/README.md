@@ -135,6 +135,23 @@ one to exit before it opens the library. An `ACO_DEBUG` you set yourself is neve
 It only concerns Mesa's AMD driver. The headless worker has the same switch:
 `--radv-workaround on|off` or `PLEOCHROMA_RADV_WORKAROUND`.
 
+### Preview batch pipeline
+
+Generate Previews traces its pictures on this computer's graphics card through one GPU stream
+(`GpuBackend::open_stream`): producer threads prepare the pictures, the stream keeps several
+chunks queued across picture boundaries, and an encoder pool saves each result as it arrives.
+Solid and Ray-Traced batches, and every batch of a build without the `gpu` feature, render one
+picture per local lane instead. The pipeline a batch runs is logged once at its start on the
+target `pleochroma_cut::render_bench`. One environment variable, read once at start, tunes the
+stream:
+
+- `PLEOCHROMA_STREAM_RING=2|3|4`: the stream's chunk ring depth. Unset, it is 3 on a discrete
+  graphics card and 2 on an integrated one. See `crates/pleochroma/docs/gpu.md`, "Streaming
+  batches".
+
+`PLEOCHROMA_GPU_TIMING=1` still splits each chunk's time (see `docs/live-render-benchmark.md`), and
+while a stream runs a debug line on `pleochroma_cut::render_bench` every 5 s shows its busy share.
+
 ## What it does
 
 - Search and filter your library by title/designer, shape, gear, and range

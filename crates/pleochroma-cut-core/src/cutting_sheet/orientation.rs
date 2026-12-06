@@ -106,6 +106,60 @@ pub struct SheetOrientation {
     pub rule: Option<SheetRuleCheck>,
     /// The Reason of an override, as the cutter wrote it; `None` for no override.
     pub reason: Option<String>,
+    /// The angle `V`, degrees, between each optic axis of a biaxial stone and its Crystal Axis
+    /// (gamma), at [`OPTIC_AXIS_WAVELENGTH_NM`]; `None` for a uniaxial stone. See
+    /// [`optic_axis_angle_deg`].
+    pub optic_angle_deg: Option<f64>,
+}
+
+/// The wavelength, nm, at which the optic axes are shown: the sodium D line, where gem indices
+/// are quoted.
+pub const OPTIC_AXIS_WAVELENGTH_NM: f32 = 589.3;
+
+/// The angle `V`, degrees, between each optic axis and the `n_gamma` direction for the principal
+/// indices `n_alpha <= n_beta <= n_gamma`.
+///
+/// From `cos^2 V = n_alpha^2 (n_gamma^2 - n_beta^2) / (n_beta^2 (n_gamma^2 - n_alpha^2))`: `0` when
+/// `n_beta` equals `n_alpha` (both optic axes along gamma), 90 when it equals `n_gamma` (both
+/// along alpha). `None` when the indices do not spread.
+#[must_use]
+pub fn optic_axis_angle_from_indices(n_alpha: f64, n_beta: f64, n_gamma: f64) -> Option<f64> {
+    let (a, b, g) = (n_alpha * n_alpha, n_beta * n_beta, n_gamma * n_gamma);
+    let denominator = b * (g - a);
+    if denominator <= 0.0 || !denominator.is_finite() {
+        return None;
+    }
+    let cos_squared = (a * (g - b) / denominator).clamp(0.0, 1.0);
+    Some(cos_squared.sqrt().acos().to_degrees())
+}
+
+/// The optic-axis angle `V` of `material`, degrees, at [`OPTIC_AXIS_WAVELENGTH_NM`]; `None`
+/// unless it is biaxial.
+#[must_use]
+pub fn optic_axis_angle_deg(material: &GemMaterial) -> Option<f64> {
+    let indicatrix = material.biaxial_indicatrix(OPTIC_AXIS_WAVELENGTH_NM)?;
+    optic_axis_angle_from_indices(
+        f64::from(indicatrix.n_alpha),
+        f64::from(indicatrix.n_beta),
+        f64::from(indicatrix.n_gamma),
+    )
+}
+
+/// The Stone tab's line for a biaxial material: which principal direction each axis control
+/// sets, and the full angle `2V` between the optic axes. `None` unless `material` is biaxial.
+#[must_use]
+pub fn biaxial_axes_text(material: &GemMaterial) -> Option<String> {
+    material.biaxial_delta_beta_alpha?;
+    let names = "Crystal Axis = Z (γ), the slow direction; Second Axis = X (α), the fast one.";
+    Some(optic_axis_angle_deg(material).map_or_else(
+        || names.to_owned(),
+        |v| {
+            format!(
+                "{names} Optic axes: 2V ≈ {:.0}°, from the refractive indices.",
+                2.0 * v
+            )
+        },
+    ))
 }
 
 impl SheetOrientation {
@@ -138,7 +192,35 @@ impl SheetOrientation {
             gear_teeth: teeth,
             rule: None,
             reason: None,
+            optic_angle_deg: None,
         }
+    }
+
+    /// This block with the optic-axis angle of `material` (no change for a uniaxial material,
+    /// or when the block is not biaxial).
+    #[must_use]
+    pub fn with_optic_axes_of(mut self, material: &GemMaterial) -> Self {
+        self.optic_angle_deg = optic_axis_angle_deg(material).filter(|_| self.biaxial);
+        self
+    }
+
+    /// The two optic axes of a biaxial stone in the stone's own (model) frame: in the plane of
+    /// the Crystal Axis (gamma) and the Second Axis (alpha), at `V` either side of gamma.
+    ///
+    /// The Second Axis is the set turn, else the material's own completion (turn 0). `None` for
+    /// a block without an optic-axis angle.
+    #[must_use]
+    pub fn optic_axes(&self) -> Option<[DVec3; 2]> {
+        let angle = self.optic_angle_deg?;
+        let gamma = self.orientation.axis.direction();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a turn in degrees; the frame helper works in f32"
+        )]
+        let turn = self.orientation.second_turn_deg.unwrap_or(0.0) as f32;
+        let alpha = alpha_axis_from_turn(gamma.as_vec3(), turn).as_dvec3();
+        let (sin, cos) = angle.to_radians().sin_cos();
+        Some([gamma * cos + alpha * sin, gamma * cos - alpha * sin])
     }
 
     /// This block with `rule` as its rule check.
@@ -332,7 +414,8 @@ impl Design {
                 self.meta.gear_reference_angle,
             )
             .with_rule(rule)
-            .with_reason(reason),
+            .with_reason(reason)
+            .with_optic_axes_of(&material),
         )
     }
 }

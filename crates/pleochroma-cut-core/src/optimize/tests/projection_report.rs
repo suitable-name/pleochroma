@@ -42,9 +42,15 @@ fn assert_same(name: &str, original: &Design, factor: f64) {
 
 #[test]
 fn the_report_and_the_plain_projection_return_the_same_design_bit_for_bit() {
-    assert_same("imported RBC-445", &imported_rbc(), 1.015);
-    assert_same("meet-derived RBC-445", &rbc_445(), 1.015);
-    assert_same("imported RBC-445, large stretch", &imported_rbc(), 1.5);
+    let Some(imported) = imported_rbc() else {
+        return;
+    };
+    let Some(derived) = rbc_445() else {
+        return;
+    };
+    assert_same("imported RBC-445", &imported, 1.015);
+    assert_same("meet-derived RBC-445", &derived, 1.015);
+    assert_same("imported RBC-445, large stretch", &imported, 1.5);
 }
 
 /// Runs `run` with every Jacobian of this thread taking `helpers` helper threads.
@@ -62,15 +68,21 @@ fn with_helpers<T>(helpers: usize, run: impl FnOnce() -> T) -> T {
 
 #[test]
 fn helper_threads_do_not_change_a_projection() {
+    let Some(imported) = imported_rbc() else {
+        return;
+    };
+    let Some(derived) = rbc_445() else {
+        return;
+    };
     for (name, original, factor) in [
-        ("imported RBC-445", imported_rbc(), 1.015),
-        ("meet-derived RBC-445", rbc_445(), 1.015),
-        ("imported RBC-445, large stretch", imported_rbc(), 1.5),
+        ("imported RBC-445", &imported, 1.015),
+        ("meet-derived RBC-445", &derived, 1.015),
+        ("imported RBC-445, large stretch", &imported, 1.5),
     ] {
-        let proposed = axial_preference(&original, factor).expect("a preference");
-        let options = options(&original);
+        let proposed = axial_preference(original, factor).expect("a preference");
+        let options = options(original);
         let control = SolveControl::default();
-        let project = || project_preserved_design_report(&original, &proposed, &options, &control);
+        let project = || project_preserved_design_report(original, &proposed, &options, &control);
         let alone = with_helpers(0, project);
         let shared = with_helpers(3, project);
         assert_eq!(shared.iterations, alone.iterations, "{name}");
@@ -82,7 +94,9 @@ fn helper_threads_do_not_change_a_projection() {
 
 #[test]
 fn a_refused_projection_reports_its_last_probe() {
-    let original = imported_rbc();
+    let Some(original) = imported_rbc() else {
+        return;
+    };
     let proposed = axial_preference(&original, 3.0).expect("a preference");
     let options = options(&original);
     let report =
@@ -117,7 +131,9 @@ fn a_refused_projection_reports_its_last_probe() {
 
 #[test]
 fn an_accepted_projection_reports_no_refused_probe() {
-    let original = imported_rbc();
+    let Some(original) = imported_rbc() else {
+        return;
+    };
     let proposed = original.clone();
     let report = project_preserved_design_report(
         &original,

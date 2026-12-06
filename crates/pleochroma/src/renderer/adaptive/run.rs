@@ -179,7 +179,10 @@ impl AdaptiveRun {
         self.done
     }
 
-    /// The next pass, or `None` when no tile is live or `max_spp` is reached.
+    /// The next pass, or `None` when no tile is live, `max_spp` is reached, or the pass would run
+    /// past absolute sample index `u32::MAX`.
+    ///
+    /// In the last case the tiles stay live, so `map().is_done()` tells it apart from convergence.
     ///
     /// Asking again before [`Self::finish_pass`] returns the same pass.
     pub fn next_pass(&mut self) -> Option<Pass> {

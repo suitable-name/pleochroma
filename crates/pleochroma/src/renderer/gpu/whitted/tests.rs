@@ -1113,3 +1113,216 @@ fn whitted_hdr_uniform_carries_the_rotation_in_key_dir() {
         assert_eq!(params.key_dir.map(f32::to_bits), expected.map(f32::to_bits));
     }
 }
+
+/// A second camera of a stone-shadow scene reuses the shadow buffer the first one uploaded, and
+/// its frame equals the frame of a renderer that never saw the first camera.
+#[test]
+fn a_second_camera_of_a_stone_shadow_scene_reuses_the_shadow_upload() {
+    use crate::optics::raytracer::environment::tray_shadow::{
+        TRAY_SHADOW_BANDS, TrayShadowKey, TrayShadowMap,
+    };
+    let Some(context) = require_gpu() else {
+        return;
+    };
+    let mut renderer = pollster::block_on(WhittedGpuRenderer::from_context_async(context))
+        .expect("compile Ray-Traced");
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = GemMaterial::diamond();
+    let factors: Vec<f32> = (0..16)
+        .flat_map(|i| std::iter::repeat_n((i as f32).mul_add(0.04, 0.2), TRAY_SHADOW_BANDS))
+        .collect();
+    let rgb = (0..16)
+        .map(|i| [(i as f32).mul_add(0.04, 0.2), 0.4, 0.7])
+        .collect();
+    let map = TrayShadowMap::from_parts(-1.0, [0.0, 0.0], 3.0, 4, factors, rgb, TrayShadowKey(11));
+    let env = LightingPreset::LightTent
+        .studio(1.0, 0.85, 0.95)
+        .with_backdrop(0.81);
+    let options = crate::renderer::engine::RayOptions {
+        aa_taps: 2,
+        fire: true,
+    };
+    let frame = |camera: &Camera, renderer: &mut WhittedGpuRenderer| -> Vec<Vec3> {
+        let scene = FrameScene {
+            camera,
+            width: 24,
+            height: 16,
+            planes: &planes,
+            facet_finishes: &[],
+            material: &material,
+            max_bounces: 16,
+            environment: env.with_tray_shadow(Some(&map)),
+        };
+        let prep = WhittedPrep::new(&scene, Fluorescence::none(), options).expect("prep");
+        let uploaded = renderer.prepare(&scene, &[], &prep).expect("upload");
+        renderer
+            .trace_chunk(&uploaded, 0, 24 * 16, 0, 2)
+            .expect("GPU frame")
+    };
+    let camera_a = Camera::new(0.6, 0.45, 3.0, 42.0);
+    let camera_b = Camera::new(0.9, 0.35, 3.0, 42.0);
+    let before = uploads_on_this_thread();
+    let _ = frame(&camera_a, &mut renderer);
+    let second = frame(&camera_b, &mut renderer);
+    assert_eq!(
+        uploads_on_this_thread() - before,
+        1,
+        "the second camera uploaded the shadow again"
+    );
+
+    let Some(fresh_context) = require_gpu() else {
+        return;
+    };
+    let mut fresh = pollster::block_on(WhittedGpuRenderer::from_context_async(fresh_context))
+        .expect("compile Ray-Traced");
+    let want = frame(&camera_b, &mut fresh);
+    let same = second
+        .iter()
+        .zip(&want)
+        .all(|(a, b)| a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits));
+    assert!(same, "the cached shadow changed the frame");
+}
+
+#[test]
+fn limits_admit_needs_four_storage_and_seven_total_bindings() {
+    use super::limits_admit;
+    let with = |storage, total| wgpu::Limits {
+        max_storage_buffers_per_shader_stage: storage,
+        max_buffers_and_acceleration_structures_per_shader_stage: total,
+        ..wgpu::Limits::default()
+    };
+    assert!(!limits_admit(&with(4, 6)));
+    assert!(!limits_admit(&with(3, 7)));
+    assert!(limits_admit(&with(4, 7)));
+    assert!(limits_admit(&with(8, 16)));
+}
+
+#[test]
+fn a_readback_with_a_nan_or_an_infinity_is_refused_as_non_finite() {
+    use super::{WhittedGpuError, check_finite};
+    assert!(check_finite(&[1.0, 0.0, -2.5]).is_ok());
+    assert!(matches!(
+        check_finite(&[1.0, f32::NAN, 0.0]),
+        Err(WhittedGpuError::NonFinite(_))
+    ));
+    assert!(matches!(
+        check_finite(&[f32::INFINITY]),
+        Err(WhittedGpuError::NonFinite(_))
+    ));
+}
+
+/// The browser's dispatch slot (`web_dispatch`) renders the bits the native dispatch renders.
+#[test]
+fn the_browser_dispatch_slot_matches_the_native_dispatch() {
+    use super::web_dispatch::WebSlot;
+    let Some(context) = require_gpu() else {
+        return;
+    };
+    let mut renderer = pollster::block_on(WhittedGpuRenderer::from_context_async(context))
+        .expect("compile Ray-Traced");
+    let camera = Camera::new(0.6, 0.45, 3.0, 42.0);
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = GemMaterial::diamond();
+    let scene = FrameScene {
+        camera: &camera,
+        width: 24,
+        height: 16,
+        planes: &planes,
+        facet_finishes: &[],
+        material: &material,
+        max_bounces: 8,
+        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+    };
+    let options = crate::renderer::engine::RayOptions {
+        aa_taps: 2,
+        fire: true,
+    };
+    let prep = WhittedPrep::new(&scene, Fluorescence::none(), options).expect("prep");
+    let uploaded = renderer.prepare(&scene, &[], &prep).expect("upload");
+    let pixels = 24 * 16_u32;
+    let native = renderer
+        .trace_chunk(&uploaded, 0, pixels, 0, 2)
+        .expect("native GPU frame");
+
+    let mut slot = WebSlot::new(&renderer.ctx.device);
+    slot.bind(&renderer, &uploaded);
+    let mut params = uploaded.params;
+    params.range = [0, pixels, 0, 2];
+    slot.submit(&renderer, &params, pixels);
+    let staging = slot.staging();
+    let rx = compute::begin_map_read(staging);
+    renderer
+        .ctx
+        .device
+        .poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(compute::GPU_WAIT_TIMEOUT),
+        })
+        .expect("the device finishes the slot's work");
+    rx.recv_timeout(compute::GPU_WAIT_TIMEOUT)
+        .expect("the map callback fires")
+        .expect("the staging buffer maps");
+    let web: Vec<f32> = {
+        let data = staging
+            .slice(..u64::from(pixels) * 12)
+            .get_mapped_range()
+            .expect("the mapped range reads");
+        bytemuck::cast_slice::<u8, f32>(&data).to_vec()
+    };
+    staging.unmap();
+    let native_floats: Vec<f32> = native.iter().flat_map(glam::Vec3::to_array).collect();
+    assert_eq!(web.len(), native_floats.len());
+    let same = web
+        .iter()
+        .zip(&native_floats)
+        .all(|(a, b)| a.to_bits() == b.to_bits());
+    assert!(same, "the browser slot differs from the native dispatch");
+}
+
+/// A glossy tray at the smallest depth caps: the 4-slot stack and the depth cut of the shader
+/// agree with the CPU chain when almost no reflected branch is allowed to continue.
+#[test]
+fn whitted_cpu_gpu_frames_agree_over_a_glossy_tray_at_the_smallest_depth_caps() {
+    use crate::optics::raytracer::environment::TrayMirror;
+    let Some(context) = require_gpu() else {
+        return;
+    };
+    let mut renderer = pollster::block_on(WhittedGpuRenderer::from_context_async(context))
+        .expect("compile Ray-Traced");
+    let camera = Camera::new(0.6, 0.45, 3.0, 42.0);
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = GemMaterial::diamond();
+    let plane_soa = build_plane_soa(&planes);
+    let options = crate::renderer::engine::RayOptions {
+        aa_taps: 4,
+        fire: true,
+    };
+    let env = LightingPreset::LightTent
+        .studio(1.0, 0.85, 0.95)
+        .with_backdrop(0.81);
+    let mirror = TrayMirror::new(-1.0, 0.6).expect("a valid mirror");
+    // `max_bounces` is the depth cap of the chain (`WhittedPrep::max_depth`).
+    for max_bounces in [1_u32, 2] {
+        let scene = FrameScene {
+            camera: &camera,
+            width: 24,
+            height: 16,
+            planes: &planes,
+            facet_finishes: &[],
+            material: &material,
+            max_bounces,
+            environment: env.with_tray_mirror(Some(mirror)),
+        };
+        let prep = WhittedPrep::new(&scene, Fluorescence::none(), options).expect("prep");
+        let cpu = whitted_pixels_interleaved_geom(&scene, &[], &plane_soa, &prep, 0, 1, 0, 4);
+        let uploaded = renderer.prepare(&scene, &[], &prep).expect("upload");
+        let gpu = renderer
+            .trace_chunk(&uploaded, 0, 24 * 16, 0, 4)
+            .expect("GPU frame");
+        let difference = compare_frames(&cpu, &gpu, 4);
+        assert!(
+            difference.rounding_passed(cpu.len()),
+            "depth cap {max_bounces}: {difference:?}"
+        );
+    }
+}

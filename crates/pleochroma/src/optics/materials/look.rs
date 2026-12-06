@@ -31,8 +31,21 @@ impl MaterialLook {
     /// The look of the material called `name`: Precious Opal (White) and (Black) and
     /// Labradorite get their structure, Moonstone its adularescence, the white opal also its
     /// milky potch and the labradorite its translucent body. Every other material has none.
+    ///
+    /// The four names match in any ASCII letter case (`"moonstone"` is `"Moonstone"`); a name
+    /// that only contains one of them ("My Moonstone") has no look.
     #[must_use]
     pub fn of(name: &str) -> Self {
+        const LOOK_NAMES: [&str; 4] = [
+            "Precious Opal (White)",
+            "Precious Opal (Black)",
+            "Labradorite",
+            "Moonstone",
+        ];
+        let name = LOOK_NAMES
+            .into_iter()
+            .find(|canonical| canonical.eq_ignore_ascii_case(name))
+            .unwrap_or(name);
         let hazy_body = matches!(name, "Precious Opal (White)" | "Labradorite");
         Self {
             structure: StructureSpec::default_for(name),
@@ -94,5 +107,19 @@ mod tests {
         for name in ["Sapphire", "Opal", "Diamond", "Not A Material"] {
             assert!(MaterialLook::of(name).is_none(), "{name} has no look");
         }
+    }
+
+    #[test]
+    fn the_look_names_match_in_any_letter_case() {
+        for (lower, canonical) in [
+            ("moonstone", "Moonstone"),
+            ("LABRADORITE", "Labradorite"),
+            ("precious opal (white)", "Precious Opal (White)"),
+            ("precious opal (black)", "Precious Opal (Black)"),
+        ] {
+            assert_eq!(MaterialLook::of(lower), MaterialLook::of(canonical));
+            assert!(!MaterialLook::of(lower).is_none(), "{lower}");
+        }
+        assert!(MaterialLook::of("My Moonstone").is_none());
     }
 }

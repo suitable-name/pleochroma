@@ -20,7 +20,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -40,9 +43,10 @@ pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 pub const GUI_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout of the check a command-line tool makes before its first line (it waits for it).
 pub const CLI_TIMEOUT: Duration = Duration::from_secs(2);
-/// The largest response body read (the release JSON carries the notes and the assets array; it
-/// stays far below this).
-const MAX_BODY_BYTES: u64 = 512 * 1024;
+/// The largest response body read (2 MiB). The release JSON grows with the notes and the assets
+/// (about 1 to 2 KiB per asset); a larger answer fails as
+/// `BadResponse("the answer is too large")`.
+const MAX_BODY_BYTES: u64 = 2 * 1024 * 1024;
 
 /// A published release newer than the running app.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,15 +232,26 @@ fn classify_status(status: u16, remaining: Option<&str>, has_retry_after: bool) 
 ///
 /// See [`CheckError`].
 pub fn fetch_latest(app: &str, timeout: Duration) -> Result<Release, CheckError> {
+    fetch_from(LATEST_RELEASE_URL, app, timeout, true)
+}
+
+/// [`fetch_latest`] against `url`. `https_only` is `true` for the real endpoint; the tests ask a
+/// local server over plain HTTP.
+fn fetch_from(
+    url: &str,
+    app: &str,
+    timeout: Duration,
+    https_only: bool,
+) -> Result<Release, CheckError> {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
         .user_agent(app)
-        .https_only(true)
+        .https_only(https_only)
         .http_status_as_error(false)
         .build();
     let agent = ureq::Agent::from(config);
     let mut response = agent
-        .get(LATEST_RELEASE_URL)
+        .get(url)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .call()
@@ -351,7 +366,8 @@ impl CliCheckState {
             .unwrap_or_default()
     }
 
-    /// Writes the record to `path` (through a temporary file next to it); failures are ignored,
+    /// Writes the record to `path` (through a uniquely named temporary file next to it); failures
+    /// are ignored,
     /// the check then simply runs again next time.
     pub fn save(&self, path: &Path) {
         let Ok(text) = serde_json::to_string(self) else {
@@ -360,7 +376,13 @@ impl CliCheckState {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let temporary = path.with_extension("tmp");
+        // A name of its own per process and per call, so two tools saving at once never share a
+        // temporary file. Same folder, so the rename stays atomic.
+        let temporary = path.with_extension(format!(
+            "{}.{}.tmp",
+            std::process::id(),
+            SAVE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
         if std::fs::write(&temporary, text).is_ok() && std::fs::rename(&temporary, path).is_err() {
             let _ = std::fs::remove_file(&temporary);
         }
@@ -371,18 +393,22 @@ impl CliCheckState {
 ///
 /// That is `%LOCALAPPDATA%` on Windows,
 /// `$XDG_STATE_HOME` or `~/.local/state` elsewhere, then `pleochroma/update-check.json`. `None`
-/// when the base folder cannot be found.
+/// when the base folder cannot be found (an unset or empty variable counts as not found).
 #[must_use]
 pub fn default_state_path() -> Option<PathBuf> {
     let base = if cfg!(windows) {
-        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?)
     } else if let Some(state) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
         PathBuf::from(state)
     } else {
-        PathBuf::from(std::env::var_os("HOME")?).join(".local/state")
+        PathBuf::from(std::env::var_os("HOME").filter(|v| !v.is_empty())?).join(".local/state")
     };
     Some(base.join("pleochroma").join("update-check.json"))
 }
+
+/// Counts the saves of this process, for the name of the temporary file of
+/// [`CliCheckState::save`].
+static SAVE_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// The seconds since the Unix epoch (0 for a clock before it).
 fn now_unix() -> u64 {
@@ -419,7 +445,8 @@ impl CliCheck {
 /// request is due (once every [`CHECK_INTERVAL_SECS`]) it runs on a thread of its own with
 /// [`CLI_TIMEOUT`], updates the record and is not joined; the tool calls [`CliCheck::finish`] when
 /// it is done and prints the line, if any. With `state_path` `None` nothing is remembered and
-/// nothing is requested.
+/// nothing is requested. When `current_version` is not a semantic version nothing is requested
+/// and no notice is given ([`check`] reports it as [`CheckError::OwnVersion`]).
 #[must_use]
 pub fn start_cli_check(
     app_name: &str,

@@ -44,7 +44,7 @@ const STRICT_CHROMA_TOLERANCE: f32 = 0.002;
 /// Pinned stone / backdrop mean-Y ratio checked by `light_tent_table_luminance_floor`.
 /// Zero disables the pinned band; the probe then prints the measured ratio and checks only
 /// that it is finite and positive.
-const PINNED_TENT_TABLE_RATIO: f32 = 0.0;
+const PINNED_TENT_TABLE_RATIO: f32 = 1.5031;
 /// Relative band around [`PINNED_TENT_TABLE_RATIO`].
 const PINNED_TENT_BAND: f32 = 0.15;
 
@@ -53,21 +53,26 @@ struct View {
     name: &'static str,
     yaw: f32,
     pitch: f32,
+    /// Salts the render seeds (today's name lengths, so the measured tolerances stay valid);
+    /// the views must differ in it.
+    seed_salt: u32,
 }
 
 const TOP: View = View {
     name: "top",
     yaw: 0.0,
     pitch: FRAC_PI_2,
+    seed_salt: 3,
 };
 const TILTED: View = View {
     name: "tilted",
     yaw: 0.60,
     pitch: 0.45,
+    seed_salt: 6,
 };
 
-// The render seeds are salted by the view name's length, so the views must differ in it.
-const _: () = assert!(TOP.name.len() != TILTED.name.len());
+// The render seeds are salted by `seed_salt`, so the views must differ in it.
+const _: () = assert!(TOP.seed_salt != TILTED.seed_salt);
 
 /// Which pixels of a render are stone, which backdrop (the rest are edge pixels).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -109,11 +114,7 @@ fn render_xyz_with(
             LIGHT_PITCH_DEG.to_radians(),
         )
         .with_backdrop(BACKDROP_GREY);
-    let salt = hash_u32(
-        0x9E37_79B9
-            ^ preset.index().cast_unsigned()
-            ^ hash_u32(u32::try_from(view.name.len()).expect("a view name is short")),
-    );
+    let salt = hash_u32(0x9E37_79B9 ^ preset.index().cast_unsigned() ^ hash_u32(view.seed_salt));
     let threads = std::thread::available_parallelism().map_or(4, usize::from);
     let dim = size as f32;
     let inv_spp = 1.0 / samples_per_pixel as f32;
@@ -218,6 +219,10 @@ const SPP: u32 = 64;
 /// but not asserted: a polished stone sees the sun only through a few facet flashes, so at
 /// 64 spp its chromaticity is Monte-Carlo noise, not bias. The equal-weight property is
 /// pinned by `a_ray_into_the_sun_has_every_channel_at_equal_weight`.
+///
+/// Cost: every call renders `SIZE` x `SIZE` pixels at `SPP` samples for each remaining preset and
+/// both views, about 4.4 million paths, and two default tests call it. `SIZE`/`SPP` are not
+/// lowered: the measured tolerances (`STRICT_CHROMA_TOLERANCE`, the sun-noise skip) depend on them.
 fn neutrality_failures(
     material: &GemMaterial,
     stone_tolerance: f32,
@@ -386,12 +391,11 @@ fn dispersion_explains_top_view_cast() {
     }
 }
 
-/// Probe: renders the light tent face-up and prints the stone / backdrop luminance ratio. Pin
-/// `PINNED_TENT_TABLE_RATIO` from a run to make it a check, then remove the `ignore`.
+/// Renders the light tent face-up and checks the stone / backdrop luminance ratio against
+/// `PINNED_TENT_TABLE_RATIO` (pinned from a Windows run, band [`PINNED_TENT_BAND`]).
 ///
 /// `cargo test -p pleochroma --test white_point light_tent_table_luminance_floor -- --ignored --nocapture`
 #[test]
-#[ignore = "probe with no pinned ratio yet; run with: cargo test -p pleochroma --test white_point light_tent_table_luminance_floor -- --ignored --nocapture"]
 fn light_tent_table_luminance_floor() {
     let (xyz, regions) = render_xyz("Diamond", LightingPreset::LightTent, TOP, SIZE, SPP);
     let (stone, _) = mean_of(&xyz, &regions, Region::Stone);

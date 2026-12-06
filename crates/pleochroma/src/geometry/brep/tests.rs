@@ -39,13 +39,13 @@ struct Fnv(u64);
 
 impl Fnv {
     const fn new() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
+        Self(crate::fnv::FNV1A_OFFSET)
     }
 
     fn word(&mut self, v: u32) {
         for byte in v.to_le_bytes() {
             self.0 ^= u64::from(byte);
-            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+            self.0 = self.0.wrapping_mul(crate::fnv::FNV1A_PRIME);
         }
     }
 }
@@ -179,7 +179,7 @@ fn from_planes_is_bitwise_deterministic() {
     }
 }
 
-/// Target-independent checks on the round brilliant reconstruction, which hold whatever
+/// Target-independent checks on the round brilliant and emerald reconstructions, which hold whatever
 /// the platform's `sin`/`cos` round to:
 ///
 /// - every plane contributes a facet and the result is a closed 2-manifold with
@@ -189,30 +189,35 @@ fn from_planes_is_bitwise_deterministic() {
 ///   from the origin (every `d_i < 0` and the origin is inside). This uses the facet
 ///   areas and the input offsets, not the triangle mesh `volume()` sums over, so it is an
 ///   independent route. Both results are `f32`-rounded (relative `6e-8` each, and the
-///   sum over 57 facets adds at most that again per term), so the tolerance is `1e-5`
+///   sum over 74 facets adds at most that again per term), so the tolerance is `1e-5`
 ///   relative; the `1e-9` a full `f64` comparison would allow is not reachable through
 ///   the `f32` accessors.
 #[test]
 fn srb_reconstruction_satisfies_its_structural_invariants() {
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let hull = GemPolyhedron::from_planes(planes.clone()).expect("SRB must reconstruct");
+    for (name, planes) in [
+        ("srb", StandardGemCuts::standard_round_brilliant()),
+        ("emerald", StandardGemCuts::emerald_cut()),
+    ] {
+        let hull = GemPolyhedron::from_planes(planes.clone())
+            .unwrap_or_else(|err| panic!("{name} must reconstruct: {err}"));
 
-    assert_eq!(hull.untouched_planes(), Vec::<usize>::new());
-    assert_closed_manifold(&hull);
+        assert_eq!(hull.untouched_planes(), Vec::<usize>::new(), "{name}");
+        assert_closed_manifold(&hull);
 
-    let pyramid_volume: f64 = hull
-        .facet_areas()
-        .iter()
-        .zip(&planes)
-        .map(|(&area, plane)| f64::from(area) * f64::from(-plane.d))
-        .sum::<f64>()
-        / 3.0;
-    let volume = f64::from(hull.volume());
-    let rel = (volume - pyramid_volume).abs() / pyramid_volume;
-    assert!(
-        rel < 1e-5,
-        "mesh volume {volume} vs pyramid decomposition {pyramid_volume}: relative {rel}"
-    );
+        let pyramid_volume: f64 = hull
+            .facet_areas()
+            .iter()
+            .zip(&planes)
+            .map(|(&area, plane)| f64::from(area) * f64::from(-plane.d))
+            .sum::<f64>()
+            / 3.0;
+        let volume = f64::from(hull.volume());
+        let rel = (volume - pyramid_volume).abs() / pyramid_volume;
+        assert!(
+            rel < 1e-5,
+            "{name}: mesh volume {volume} vs pyramid decomposition {pyramid_volume}: relative {rel}"
+        );
+    }
 }
 
 #[test]
@@ -509,6 +514,49 @@ fn fibonacci_sphere_600_planes_is_ok_and_deterministic() {
     assert_closed_manifold(&first);
     let sphere = 4.0 / 3.0 * std::f32::consts::PI;
     assert!(first.volume() > sphere && first.volume() < 1.01 * sphere);
+}
+
+#[test]
+fn check_feasible_reports_the_first_violated_vertex_and_plane() {
+    let err = helpers::check_feasible(
+        &[(DVec3::X, 1.0)],
+        &[DVec3::ZERO, DVec3::new(1.5, 0.0, 0.0)],
+        1e-6,
+        2.0,
+    )
+    .expect_err("vertex 1 violates plane 0");
+    assert_eq!(
+        err,
+        BrepError::InfeasibleVertex {
+            vertex: 1,
+            plane: 0,
+            excess: 1.0,
+        }
+    );
+}
+
+#[test]
+fn output_vertices_reports_a_vertex_that_leaves_f32_range() {
+    let candidates = [MeetCandidate {
+        planes: [0, 1, 2],
+        det: 1.0,
+        v: DVec3::splat(1.0),
+    }];
+    let welded = [WeldedVertex {
+        incident: vec![0, 1, 2],
+        best: 0,
+    }];
+    let err =
+        helpers::output_vertices(&candidates, &welded, 1e39).expect_err("1e39 does not fit in f32");
+    assert_eq!(
+        err,
+        BrepError::NonFiniteVertex {
+            a: 0,
+            b: 1,
+            c: 2,
+            vertex: DVec3::splat(1e39),
+        }
+    );
 }
 
 #[test]

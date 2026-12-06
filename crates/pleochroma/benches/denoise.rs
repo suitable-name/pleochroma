@@ -3,7 +3,8 @@
 //! The guides come from the real guide pass on a round brilliant. The colour is
 //! deterministic synthetic noise at 16 spp, so the edge-stopping terms do real work. The
 //! "sig" variants add the path signature (`n_d = 1.76`). One persistent [`AtrousDenoiser`]
-//! is reused across iterations, as in the live loop.
+//! is reused across iterations, as in the live loop. The 4K case shows the cost at the largest
+//! frame, and the `_2_passes` case the cost of a shorter pass chain (`num_passes = 2`).
 //!
 //! Run: `cargo bench -p pleochroma --bench denoise`.
 
@@ -38,6 +39,23 @@ fn noisy_color(len: usize) -> Vec<Vec3> {
 
 /// Denoises `width` x `height` repeatedly; `use_sig` passes the path signature.
 fn run(bencher: divan::Bencher, width: u32, height: u32, use_sig: bool) {
+    run_with_passes(
+        bencher,
+        width,
+        height,
+        use_sig,
+        AtrousParams::default().num_passes,
+    );
+}
+
+/// [`run`] with an explicit number of A-Trous passes.
+fn run_with_passes(
+    bencher: divan::Bencher,
+    width: u32,
+    height: u32,
+    use_sig: bool,
+    num_passes: u32,
+) {
     let planes = StandardGemCuts::standard_round_brilliant();
     let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
     let n_d = if use_sig { 1.76 } else { 0.0 };
@@ -53,7 +71,10 @@ fn run(bencher: divan::Bencher, width: u32, height: u32, use_sig: bool) {
         height: height as usize,
         spp: 16,
     };
-    let params = AtrousParams::default();
+    let params = AtrousParams {
+        num_passes,
+        ..AtrousParams::default()
+    };
     let mut denoiser = AtrousDenoiser::new();
     let mut out = Vec::new();
     bencher.bench_local(|| {
@@ -84,4 +105,16 @@ fn w1080p(bencher: divan::Bencher) {
 #[divan::bench(sample_count = 8)]
 fn w1080p_sig(bencher: divan::Bencher) {
     run(bencher, 1920, 1080, true);
+}
+
+/// 3840x2160, no signature.
+#[divan::bench(sample_count = 5)]
+fn w4k(bencher: divan::Bencher) {
+    run(bencher, 3840, 2160, false);
+}
+
+/// 1920x1080, no signature, 2 passes instead of the default 5.
+#[divan::bench(sample_count = 8)]
+fn w1080p_2_passes(bencher: divan::Bencher) {
+    run_with_passes(bencher, 1920, 1080, false, 2);
 }

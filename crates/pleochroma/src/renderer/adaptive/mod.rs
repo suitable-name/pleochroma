@@ -35,7 +35,7 @@ pub const DEFAULT_TILE: u32 = 16;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum NoiseMetric {
-    /// Tile error divided by the tile's mean `L*` (floored), so `0.01` means 1 %.
+    /// Tile error divided by `max(mean L*, L_FLOOR)` ([`metric::L_FLOOR`] = 5), so `0.01` means 1 %.
     #[default]
     RelativeLstar,
     /// Tile error as an absolute Delta E (CIEDE2000).
@@ -320,5 +320,7 @@ mod tests_offset;
 mod tests_render;
 #[cfg(test)]
 mod tests_run;
+#[cfg(test)]
+mod tests_support;
 #[cfg(test)]
 mod tests_tile_errors;

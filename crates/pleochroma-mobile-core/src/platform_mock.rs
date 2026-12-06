@@ -56,6 +56,9 @@ pub struct ComposedEmail {
 /// default message).
 const NO_VAULT: &str = "This platform has no encrypted credential vault.";
 
+/// Where [`Platform::keep_picture_copy`] says the mock kept a picture (it keeps it in memory).
+pub const KEPT_PICTURES_PLACE: &str = "Pictures/Pleochroma";
+
 #[derive(Default)]
 struct Recorded {
     pick_responses: VecDeque<Result<Vec<PickedFile>, PlatformError>>,
@@ -63,6 +66,8 @@ struct Recorded {
     open_requests: Vec<OpenRequest>,
     created: Vec<OutgoingFile>,
     shared: Vec<OutgoingFile>,
+    /// Every picture passed to [`Platform::keep_picture_copy`].
+    kept_pictures: Vec<OutgoingFile>,
     printed: Vec<(String, String)>,
     clipboard: Vec<String>,
     keep_screen_on: Vec<bool>,
@@ -179,6 +184,12 @@ impl MockPlatform {
         self.lock().shared.clone()
     }
 
+    /// Every picture passed to [`Platform::keep_picture_copy`], oldest first.
+    #[must_use]
+    pub fn kept_pictures(&self) -> Vec<OutgoingFile> {
+        self.lock().kept_pictures.clone()
+    }
+
     /// Every `(title, html)` passed to [`Platform::print_html`], oldest first.
     #[must_use]
     pub fn printed(&self) -> Vec<(String, String)> {
@@ -280,6 +291,11 @@ impl Platform for MockPlatform {
     fn share(&self, file: OutgoingFile) -> Result<(), PlatformError> {
         self.lock().shared.push(file);
         Ok(())
+    }
+
+    fn keep_picture_copy(&self, file: &OutgoingFile) -> Result<String, PlatformError> {
+        self.lock().kept_pictures.push(file.clone());
+        Ok(KEPT_PICTURES_PLACE.to_owned())
     }
 
     fn print_html(&self, title: &str, html: &str) -> Result<(), PlatformError> {
@@ -459,12 +475,18 @@ mod tests {
     fn records_the_simple_calls() {
         let mock = MockPlatform::default();
         mock.share(file("s.asc")).expect("share");
+        assert_eq!(
+            mock.keep_picture_copy(&file("p.png")).as_deref(),
+            Ok(KEPT_PICTURES_PLACE)
+        );
         mock.print_html("Sheet", "<p>x</p>").expect("print");
         mock.set_clipboard_text("copied").expect("clipboard");
         mock.keep_screen_on(true);
         mock.keep_screen_on(false);
         mock.open_url("https://example.org").expect("url");
         assert_eq!(mock.shared_files()[0].suggested_name, "s.asc");
+        assert_eq!(mock.shared_files().len(), 1, "a kept copy is not a share");
+        assert_eq!(mock.kept_pictures()[0].suggested_name, "p.png");
         assert_eq!(
             mock.printed(),
             vec![("Sheet".to_owned(), "<p>x</p>".to_owned())]

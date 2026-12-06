@@ -658,8 +658,8 @@ fn rbc_planes() -> Vec<(DVec3, f64)> {
 }
 
 /// The 103-tier "CrackOtto-Step" design (PC 05.115) from `pleochroma-cut-core`'s
-/// `tests/data/optimize_cost_probe_crackotto_step.asc`, embedded via `include_str!` so the
-/// workspace keeps one copy. Its tiers are meet-solved, so each block (crown,
+/// design file, read from the design library (`pleochroma_vault::test_designs`; `None` when it
+/// is missing, and the test skips). Its tiers are meet-solved, so each block (crown,
 /// pavilion, girdle) without a `ScaleReference` gets one here, reimplemented
 /// over `pleochroma::geometry::meet_solver` so this test does not depend on
 /// `pleochroma-cut-core`.
@@ -667,11 +667,11 @@ fn rbc_planes() -> Vec<(DVec3, f64)> {
 /// `#[cfg(not(target_arch = "wasm32"))]`: same reasoning as [`rbc_planes`]; its
 /// only caller (`timing_crackotto_step_103_tier_800x600`) is gated the same way.
 #[cfg(not(target_arch = "wasm32"))]
-fn crackotto_step_planes() -> Vec<(DVec3, f64)> {
-    const TEXT: &str = include_str!(
-        "../../../pleochroma-cut-core/tests/data/optimize_cost_probe_crackotto_step.asc"
-    );
-    let schedule = pleochroma_formats::asc::parse_asc(TEXT).expect("fixture must parse");
+fn crackotto_step_planes() -> Option<Vec<(DVec3, f64)>> {
+    let text = pleochroma_vault::test_designs::asc(
+        pleochroma_vault::test_designs::TestDesign::CrackOttoStep,
+    )?;
+    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("fixture must parse");
     let mut inputs = meet_solver::meet_tier_inputs_from_asc(&schedule);
     let blocks = meet_solver::classify_blocks(&inputs);
     for block in [
@@ -692,11 +692,13 @@ fn crackotto_step_planes() -> Vec<(DVec3, f64)> {
     }
     let normals = meet_solver::tier_instance_normals(schedule.gear_teeth_abs(), &inputs);
     let solved = meet_solver::solve_meet_points(schedule.gear_teeth_abs(), &inputs);
-    normals
-        .iter()
-        .zip(solved.iter().map(|s| s.mast))
-        .flat_map(|(ns, m)| ns.iter().map(move |&n| (n, m)))
-        .collect()
+    Some(
+        normals
+            .iter()
+            .zip(solved.iter().map(|s| s.mast))
+            .flat_map(|(ns, m)| ns.iter().map(move |&n| (n, m)))
+            .collect(),
+    )
 }
 
 /// Writes a PNG to the system temp dir. Gated off on `wasm32` (on top of
@@ -764,7 +766,9 @@ fn timing_rbc_445_800x600() {
 #[ignore = "timing measurement, not a correctness check -- run with \
             --release --ignored --nocapture"]
 fn timing_crackotto_step_103_tier_800x600() {
-    let planes = crackotto_step_planes();
+    let Some(planes) = crackotto_step_planes() else {
+        return;
+    };
     let mesh = match build_solid_mesh(&planes) {
         SolidStatus::Closed(mesh) => mesh,
         other => panic!("CrackOtto-Step must close: {other:?}"),

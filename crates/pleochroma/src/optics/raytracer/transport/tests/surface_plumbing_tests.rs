@@ -12,6 +12,7 @@ use super::super::{
         surface::{EdgeAbrasion, FacetSurface, FacetingMachine, SurfaceScene},
     },
     inner::trace_spectral_ray_inner_geom_events_surface,
+    test_support::{bits, ray_for, seeded},
     trace_spectral_ray_attributed_soa_geom, trace_spectral_ray_attributed_soa_geom_surface,
     trace_spectral_ray_with_finish_soa_geom, trace_spectral_ray_with_finish_soa_geom_surface,
 };
@@ -26,27 +27,8 @@ use crate::{
 };
 use glam::Vec3;
 
-/// A uniform `[-0.5, 0.5)` draw for sample `i` and `salt`.
-fn centred(i: u32, salt: u32) -> f32 {
-    (hash_u32(i ^ salt) as f32) / 4_294_967_295.0 - 0.5
-}
-
-/// An oblique camera ray from above that mostly meets the stone, varied per `i`.
-fn ray_for(i: u32) -> Ray {
-    Ray {
-        origin: Vec3::new(centred(i, 0x1111) * 1.4, 2.5, centred(i, 0x2222) * 1.4),
-        dir: Vec3::new(centred(i, 0x3333) * 0.8, -1.0, centred(i, 0x4444) * 0.8).normalize(),
-    }
-}
-
-fn seed_and_hero(i: u32) -> (u32, f32) {
-    let seed = 31_000 + i;
-    (seed, (hash_u32(seed) as f32) / 4_294_967_295.0)
-}
-
-fn bits(v: Vec3) -> [u32; 3] {
-    v.to_array().map(f32::to_bits)
-}
+/// First seed of this file's sample sequence.
+const SEED_BASE: u32 = 31_000;
 
 /// With the ideal scene the surface entry points are the plain ones, bit for bit, for a polished
 /// list and for a list with frosted facets.
@@ -69,7 +51,7 @@ fn an_ideal_surface_scene_changes_no_bit() {
     let fluorescence = Fluorescence::none();
     for finishes in [&[][..], &mixed[..]] {
         for i in 0..400 {
-            let (seed, hero) = seed_and_hero(i);
+            let (seed, hero) = seeded(SEED_BASE, i);
             let plain = trace_spectral_ray_with_finish_soa_geom(
                 ray_for(i),
                 geom,
@@ -154,7 +136,7 @@ fn a_ground_word_is_a_frosted_finish() {
     };
     for (environment, material) in [(studio, &clear), (hdr, &hazy)] {
         for i in 0..300 {
-            let (seed, hero) = seed_and_hero(i);
+            let (seed, hero) = seeded(SEED_BASE, i);
             let by_list = trace_spectral_ray_with_finish_soa_geom(
                 ray_for(i),
                 geom,

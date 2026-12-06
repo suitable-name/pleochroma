@@ -456,7 +456,7 @@ impl SheetLayout {
 
         let mut extras = Vec::new();
         if let Some(mm) = design.girdle_diameter_mm {
-            extras.push(("Girdle diameter".to_string(), format!("{mm:.3} mm")));
+            extras.push(("Girdle width".to_string(), format!("{mm:.3} mm")));
         }
         // The caveat is printed beside the estimate, not only in the docs.
         if let Some(carat) = yield_report.carat_weight {

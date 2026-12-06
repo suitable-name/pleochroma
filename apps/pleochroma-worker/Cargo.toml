@@ -196,6 +196,10 @@ adaptive-sampling = ["worker"]
 # connection. Implies `worker`; with `gpu` too the tiles also run on the GPU beam engine. Its tests
 # compile only with `RUSTFLAGS="--cfg beam_tests"` (scripts/run_beam_tests.sh).
 beam = ["worker", "adaptive-sampling", "pleochroma/beam"]
+# Experimental features bundle: beam tiles and adaptive live passes, the worker's half of
+# `pleochroma-cut`'s `experimental` bundle, so an experimental desktop build finds workers that
+# answer its beam tiles and live passes. The PGO scripts' experimental switch turns it on.
+experimental = ["beam", "adaptive-sampling"]
 # The coordinator window (`crate::gui`, `ui/app.slint`), on by default since 0.12.0. Implies
 # `worker`. It also makes the Windows build of `pleochroma-worker` a Windows-subsystem program
 # (no console; the `pleochroma-worker-console` twin carries the command line). A headless server

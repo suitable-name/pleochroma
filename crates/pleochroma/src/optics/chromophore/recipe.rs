@@ -119,7 +119,17 @@ impl ColorRecipe {
                 e.amount = amount;
             }
         }
-        before.iter().filter(|b| !self.entries.contains(b)).count()
+        // A one-to-one match: duplicates that merged into one entry count as changed.
+        let mut after = self.entries.clone();
+        let mut changed = 0;
+        for entry in &before {
+            if let Some(i) = after.iter().position(|a| a == entry) {
+                after.swap_remove(i);
+            } else {
+                changed += 1;
+            }
+        }
+        changed
     }
 
     /// Gets an entry amount, or 0.0 if absent. A recipe read from a file may hold several entries

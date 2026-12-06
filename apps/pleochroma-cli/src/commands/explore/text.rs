@@ -77,13 +77,18 @@ fn scored_on_text(scored_on: &ScoredOn) -> String {
 fn header(run: &Run<'_>) -> String {
     let args = run.args;
     let rated = run.result.tilt_rating_range_deg;
+    let depth = if run.config.budget.steps > 1 {
+        format!(", {} steps", run.config.budget.steps)
+    } else {
+        String::new()
+    };
     key_values(&[
         ("Design", format!("{} ({})", run.name, run.file)),
         ("Material", run.material.to_string()),
         (
             "Run",
             format!(
-                "{}, up to {}, seed {}, about {} units of optics",
+                "{}{depth}, up to {}, seed {}, about {} units of optics",
                 budget_word(args.budget),
                 count_noun(run.config.max_paths, "path", "paths"),
                 run.config.seed,
@@ -294,6 +299,33 @@ fn costs_text(path: &Path) -> String {
         .join("; ")
 }
 
+/// `facts` with one line for each step of a path of several steps under its "Moves so far" line:
+/// the step's number, its move and the utility of the design after it. A path of one step is
+/// returned as it is.
+fn with_step_lines(facts: &str, path: &Path) -> String {
+    if path.steps.len() < 2 {
+        return facts.to_string();
+    }
+    let mut text = String::new();
+    for line in facts.lines() {
+        text.push_str(line);
+        text.push('\n');
+        if line.starts_with("Moves so far:") {
+            for (position, step) in path.steps.iter().enumerate() {
+                let prec = SCORE_DECIMALS;
+                let _ = writeln!(
+                    text,
+                    "  step {}: {}  {:+.prec$}",
+                    position + 1,
+                    family_label(step.family),
+                    step.utility
+                );
+            }
+        }
+    }
+    text
+}
+
 /// The block of one path: what it does, what it costs, how it can be cut and its figures.
 fn path_block(run: &Run<'_>, number: usize, path: &Path) -> String {
     let result = run.result;
@@ -329,7 +361,7 @@ fn path_block(run: &Run<'_>, number: usize, path: &Path) -> String {
     }
     facts.push(("Utility", fixed(f64::from(path.utility), SCORE_DECIMALS)));
     facts.push(("Costs", costs_text(path)));
-    text.push_str(&indented(&key_values(&facts)));
+    text.push_str(&indented(&with_step_lines(&key_values(&facts), path)));
     text.push_str(&indented(&figure_table(run, path)));
     text
 }

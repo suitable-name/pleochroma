@@ -111,6 +111,27 @@ mod tests {
     }
 
     #[test]
+    fn the_embedded_profile_is_the_one_built_for_the_space() {
+        use image::{ImageDecoder, codecs::png::PngDecoder};
+        use std::io::Cursor;
+
+        let rgba = fixed_rgba(4, 3);
+        for space in [
+            ColorSpace::DisplayP3,
+            ColorSpace::Rec2020,
+            ColorSpace::AcesCg,
+        ] {
+            let bytes = encode_png_with_icc(&rgba, 4, 3, space).unwrap();
+            let mut decoder = PngDecoder::new(Cursor::new(&bytes)).expect("a valid PNG");
+            let profile = decoder.icc_profile().expect("a readable profile slot");
+            assert_eq!(profile, Some(icc_profile::build(space)), "{space:?}");
+        }
+        let bytes = encode_png_with_icc(&rgba, 4, 3, ColorSpace::Srgb).unwrap();
+        let mut decoder = PngDecoder::new(Cursor::new(&bytes)).expect("a valid PNG");
+        assert_eq!(decoder.icc_profile().expect("a readable slot"), None);
+    }
+
+    #[test]
     fn encoding_is_deterministic_for_identical_input() {
         let rgba = fixed_rgba(5, 5);
         let a = encode_png_with_icc(&rgba, 5, 5, ColorSpace::Rec2020).unwrap();

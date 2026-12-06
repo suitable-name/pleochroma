@@ -11,7 +11,8 @@ use pleochroma_cut_core::{
     ConstraintTier, CutMeets, Design, PreformSpec, ScheduleMeta,
     explore::{
         BaseSummary, ExploreResult, FamilyTried, Gated, GirdleState, MoveFamily, MoveParams, Path,
-        PathFigures, PathId, ScoredOn, ShapeFigures, TableUpFigures, TriedSummary, WeaknessKind,
+        PathFigures, PathId, PathStep, ScoredOn, ShapeFigures, TableUpFigures, TriedSummary,
+        WeaknessKind,
     },
 };
 
@@ -101,6 +102,14 @@ pub(super) fn path_of(id: u32, params: MoveParams, kind: WeaknessKind) -> Path {
         parent: None,
         family: params.family,
         chain: vec![params.clone()],
+        steps: vec![PathStep {
+            family: params.family,
+            params: params.clone(),
+            design: brilliant(),
+            utility: 0.5,
+            full_figures: true,
+            figures: Some(figures()),
+        }],
         params,
         design: brilliant(),
         addresses: kind,
@@ -110,6 +119,61 @@ pub(super) fn path_of(id: u32, params: MoveParams, kind: WeaknessKind) -> Path {
         utility: 0.5,
         costs: Vec::new(),
     }
+}
+
+/// The brilliant with its Crown Main at `angle_deg`.
+pub(super) fn crown_at(angle_deg: f64) -> Design {
+    let mut design = brilliant();
+    design
+        .tiers
+        .iter_mut()
+        .find(|tier| tier.name == "Crown Main")
+        .expect("the brilliant has a Crown Main")
+        .angle_deg = angle_deg;
+    design
+}
+
+/// The parameters of a table made 15 % smaller: "smaller table".
+pub(super) fn smaller_table_params() -> MoveParams {
+    let mut params = MoveParams::new(MoveFamily::Table);
+    params.amount = Some(-15.0);
+    params
+}
+
+/// The parameters of a pavilion made 6 % deeper: "deeper pavilion".
+pub(super) fn deeper_pavilion_params() -> MoveParams {
+    let mut params = MoveParams::new(MoveFamily::Pavilion);
+    params.amount = Some(1.06);
+    params
+}
+
+/// A path of three steps (culet facets, smaller table, deeper pavilion) addressing static.
+///
+/// The designs after the steps are the brilliant, then its Crown Main at 37° and at 38°; the path's
+/// own design is the last. Every step has the fixture figures.
+pub(super) fn steps_path() -> Path {
+    let moves = [
+        culet_params(),
+        smaller_table_params(),
+        deeper_pavilion_params(),
+    ];
+    let designs = [brilliant(), crown_at(37.0), crown_at(38.0)];
+    let mut path = path_of(7, deeper_pavilion_params(), WeaknessKind::Static);
+    path.chain = moves.to_vec();
+    path.steps = moves
+        .iter()
+        .zip(designs.iter())
+        .map(|(params, design)| PathStep {
+            family: params.family,
+            params: params.clone(),
+            design: design.clone(),
+            utility: 0.5,
+            full_figures: true,
+            figures: Some(figures()),
+        })
+        .collect();
+    path.design = crown_at(38.0);
+    path
 }
 
 /// A result of `paths` whose tried summary lists `families`.

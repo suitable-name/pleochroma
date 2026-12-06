@@ -175,6 +175,8 @@ fn channel_tensors(
 ///
 /// `prepared` is the frame's shared [`PreparedZoneKernels`]. One built from another zoning (a
 /// different shaped-zone count) is not used; the kernels are built here, once for this one cache.
+/// The count check is a cheap guard only: the caller must pass kernels built from this material's
+/// zoning (`PreparedMaterial` guarantees that).
 pub(super) fn build_zoned_cache(
     ctx: &RayMaterialContext,
     is_biaxial: bool,

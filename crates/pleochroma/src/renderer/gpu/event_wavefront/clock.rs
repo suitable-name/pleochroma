@@ -102,10 +102,6 @@ pub async fn race_deadline<F: std::future::Future>(fut: F, _deadline_ms: f64) ->
 ///
 /// If no `setTimeout` exists in the global scope the future is simply awaited.
 #[cfg(target_arch = "wasm32")]
-#[allow(
-    clippy::future_not_send,
-    reason = "wgpu web backend futures are !Send; wasm32 is single-threaded"
-)]
 pub async fn race_deadline<F: std::future::Future>(fut: F, deadline_ms: f64) -> Raced<F::Output> {
     use std::{future::Future, pin::Pin, task::Poll};
 

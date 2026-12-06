@@ -154,7 +154,7 @@ pub fn scene_02_spinel_preset4() -> SceneBundle {
         max_bounces: DEFAULT_MAX_BOUNCES,
         spp: DEFAULT_SPP,
         sample_offset: DEFAULT_SAMPLE_OFFSET,
-        environment: SceneEnvironment::Studio(LightingPreset::from_index(4)),
+        environment: SceneEnvironment::Studio(LightingPreset::WindowDaylight),
     }
 }
 
@@ -409,6 +409,13 @@ mod tests {
         let s = scene_11_scattering_hdr();
         assert!(matches!(s.environment, SceneEnvironment::Hdr(_)));
         assert!(s.material.scattering_sigma_s > 0.0);
+    }
+
+    #[test]
+    fn zoned_scene_really_has_zones() {
+        let s = scene_09_zoned();
+        assert!(s.material.zoning.is_some());
+        assert!(s.material.gpu_supported());
     }
 
     #[test]

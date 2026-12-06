@@ -2,23 +2,13 @@
 
 use super::{design::GcsDesign, tier::GcsTier};
 use crate::{
-    asc::{AscLineEnding, AscParseError, AscSchedule, AscTier, one_line},
+    asc::{
+        AscLineEnding, AscParseError, AscSchedule, AscTier, DEFAULT_GEAR_TEETH,
+        DEFAULT_REFRACTIVE_INDEX, DEFAULT_SYMMETRY_ORDER, one_line,
+    },
     gem::snap_index,
     native::design::RiRangeChoice,
 };
-
-/// The refractive index (quartz) used when the file states none, or one not above 1,
-/// which [`crate::asc::parse_asc`] would reject. Mirrors the `.gem` converter's
-/// default.
-const DEFAULT_REFRACTIVE_INDEX: f64 = 1.54;
-
-/// The gear used when the file's tooth count is zero or beyond
-/// [`AscParseError::MAX_GEAR_TEETH`]. Mirrors the `.gem` converter's default.
-const DEFAULT_GEAR: u32 = 96;
-
-/// The symmetry order used when the file's is zero or beyond
-/// [`AscParseError::MAX_GEAR_TEETH`]. Mirrors the `.gem` converter's default.
-const DEFAULT_SYMMETRY: u32 = 1;
 
 /// The non-empty one-line forms of `values`, in order.
 fn lines<'a>(values: impl IntoIterator<Item = Option<&'a String>>) -> Vec<String> {
@@ -30,17 +20,17 @@ fn lines<'a>(values: impl IntoIterator<Item = Option<&'a String>>) -> Vec<String
         .collect()
 }
 
-/// `gear` when [`crate::asc::parse_asc`] accepts it, otherwise [`DEFAULT_GEAR`] with
+/// `gear` when [`crate::asc::parse_asc`] accepts it, otherwise [`DEFAULT_GEAR_TEETH`] with
 /// a line pushed onto `warnings`.
 fn checked_gear(gear: u32, warnings: &mut Vec<String>) -> u32 {
     if (1..=AscParseError::MAX_GEAR_TEETH).contains(&gear) {
         return gear;
     }
     warnings.push(format!(
-        "the .gcs file states a gear of {gear} teeth, outside 1..={}; {DEFAULT_GEAR} teeth assumed",
+        "the .gcs file states a gear of {gear} teeth, outside 1..={}; {DEFAULT_GEAR_TEETH} teeth assumed",
         AscParseError::MAX_GEAR_TEETH
     ));
-    DEFAULT_GEAR
+    DEFAULT_GEAR_TEETH
 }
 
 /// The `<render>` refractive index when it is above 1, otherwise
@@ -126,10 +116,15 @@ pub fn gcs_ri_range_choice(design: &GcsDesign) -> RiRangeChoice {
 /// `gear_teeth` = the index gear (never negative), `gear_reference_angle` = 0,
 /// `symmetry_order`/`mirror` from the `<index>` UI state (symmetry as is, mirror
 /// `true` when the mirror offset is non-zero; both are UI state, see
-/// [`super::GcsIndex`]), `refractive_index` from `<render>`, `headers` = title,
-/// author, date, header2, header3 and `footnotes` = footer1..4 (non-empty, on one
+/// [`super::GcsIndex`]: the `y` line is a best guess from that state and may not match the
+/// design's printed symmetry or mirror), `refractive_index` from `<render>`, `headers` =
+/// title, author, date, header2, header3 and `footnotes` = footer1..4 (non-empty, on one
 /// line each). A missing refractive index, a hidden tier and a guide tier are
-/// noted in `warnings`.
+/// noted in `warnings`. The `<info>` attributes `shape`, `size_min` and `size_max` have no
+/// `.asc` home and are dropped with one warning (the `ri_*` pair goes through
+/// [`gcs_ri_range_choice`]); the writer folds the `<info>` text back the other way, see
+/// `info_line` in the writer. A negative `depth` is stored as its magnitude, with a
+/// warning, since every `.asc` reader takes the magnitude.
 ///
 /// The schedule parses back through [`crate::asc::parse_asc`] once written, as long as the
 /// design has a tier: a gear of zero teeth or beyond [`AscParseError::MAX_GEAR_TEETH`]
@@ -147,11 +142,11 @@ pub fn gcs_to_asc_schedule(design: &GcsDesign) -> AscSchedule {
         design.index.symmetry
     } else {
         warnings.push(format!(
-            "the .gcs file states a symmetry order of {}, outside 1..={}; {DEFAULT_SYMMETRY} assumed",
+            "the .gcs file states a symmetry order of {}, outside 1..={}; {DEFAULT_SYMMETRY_ORDER} assumed",
             design.index.symmetry,
             AscParseError::MAX_GEAR_TEETH
         ));
-        DEFAULT_SYMMETRY
+        DEFAULT_SYMMETRY_ORDER
     };
     let refractive_index = checked_refractive_index(design, &mut warnings);
     for (k, tier) in design.tiers.iter().enumerate() {
@@ -191,6 +186,29 @@ pub fn gcs_to_asc_schedule(design: &GcsDesign) -> AscSchedule {
             warnings.push(format!(
                 "tier #{k} ({}): the {field} is not finite; 0 assumed",
                 tier.name
+            ));
+        }
+        if tier.mast < 0.0 {
+            warnings.push(format!(
+                "tier #{k} ({}): negative depth {} in the .gcs file; .asc stores its magnitude",
+                tier.name, tier.mast
+            ));
+            tier.mast = -tier.mast;
+        }
+    }
+    if let Some(info) = design.info.as_ref() {
+        let dropped: Vec<&str> = [
+            ("shape", &info.shape),
+            ("size_min", &info.size_min),
+            ("size_max", &info.size_max),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| value.as_ref().map(|_| name))
+        .collect();
+        if !dropped.is_empty() {
+            warnings.push(format!(
+                "the .gcs <info> attribute(s) {} are not carried into .asc",
+                dropped.join(", ")
             ));
         }
     }

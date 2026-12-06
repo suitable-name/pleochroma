@@ -128,7 +128,7 @@ fn limit_in_units(limit: SnapLimit, scale: Scale) -> Result<f64, CliError> {
                 .map(|per_unit| mm / per_unit)
                 .ok_or_else(|| {
                     CliError::usage(format!(
-                        "--max-move is in millimeters, and this design has no girdle diameter (the \
+                        "--max-move is in millimeters, and this design has no girdle width (the \
                      stone's size) to turn them into its own units: give --max-move-fraction F \
                      instead, a share of the stone's size (without either the limit is \
                      {DEFAULT_SNAP_MAX_MOVE_FRACTION})"
@@ -572,14 +572,18 @@ mod tests {
         assert_eq!(floating_count(3), "3 tiers have no meet point");
     }
 
-    fn cams() -> Loaded {
-        testing::asc("cams.asc", testing::CAMS_ASC)
+    /// Cam's Portuguese, from the design library (`None` without it: the test is skipped).
+    fn cams() -> Option<Loaded> {
+        testing::cams_asc().map(|text| testing::asc("cams.asc", &text))
     }
 
     #[test]
     fn a_dry_run_on_a_true_meet_point_design_moves_nothing_writes_nothing_and_exits_0() {
+        let Some(cams) = cams() else {
+            return;
+        };
         let outcome = execute(
-            &cams(),
+            &cams,
             &Catalogue::default(),
             &args(default_limit(), true, Some("cams-snapped.psdd")),
         )
@@ -638,7 +642,9 @@ mod tests {
 
     #[test]
     fn millimeters_need_a_girdle_diameter_and_a_share_does_not() {
-        let mut without_girdle = cams();
+        let Some(mut without_girdle) = cams() else {
+            return;
+        };
         without_girdle.design.girdle_diameter_mm = None;
         let error = execute(
             &without_girdle,
@@ -666,7 +672,9 @@ mod tests {
             share.stdout
         );
 
-        let mut sized = cams();
+        let Some(mut sized) = cams() else {
+            return;
+        };
         sized.design.girdle_diameter_mm = Some(6.5);
         let outcome = execute(
             &sized,
@@ -788,7 +796,10 @@ mod tests {
 
     #[test]
     fn end_to_end_a_dry_run_from_the_command_line_writes_nothing() {
-        let input = testing::write_design("snap-meets-e2e.psdd", &cams().design);
+        let Some(cams) = cams() else {
+            return;
+        };
+        let input = testing::write_design("snap-meets-e2e.psdd", &cams.design);
         let outcome = testing::run(&["snap-meets", &input, "--dry-run"]);
         assert_eq!(outcome.exit, EXIT_OK, "{}", outcome.stderr);
         assert_eq!(outcome.files, [] as [OutFile; 0]);

@@ -342,4 +342,60 @@ mod tests {
             }
         }
     }
+
+    /// Singular, near-singular and denormal lanes (the caller rejects these by `|det|`, but the
+    /// lane program must still equal the `glam` sequence, NaN or infinity included).
+    #[test]
+    fn triple_solve_degenerate_lanes_match_glam_bitwise() {
+        let a = DVec3::new(0.6, 0.0, 0.8);
+        let b = DVec3::new(0.0, 1.0, 0.0);
+        let tiny = f64::MIN_POSITIVE / 4.0;
+        let denormal = DVec3::new(tiny, -tiny, tiny);
+        let triples: [(DVec3, DVec3, DVec3); TRIPLE_LANES] = [
+            (a, b, a),
+            (a, b, a + b),
+            (a, b, a + DVec3::new(1e-12, 0.0, 0.0)),
+            (a, b, a + DVec3::new(0.0, 1e-12, 0.0)),
+            (denormal, b, a),
+            (a, denormal, denormal),
+            (denormal, denormal, denormal),
+            (DVec3::ZERO, b, a),
+        ];
+        let mut batch = TripleBatch::default();
+        let mut refs: Vec<(f64, DVec3)> = Vec::new();
+        for (lane, (pa, pb, pc)) in triples.into_iter().enumerate() {
+            let offsets = (1.0 + lane as f64, -0.5, 0.25);
+            refs.push(solve_triple_lane_reference(
+                pa,
+                pb,
+                pc,
+                DVec3::new(offsets.0, offsets.1, offsets.2),
+            ));
+            batch.push((pa, offsets.0), (pb, offsets.1), (pc, offsets.2));
+        }
+        let same = |got: f64, want: f64| {
+            got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan())
+        };
+        let check = |sol: &TripleSolution| {
+            for (lane, (det, v)) in refs.iter().enumerate() {
+                assert!(same(sol.det[lane], *det), "det lane {lane}");
+                assert!(same(sol.vx[lane], v.x), "vx lane {lane}");
+                assert!(same(sol.vy[lane], v.y), "vy lane {lane}");
+                assert!(same(sol.vz[lane], v.z), "vz lane {lane}");
+            }
+        };
+        check(&solve_triple_batch_scalar(&batch));
+        check(&solve_triple_batch(&batch));
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: guarded by runtime detection above.
+                unsafe { check(&solve_triple_batch_avx2(&batch)) };
+            }
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                // SAFETY: guarded by runtime detection above.
+                unsafe { check(&solve_triple_batch_avx512(&batch)) };
+            }
+        }
+    }
 }

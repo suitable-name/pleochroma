@@ -10,10 +10,31 @@ use std::collections::HashSet;
 /// internal to `from_planes`). Panics if any edge is not shared by
 /// exactly two facets, or if Euler's formula `V - E + F = 2` does not hold.
 pub fn assert_euler_formula(hull: &GemPolyhedron) -> (usize, usize, usize) {
+    // A polygon is either empty (a plane that touches no vertex) or a real loop: a 1- or
+    // 2-vertex loop would be dropped by the filter below and hide a broken reconstruction.
+    for (i, p) in hull.facet_polygons.iter().enumerate() {
+        assert!(
+            p.is_empty() || p.len() >= 3,
+            "facet {i} has a degenerate loop of {} vertices",
+            p.len()
+        );
+    }
+    let empty: Vec<usize> = hull
+        .facet_polygons
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        empty,
+        hull.untouched_planes(),
+        "the empty polygons must be exactly the untouched planes"
+    );
     let faces: Vec<&Vec<u32>> = hull
         .facet_polygons
         .iter()
-        .filter(|p| p.len() >= 3)
+        .filter(|p| !p.is_empty())
         .collect();
 
     let mut edges: HashSet<(u32, u32)> = HashSet::new();

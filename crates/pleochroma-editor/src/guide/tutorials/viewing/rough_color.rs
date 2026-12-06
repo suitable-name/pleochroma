@@ -176,7 +176,7 @@ fn in_planner() -> Guide {
         .actions([
             "On a design row of the results click Use Color. If the design that is open has unsaved changes you are asked to save, discard or cancel first, and Cancel opens nothing.",
         ])
-        .check("The design opens in the editor with a material called after the plan and the design, ending in color, and its stone width set to the width of the stone in the plan.")
+        .check("The design opens in the editor with a material called after the plan and the design, ending in color, and its girdle width set to the width of the stone in the plan.")
         .why("Undo takes back the material and the width as one step. Open in Editor on the same row does the same and also makes the planned piece of rough the design's preform.")
         .goal(event(ROUGH_COLOR_USED), "The color of a design adopted")
         .allow(FILES),

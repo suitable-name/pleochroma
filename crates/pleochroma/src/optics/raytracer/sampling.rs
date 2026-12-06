@@ -235,6 +235,18 @@ pub(crate) const fn discrete_draw(rng_seed: u32, bounce: u32, stream: u32) -> u3
     hash_u32(rng_seed ^ hash_u32(bounce ^ stream))
 }
 
+/// The unit random of a polished-path stream at `bounce`: [`discrete_draw`] over `4_294_967_295`.
+///
+/// The result lies in `[0, 1]`, not `[0, 1)`: the `u32` to `f32` conversion rounds the largest
+/// hashes up to `2^32`, so the quotient can be exactly `1.0`. A caller that needs the half-open
+/// interval clamps the value itself. Every polished-path site draws its unit random through this
+/// one function, so the arithmetic cannot drift between them.
+#[must_use]
+#[inline]
+pub(crate) const fn unit_draw(rng_seed: u32, bounce: u32, stream: u32) -> f32 {
+    (discrete_draw(rng_seed, bounce, stream) as f32) / 4_294_967_295.0
+}
+
 /// Adds one traced sample's XYZ radiance into a pixel's running sum under the ONE
 /// non-finite rule every render backend applies: a sample with any NaN or ±Inf
 /// component is **dropped but still counted**.

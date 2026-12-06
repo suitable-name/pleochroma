@@ -362,7 +362,7 @@ fn readback_copies_only_the_live_chunk_prefix_after_staging_has_grown() {
         .accumulate(&small, 0, 1, &mut accum)
         .expect("the small frame renders");
     assert_eq!(
-        renderer.xyz_scratch.len(),
+        renderer.xyz_scratch[0].len(),
         (w * h) as usize * 3,
         "xyz_scratch must hold only the last chunk's live floats, not the staging capacity"
     );
@@ -604,6 +604,144 @@ fn repeated_turns_with_camera_changes_never_poison_the_renderer() {
         result.unwrap_or_else(|e| panic!("turn {turn} failed: {e}"));
         sample_offset += spp;
     }
+}
+
+/// A declined out-of-memory error while the sorted wavefront grew its buffers retires that
+/// engine for the renderer, and the next frame is the plain megakernel's, bit for bit.
+#[test]
+fn an_out_of_memory_decline_retires_the_sorted_engine_and_the_next_frame_matches_plain() {
+    use super::{SortedSwitch, equivalence::pin_plain_megakernel, failure::GrowingEngine};
+    use crate::optics::raytracer::Estimator;
+
+    let name =
+        "an_out_of_memory_decline_retires_the_sorted_engine_and_the_next_frame_matches_plain";
+    let Some(mut victim) = renderer_or_skip(name) else {
+        return;
+    };
+    let Some(mut plain) = renderer_or_skip(name) else {
+        return;
+    };
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = tiny_scene_material();
+    let scene = GpuFrameScene {
+        camera: &camera,
+        width: 16,
+        height: 16,
+        planes: &planes,
+        facet_finishes: &[],
+        material: &material,
+        max_bounces: 4,
+        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+    };
+    victim.set_sorted(SortedSwitch::On(super::SortedSettings::with_pool(
+        256 * 1024 * 1024,
+    )));
+    victim.set_stage_ends(Some(Vec::new()));
+    victim.set_estimator(Some(Estimator::Branching));
+    victim.engine_memory.note_growth(GrowingEngine::Sorted);
+    victim.settle_after_error(&GpuFrameError::Declined(
+        "[out of memory] Out of Memory".to_string(),
+    ));
+    assert!(!victim.engine_memory.allows(GrowingEngine::Sorted));
+
+    pin_plain_megakernel(&mut plain);
+    let render = |renderer: &mut super::GpuFrameRenderer| {
+        let mut accum = vec![Vec3::ZERO; 256];
+        renderer
+            .accumulate(&scene, 0, 2, &mut accum)
+            .expect("the frame renders");
+        accum
+    };
+    let got = render(&mut victim);
+    let want = render(&mut plain);
+    let same = got
+        .iter()
+        .zip(&want)
+        .all(|(a, b)| a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits));
+    assert!(
+        same,
+        "the frame after the retirement differs from the plain megakernel's"
+    );
+}
+
+/// Warming builds a scene's pipelines up front and changes nothing else: the pipelines held
+/// after an accumulation are the ones held after the warm-up, and the frame is bit for bit the
+/// frame of a renderer that was never warmed (the warm-up advances no sample index).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn warming_prepares_the_pipelines_and_leaves_the_frame_unchanged() {
+    use super::{TurnRequest, classify_material};
+    use crate::renderer::gpu_backend::GpuWarmFamilies;
+
+    let name = "warming_prepares_the_pipelines_and_leaves_the_frame_unchanged";
+    let Some(mut warmed) = renderer_or_skip(name) else {
+        return;
+    };
+    let Some(mut cold) = renderer_or_skip(name) else {
+        return;
+    };
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = tiny_scene_material();
+    let (width, height, spp) = (16u32, 16u32, 2u32);
+    let scene = GpuFrameScene {
+        camera: &camera,
+        width,
+        height,
+        planes: &planes,
+        facet_finishes: &[],
+        material: &material,
+        max_bounces: 4,
+        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+    };
+    let class = classify_material(&material);
+    let request = TurnRequest {
+        scene: &scene,
+        tools: &[],
+        pipeline_class: class,
+        sample_offset: 0,
+        spp,
+        cancel: None,
+        max_chunks: usize::MAX,
+        surface: None,
+        estimator: None,
+    };
+    let families = GpuWarmFamilies {
+        live: true,
+        path_cache: true,
+    };
+    warmed
+        .warm_pipelines(&request, families)
+        .expect("warming a supported scene succeeds");
+    let held = |renderer: &super::GpuFrameRenderer| {
+        renderer.pipelines_specialised.len() + renderer.staged.pipelines.len()
+    };
+    let after_warm = held(&warmed);
+
+    let num_pixels = (width * height) as usize;
+    let mut from_warmed = vec![Vec3::ZERO; num_pixels];
+    warmed
+        .accumulate_via_pipeline(&scene, class, 0, spp, &mut from_warmed, None)
+        .expect("the warmed renderer renders");
+    let mut from_cold = vec![Vec3::ZERO; num_pixels];
+    cold.accumulate_via_pipeline(&scene, class, 0, spp, &mut from_cold, None)
+        .expect("the cold renderer renders");
+
+    assert_eq!(
+        held(&warmed),
+        after_warm,
+        "the first frame still compiled a pipeline after the warm-up"
+    );
+    assert!(
+        from_warmed.iter().any(|v| v.length_squared() > 0.0),
+        "the warmed frame is black"
+    );
+    let same = from_warmed
+        .iter()
+        .zip(&from_cold)
+        .all(|(a, b)| a.to_array().map(f32::to_bits) == b.to_array().map(f32::to_bits));
+    assert!(same, "warming changed the frame");
 }
 
 /// Diagnostic: the energy a sample escapes with per bounce cap, CPU against GPU.

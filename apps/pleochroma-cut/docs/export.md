@@ -20,7 +20,7 @@ every other format, and tilt videos always show the stone as designed. An export
 **Include Optical Diagnostics** is refused while the stone is posed ("Optical Diagnostics
 cannot be combined with a Stone Pose").
 A tilt video draws the tray reflection only when its **Tray Reflection** switch is on.
-The desktop app and remote workers must all use protocol 46. See the
+The desktop app and remote workers must all use protocol 47. See the
 [rendering manual](manual/09-rendering-and-export.md) for the approximation's limits.
 
 **Import**: the Import Designs panel has **Choose File...** (one `.psdd`, `.asc`,

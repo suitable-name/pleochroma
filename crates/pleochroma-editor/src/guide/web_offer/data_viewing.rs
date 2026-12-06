@@ -123,11 +123,11 @@ fn stone_effects_first(overlay: GuideOverlay) -> GuideOverlay {
                     "Render Settings holds four effects that change how the stone looks in a render.",
                 )
                 .line(
-                    "Stone Width sets how wide the stone is across the girdle in millimeters. A wider stone looks deeper in color.",
+                    "Girdle Width sets how wide the stone is across the girdle in millimeters. A wider stone looks deeper in color.",
                     "Stone size sets how wide the stone is across the girdle in millimeters. A wider stone looks deeper in color.",
                 )
                 .line(
-                    "Open the Stone tab in the tab row of the side panel (or press Ctrl+Alt+1): the effects are under Material Effects, and Stone Width is under Size.",
+                    "Open the Stone tab in the tab row of the side panel (or press Ctrl+Alt+1): the effects are under Material Effects, and Girdle Width is under Size.",
                     "Open the Render tab and click Settings: the effects are under MATERIAL, and Stone size sits right below them.",
                 )
                 .line(
@@ -182,13 +182,13 @@ fn stone_effects_rest(overlay: GuideOverlay) -> GuideOverlay {
                 ),
         )
         .step(
-            StepOverlay::of("Set the stone width")
+            StepOverlay::of("Set the girdle width")
                 .highlight("preform_tab")
                 .allow_add(&[Group::PreformTab])
-                .line("Stone Width set", "the Girdle Diameter applied")
+                .line("Girdle Width set", "the Girdle Width applied")
                 .line(
-                    "In the Stone tab, scroll to Size and click the Stone Width (mm) field.",
-                    "In the Preform tab, find Girdle Diameter (mm) in the Yield group.",
+                    "In the Stone tab, scroll to Size and click the Girdle Width (mm) field.",
+                    "In the Preform tab, find Girdle Width (mm) in the Yield group.",
                 )
                 .line(
                     "Type a width in millimeters, for example 8, and press Enter. You can type arithmetic too, for example 6.5+0.25.",
@@ -199,8 +199,8 @@ fn stone_effects_rest(overlay: GuideOverlay) -> GuideOverlay {
                     "Stone size in Render Settings now reads your width in mm.",
                 )
                 .sub(
-                    " This is the same value as the Girdle Diameter in the Preform tab.",
-                    " Stone size in Render Settings follows the Girdle Diameter while Linked to Design is on.",
+                    " This is the same value as the Girdle Width in the Preform tab.",
+                    " Stone size in Render Settings follows the Girdle Width while Linked to Design is on.",
                 ),
         )
         .step(
@@ -211,7 +211,7 @@ fn stone_effects_rest(overlay: GuideOverlay) -> GuideOverlay {
                     "Haze, the frosted girdle and edge rounding are render settings; the stone size follows the design.",
                 )
                 .line(
-                    "Click Undo to take the stone width back, and Undo again for the edge rounding, the frosted girdle and the haze. The Stone tab follows each one.",
+                    "Click Undo to take the girdle width back, and Undo again for the edge rounding, the frosted girdle and the haze. The Stone tab follows each one.",
                     "Set Inclusion Haze and Edge Rounding back to Off and switch Frosted Girdle off to return to the clean picture.",
                 )
                 .drop_line("Save the design: the effects and the width are in the file, and they come back when you open it.")

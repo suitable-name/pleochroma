@@ -38,6 +38,9 @@ pub(super) struct EnvironmentCache {
 
 impl EnvironmentCache {
     /// Reuses the RGB tail uploaded for this physical shadow map on this device.
+    ///
+    /// A hit trusts the key: equal keys must mean equal factors (the precompute derives the key
+    /// from its inputs).
     pub(super) fn lookup_shadow(&self, key: TrayShadowKey) -> Option<wgpu::Buffer> {
         self.shadow
             .lock()

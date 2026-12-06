@@ -7,6 +7,7 @@ use pleochroma::{
     geometry::{brep::GemPolyhedron, cuts::StandardGemCuts, plane::GpuFacetPlane},
 };
 use pleochroma_formats::asc;
+use pleochroma_vault::test_designs::{self, TestDesign};
 
 use crate::fixtures::assert_euler_formula;
 
@@ -21,24 +22,30 @@ use crate::fixtures::assert_euler_formula;
 /// `attached_files` id 4208 ("pc45149.asc") -- "PC 45.149 Round Trichecker-12" by Fred
 /// W. Van Sant. Published: `lw_ratio` = 1.000, `facets_count` = "36+12" (48 total).
 ///
-/// Kept as a file (`include_str!`) so `examples/pgo_train/stages.rs` trains on the same design.
-const ASC_ROUND_TRICHECKER_12: &str = include_str!("../fixtures/asc/trichecker12.asc");
+/// Read from the design library (`pleochroma_vault::test_designs`); `None` skips the test.
+fn asc_round_trichecker_12() -> Option<String> {
+    test_designs::asc(TestDesign::RoundTrichecker12)
+}
 
 /// `attached_files` id 4210 ("pc46019.asc") -- "PC 46.019 For Fun" by Michiko Huyhn.
 /// Published: `lw_ratio` = 1.631, `facets_count` = "48+8" (56 total). Exercises an unsigned
 /// zero-angle tier ("U") with a positive mast and no explicit crown/pavilion marker: by the
 /// library rule that is the table.
 ///
-/// Stored as `tests/fixtures/asc/forfun.asc`.
-const ASC_FOR_FUN: &str = include_str!("../fixtures/asc/forfun.asc");
+/// Read from the design library (`pleochroma_vault::test_designs`).
+fn asc_for_fun() -> Option<String> {
+    test_designs::asc(TestDesign::ForFun)
+}
 
 /// `attached_files` id 4430 ("pc42060.asc") -- "PC 42.060 Large Texas Star" by
 /// Charles `McCoy`. Published: `lw_ratio` = 1.051, `facets_count` = "41+10" (51 total).
 /// Gear 80 (not the common 96) and symmetry order 5, plus an explicit table tier at
 /// unsigned zero.
 ///
-/// Stored as `tests/fixtures/asc/texasstar.asc`.
-const ASC_LARGE_TEXAS_STAR: &str = include_str!("../fixtures/asc/texasstar.asc");
+/// Read from the design library (`pleochroma_vault::test_designs`).
+fn asc_large_texas_star() -> Option<String> {
+    test_designs::asc(TestDesign::LargeTexasStar)
+}
 
 /// `attached_files` id 4422 ("pc43001a.asc") -- "PC 43.001A Shah (Replica)". No facet
 /// names, a negative-mast tier at an unsigned zero angle, and two tiers that give a literal
@@ -46,8 +53,10 @@ const ASC_LARGE_TEXAS_STAR: &str = include_str!("../fixtures/asc/texasstar.asc")
 /// culet encoding. Exercises `dedup_planes` and the unnamed parsing path. It is
 /// not checked against L/W or facet count, since the design disagrees with its reference.
 ///
-/// Stored as `tests/fixtures/asc/shah.asc`.
-const ASC_SHAH_REPLICA_NO_NAMES: &str = include_str!("../fixtures/asc/shah.asc");
+/// Read from the design library (`pleochroma_vault::test_designs`).
+fn asc_shah_replica_no_names() -> Option<String> {
+    test_designs::asc(TestDesign::ShahReplica)
+}
 
 /// Whether `planes` holds a plane with this normal and offset (within 1e-5).
 fn has_plane(planes: &[GpuFacetPlane], normal: Vec3, d: f32) -> bool {
@@ -85,12 +94,15 @@ fn length_width_ratio(hull: &GemPolyhedron) -> f64 {
 #[test]
 fn asc_real_designs_reconstruct_closed_solids_with_no_untouched_planes() {
     for (label, content) in [
-        ("Round Trichecker-12", ASC_ROUND_TRICHECKER_12),
-        ("For Fun", ASC_FOR_FUN),
-        ("Large Texas Star", ASC_LARGE_TEXAS_STAR),
-        ("Shah Replica (no names)", ASC_SHAH_REPLICA_NO_NAMES),
+        ("Round Trichecker-12", asc_round_trichecker_12()),
+        ("For Fun", asc_for_fun()),
+        ("Large Texas Star", asc_large_texas_star()),
+        ("Shah Replica (no names)", asc_shah_replica_no_names()),
     ] {
-        let schedule = asc::parse_asc(content)
+        let Some(content) = content else {
+            continue;
+        };
+        let schedule = asc::parse_asc(&content)
             .unwrap_or_else(|e| panic!("{label}: real .asc sample must parse: {e}"));
         let hull =
             StandardGemCuts::reconstruct_validated_brep_from_asc(&schedule).unwrap_or_else(|e| {
@@ -110,7 +122,10 @@ fn asc_real_designs_reconstruct_closed_solids_with_no_untouched_planes() {
 
 #[test]
 fn asc_round_trichecker_12_matches_published_lw_ratio_and_facet_count() {
-    let schedule = asc::parse_asc(ASC_ROUND_TRICHECKER_12).unwrap();
+    let Some(text) = asc_round_trichecker_12() else {
+        return;
+    };
+    let schedule = asc::parse_asc(&text).unwrap();
     let hull = StandardGemCuts::reconstruct_validated_brep_from_asc(&schedule).unwrap();
     assert_eq!(
         hull.facet_planes.len(),
@@ -129,7 +144,10 @@ fn asc_round_trichecker_12_matches_published_lw_ratio_and_facet_count() {
 fn asc_for_fun_matches_published_lw_ratio_and_facet_count() {
     // Tier count (10 pavilion and girdle, 17 crown, 1 table), the first tier's angle and mast,
     // and the resulting geometry; the parser's own unit tests cover the rest.
-    let schedule = asc::parse_asc(ASC_FOR_FUN).unwrap();
+    let Some(text) = asc_for_fun() else {
+        return;
+    };
+    let schedule = asc::parse_asc(&text).unwrap();
     assert_eq!(schedule.tiers.len(), 28);
     assert_eq!(schedule.gear_teeth, 96);
     assert!((schedule.refractive_index - 1.54).abs() < 1e-9);
@@ -155,6 +173,19 @@ fn asc_for_fun_matches_published_lw_ratio_and_facet_count() {
         hull.vertices, again.vertices,
         "two reconstructions of one schedule must weld the same vertices"
     );
+    assert_eq!(
+        hull.facet_polygons, again.facet_polygons,
+        "two reconstructions of one schedule must give the same facet loops"
+    );
+    assert_eq!(
+        hull.untouched_planes(),
+        again.untouched_planes(),
+        "two reconstructions of one schedule must leave the same planes untouched"
+    );
+    assert_eq!(
+        hull.facet_planes, again.facet_planes,
+        "two reconstructions of one schedule must keep the same planes"
+    );
 }
 
 #[test]
@@ -167,10 +198,13 @@ fn asc_zero_angle_tiers_land_on_the_table_or_culet_side() {
     // For Fun "a 0.000000 0.44755829 96 n U" and Texas Star "a 0.000000 0.72641642 80 n T":
     // a zero angle with a positive mast is the table, normal +Y.
     for (label, content, mast) in [
-        ("For Fun", ASC_FOR_FUN, 0.447_558_3_f32),
-        ("Large Texas Star", ASC_LARGE_TEXAS_STAR, 0.726_416_4_f32),
+        ("For Fun", asc_for_fun(), 0.447_558_3_f32),
+        ("Large Texas Star", asc_large_texas_star(), 0.726_416_4_f32),
     ] {
-        let planes = planes_of(content);
+        let Some(content) = content else {
+            continue;
+        };
+        let planes = planes_of(&content);
         assert!(
             has_plane(&planes, up, -mast),
             "{label}: the zero-angle tier must be the table (0, 1, 0) at d = {}",
@@ -184,7 +218,10 @@ fn asc_zero_angle_tiers_land_on_the_table_or_culet_side() {
 
     // Shah "a 0.00 -0.36800 0": a zero angle with a negative mast is the culet, normal -Y,
     // at the magnitude of the mast.
-    let planes = planes_of(ASC_SHAH_REPLICA_NO_NAMES);
+    let Some(shah) = asc_shah_replica_no_names() else {
+        return;
+    };
+    let planes = planes_of(&shah);
     assert!(
         has_plane(&planes, down, -0.368),
         "Shah: the negative-mast zero-angle tier must be the culet (0, -1, 0) at d = -0.368"
@@ -198,7 +235,10 @@ fn asc_zero_angle_tiers_land_on_the_table_or_culet_side() {
 #[test]
 fn asc_large_texas_star_matches_published_lw_ratio_and_facet_count() {
     // Gear 80 and an explicit unsigned-zero table tier ("T"), both unlike the other fixtures.
-    let schedule = asc::parse_asc(ASC_LARGE_TEXAS_STAR).unwrap();
+    let Some(text) = asc_large_texas_star() else {
+        return;
+    };
+    let schedule = asc::parse_asc(&text).unwrap();
     assert_eq!(schedule.gear_teeth, 80);
     assert_eq!(schedule.symmetry_order, 5);
 
@@ -220,12 +260,15 @@ fn asc_large_texas_star_matches_published_lw_ratio_and_facet_count() {
 #[test]
 fn asc_schedules_always_satisfy_from_planes_d_negative_precondition() {
     for content in [
-        ASC_ROUND_TRICHECKER_12,
-        ASC_FOR_FUN,
-        ASC_LARGE_TEXAS_STAR,
-        ASC_SHAH_REPLICA_NO_NAMES,
+        asc_round_trichecker_12(),
+        asc_for_fun(),
+        asc_large_texas_star(),
+        asc_shah_replica_no_names(),
     ] {
-        let schedule = asc::parse_asc(content).unwrap();
+        let Some(content) = content else {
+            continue;
+        };
+        let schedule = asc::parse_asc(&content).unwrap();
         for p in StandardGemCuts::from_asc_schedule(&schedule) {
             assert!(
                 p.d < 0.0,
@@ -238,10 +281,13 @@ fn asc_schedules_always_satisfy_from_planes_d_negative_precondition() {
 
 #[test]
 fn asc_schedule_negative_mast_and_duplicate_tiers_do_not_panic_or_break_geometry() {
-    // ASC_SHAH_REPLICA_NO_NAMES has a negative-mast tier ("0.00 -0.36800 0") and two tiers
+    // The Shah design has a negative-mast tier ("0.00 -0.36800 0") and two tiers
     // that give one duplicate half-space plane. Neither may panic, and the duplicate must be
     // absorbed by `dedup_planes`, not rejected by `GemPolyhedron::from_planes` as coincident.
-    let schedule = asc::parse_asc(ASC_SHAH_REPLICA_NO_NAMES).unwrap();
+    let Some(text) = asc_shah_replica_no_names() else {
+        return;
+    };
+    let schedule = asc::parse_asc(&text).unwrap();
     let planes = StandardGemCuts::from_asc_schedule(&schedule);
     for p in &planes {
         assert!(

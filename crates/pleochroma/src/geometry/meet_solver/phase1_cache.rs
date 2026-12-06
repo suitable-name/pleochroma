@@ -420,6 +420,36 @@ mod tests {
             .expect("no cancel flag was passed")
     }
 
+    /// The `revalidate` scan runs one tier's planes under a single owner, which can never
+    /// classify a point `Dead` (its `debug_assert!` relies on that).
+    #[test]
+    fn a_single_owner_scan_never_classifies_a_point_dead() {
+        let schedule = synthetic_schedule();
+        let tiers: Vec<MeetTierInput> = schedule.iter().map(|(t, _)| t.clone()).collect();
+        let normals = tier_instance_normals(96, &tiers);
+        let mut soa = crate::simd::PlanesSoA64::with_capacity(normals[2].len());
+        for &n in &normals[2] {
+            soa.push(n, schedule[2].1, 7);
+        }
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            // 53 high bits, mapped to (-2, 2).
+            let unit = (state >> 11) as f64 / (1_u64 << 53) as f64;
+            unit.mul_add(4.0, -2.0)
+        };
+        for _ in 0..2000 {
+            let v = DVec3::new(next(), next(), next());
+            let class = crate::simd::classify_feasibility(&soa, v, super::EPS_FEAS);
+            assert!(
+                !matches!(class, crate::simd::Feasibility::Dead),
+                "point {v:?} classified Dead against one owner's planes"
+            );
+        }
+    }
+
     fn vertex_bits(v: DVec3) -> [u64; 3] {
         [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()]
     }

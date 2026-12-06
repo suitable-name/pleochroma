@@ -70,13 +70,18 @@
 //!
 //! [`to_asc_string`] serializes an [`AscSchedule`] back to `.asc` text. Its output is not
 //! byte-identical to `GemCAD`'s: numbers are normalized, wrapped tiers become one line,
-//! and a culet is always written as `a -0 -<mast>`. It round-trips semantically, so
-//! parsing the output reproduces an equal [`AscSchedule`] (see `asc/tests/round_trip.rs`).
+//! and a culet is always written as `a -0 -<mast>`. It round-trips semantically: parsing
+//! the output reproduces an equal [`AscSchedule`] for a schedule without warnings (see
+//! `asc/tests/round_trip.rs`). A parsed file's `warnings` describe the source text, are
+//! never written, and so are empty after the round trip.
 //!
 //! Writing is fallible. [`to_asc_string`] returns [`AscWriteError`] for the version, a header,
 //! footnote or tier notes string containing a newline or carriage return, since that
-//! would split the field across lines, and for a non-finite number
-//! ([`AscWriteError::NonFiniteValue`]).
+//! would split the field across lines, for a non-finite number
+//! ([`AscWriteError::NonFiniteValue`]), and for a gear tooth count, symmetry order or
+//! refractive index outside the range [`parse_asc`] accepts
+//! ([`AscWriteError::GearTeethOutOfRange`], [`AscWriteError::SymmetryOrderOutOfRange`],
+//! [`AscWriteError::RefractiveIndexOutOfRange`]).
 //!
 //! A tier name is never rejected. One with whitespace would split into extra tokens on
 //! re-parse, so [`asc_safe_tier_name`] sanitises it (`"Crown Main"` is written as
@@ -107,6 +112,7 @@ pub use error::AscParseError;
 pub use meet_instruction::MeetInstruction;
 pub use parse::{parse_asc, parse_asc_with_gear_line};
 pub use schedule::{AscLineEnding, AscSchedule};
+pub(crate) use schedule::{DEFAULT_GEAR_TEETH, DEFAULT_REFRACTIVE_INDEX, DEFAULT_SYMMETRY_ORDER};
 pub use tier::AscTier;
 pub(crate) use write::one_line;
 pub use write::{

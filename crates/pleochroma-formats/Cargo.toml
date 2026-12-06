@@ -23,5 +23,11 @@ serde = { workspace = true }
 sha2 = { workspace = true }
 toml = { workspace = true }
 
+[dev-dependencies]
+# The published designs the tests use come from the design library (`pleochroma_vault::
+# test_designs`), not from files in the repository. `pleochroma-vault` depends on this crate,
+# so this is a dev-dependency cycle, which Cargo allows for tests.
+pleochroma-vault = { workspace = true, features = ["test-designs"] }
+
 [lints]
 workspace = true

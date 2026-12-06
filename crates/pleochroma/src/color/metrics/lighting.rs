@@ -128,14 +128,15 @@ const fn scoring_preset(preset: LightingPreset) -> LightingPreset {
     }
 }
 
-/// The `(median, peak)` radiance over the reference directions.
-fn reference_levels(source: &RadianceSource<'_>) -> (f32, f32) {
+/// The `(median, peak, mean)` radiance over the reference directions.
+fn reference_levels(source: &RadianceSource<'_>) -> (f32, f32, f32) {
     let mut samples: [f32; HEMISPHERE_DIRECTIONS] =
         std::array::from_fn(|index| source.radiance(hemisphere_direction(index)));
     samples.sort_by(f32::total_cmp);
     (
         samples[HEMISPHERE_DIRECTIONS / 2],
         samples[HEMISPHERE_DIRECTIONS - 1],
+        samples.iter().sum::<f32>() / HEMISPHERE_DIRECTIONS as f32,
     )
 }
 
@@ -189,7 +190,10 @@ impl<'a> ExitLighting<'a> {
                 (RadianceSource::Hdr(map, rotation), false)
             }
         };
-        let (ambient, peak) = reference_levels(&source);
+        let (median, peak, mean) = reference_levels(&source);
+        // A map that is black over half the hemisphere has a zero median: the mean stands in
+        // as its ambient level, so the threshold is not `MIN_POSITIVE` (every glimmer lit).
+        let ambient = if median > 0.0 { median } else { mean };
         // An HDR map with no reference direction brighter than the pinpoint threshold has no
         // pinpoint source (a sky, a light tent): it is a lit environment, scored like one.
         let uniform = uniform
@@ -316,6 +320,48 @@ mod tests {
         assert!(even.is_illuminated(Vec3::X));
     }
 
+    /// A map that is black over most of the hemisphere (zero median) with a dim band and a small
+    /// bright patch: the mean stands in as the ambient level, so the threshold is positive, the
+    /// patch is lit and the dim band is not (not every direction with some light counts as lit).
+    #[test]
+    fn a_zero_median_hdr_map_keeps_a_positive_threshold() {
+        let (width, height) = (16, 8);
+        let pixels = (0..height)
+            .flat_map(|y| {
+                (0..width).map(move |x| {
+                    if (7..=8).contains(&x) && (3..=4).contains(&y) {
+                        [50.0; 3]
+                    } else if x < 2 {
+                        [0.1; 3]
+                    } else {
+                        [0.0; 3]
+                    }
+                })
+            })
+            .collect();
+        let map = EnvironmentMap::from_rgb(width, height, pixels).expect("a consistent map");
+        let light = ExitLighting::new(EnvironmentSource::hdr(&map));
+        let (median, _, mean) = reference_levels(&light.source);
+        assert!(median == 0.0 && mean > 0.0, "median {median}, mean {mean}");
+        assert!(light.threshold > 1e-3, "{}", light.threshold);
+        assert!(light.is_illuminated(Vec3::new(0.0, 0.05, -1.0).normalize()));
+        let directions: Vec<Vec3> = (0..HEMISPHERE_DIRECTIONS)
+            .map(hemisphere_direction)
+            .collect();
+        let glimmering = directions
+            .iter()
+            .filter(|&&dir| light.source.radiance(dir) > 0.0)
+            .count();
+        let lit = directions
+            .iter()
+            .filter(|&&dir| light.is_illuminated(dir))
+            .count();
+        assert!(
+            lit < glimmering,
+            "{lit} lit of {glimmering} with some light"
+        );
+    }
+
     #[test]
     fn the_aset_view_is_scored_as_the_iso_hemisphere() {
         let aset = lighting(LightingPreset::Aset);
@@ -392,7 +438,7 @@ mod tests {
             "the backdrop is not a source"
         );
         // The threshold is the 4x pinpoint one, not the 0.5x lit-environment one.
-        let (ambient, _) = reference_levels(&ring_lights.source);
+        let (ambient, _, _) = reference_levels(&ring_lights.source);
         assert!(
             (ring_lights.threshold - ambient * SOURCE_OVER_AMBIENT).abs()
                 <= f32::EPSILON * ring_lights.threshold

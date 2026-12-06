@@ -6,11 +6,10 @@
 //! errors of zero.
 
 use super::{
-    super::{
-        camera::Ray, environment::LightingPreset, intersect::build_plane_soa, sampling::hash_u32,
-        surface::SurfaceScene,
-    },
-    PreparedMaterial, trace_spectral_ray_prepared, trace_spectral_ray_with_finish_soa_geom_surface,
+    super::{environment::LightingPreset, intersect::build_plane_soa, surface::SurfaceScene},
+    PreparedMaterial,
+    test_support::{bits, ray_for, seeded},
+    trace_spectral_ray_prepared, trace_spectral_ray_with_finish_soa_geom_surface,
 };
 use crate::{
     geometry::{cuts::StandardGemCuts, tool::StoneGeometry},
@@ -21,26 +20,8 @@ use glam::Vec3;
 /// Samples per material of the on/off mean comparison.
 const SAMPLES: u32 = 3_000;
 
-fn centred(i: u32, salt: u32) -> f32 {
-    (hash_u32(i ^ salt) as f32) / 4_294_967_295.0 - 0.5
-}
-
-/// An oblique camera ray from above that mostly meets the stone, varied per `i`.
-fn ray_for(i: u32) -> Ray {
-    Ray {
-        origin: Vec3::new(centred(i, 0x1111) * 1.4, 2.5, centred(i, 0x2222) * 1.4),
-        dir: Vec3::new(centred(i, 0x3333) * 0.8, -1.0, centred(i, 0x4444) * 0.8).normalize(),
-    }
-}
-
-fn seed_and_hero(i: u32) -> (u32, f32) {
-    let seed = 71_000 + i;
-    (seed, (hash_u32(seed) as f32) / 4_294_967_295.0)
-}
-
-fn bits(v: Vec3) -> [u32; 3] {
-    v.to_array().map(f32::to_bits)
-}
+/// First seed of this file's sample sequence.
+const SEED_BASE: u32 = 71_000;
 
 /// An isotropic absorbing stone: every bounce takes the scalar Fresnel path and every interior
 /// segment the Beer-Lambert exponential.
@@ -60,7 +41,7 @@ fn trace_all(prepared: &PreparedMaterial<'_>, samples: u32) -> Vec<Vec3> {
     let environment = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
     (0..samples)
         .map(|i| {
-            let (seed, hero) = seed_and_hero(i);
+            let (seed, hero) = seeded(SEED_BASE, i);
             trace_spectral_ray_prepared(
                 ray_for(i),
                 geom,
@@ -87,7 +68,7 @@ fn trace_unprepared(material: &GemMaterial, samples: u32) -> Vec<Vec3> {
     let environment = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
     (0..samples)
         .map(|i| {
-            let (seed, hero) = seed_and_hero(i);
+            let (seed, hero) = seeded(SEED_BASE, i);
             trace_spectral_ray_with_finish_soa_geom_surface(
                 ray_for(i),
                 geom,

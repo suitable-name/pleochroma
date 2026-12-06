@@ -32,8 +32,8 @@ use crate::support::{
     sweep_options,
 };
 use pleochroma_cut::{
-    BodyColorEditorModel, ExportModel, HelpModel, LibraryModel, RenderJobsModel, RetargetModel,
-    RoughPlanModel, TiltModel, ViewportModel, harness_support,
+    BodyColorEditorModel, CompareModel, ExportModel, HelpModel, LibraryModel, RenderJobsModel,
+    RetargetModel, RoughPlanModel, TiltModel, ViewportModel, harness_support,
 };
 use slint::{ComponentHandle, Model};
 use std::{
@@ -789,16 +789,44 @@ fn compare_pass(ctx: &mut Ctx<'_>) {
             return;
         }
         match super::setups::snapshot_and_open_compare(&ui) {
-            Ok(()) => touch_secondary(SecondaryWindow::Compare, &mut done),
+            Ok(()) => {
+                cancel_started_tilt();
+                touch_secondary(SecondaryWindow::Compare, &mut done);
+            }
             Err(message) => println!("ui-harness:   compare pass: {message}"),
         }
     };
     let _stats = ctx.smoke_secondary(
         SecondaryWindow::Compare,
-        "snapshot against itself",
+        "snapshot against itself, tilt average cancelled",
         &mut prepare,
     );
     ctx.check_health("Compare window pass");
+}
+
+/// Compare starts its tilt average by itself, and "Tilt Average" shows only after a Cancel or a
+/// failure. Cancels the run through the window's own callback once the strip shows it going, so
+/// the pass finds the button where a user does; says so when the run had already finished.
+fn cancel_started_tilt() {
+    let Some(window) = harness_support::compare_window() else {
+        return;
+    };
+    let compare = window.global::<CompareModel>();
+    let going = wait_until_labeled("compare-tilt-started", Duration::from_secs(20), || {
+        compare.get_tilt_running() || compare.get_tilt_done()
+    });
+    if going && compare.get_tilt_running() {
+        compare.invoke_tilt_cancelled();
+        pump(200);
+    }
+    if compare.get_tilt_running() || compare.get_tilt_done() || !compare.get_tilt_available() {
+        println!(
+            "ui-harness:   compare pass: no tilt average to cancel (running {}, done {}); \
+             \"Tilt Average\" stays hidden",
+            compare.get_tilt_running(),
+            compare.get_tilt_done()
+        );
+    }
 }
 
 fn planner_pass(ctx: &mut Ctx<'_>) {

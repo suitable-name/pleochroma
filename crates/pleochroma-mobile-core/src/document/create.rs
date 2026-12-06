@@ -290,7 +290,7 @@ impl NewDesignForm {
         let width_mm = if raw.width_mm.trim().is_empty() {
             None
         } else {
-            Some(parse_decimal(raw.width_mm, "Stone width")?)
+            Some(parse_decimal(raw.width_mm, "Girdle width")?)
         };
         let symmetry_order = u32::try_from(raw.symmetry)
             .map_err(|_| "The symmetry order must be a positive whole number.".to_owned())?;

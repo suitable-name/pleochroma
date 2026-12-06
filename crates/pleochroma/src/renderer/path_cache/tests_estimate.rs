@@ -3,12 +3,14 @@
 use glam::Vec3;
 
 use super::{
+    TileBuilder,
     estimate::{
         COMPRESSION_RATIO_DEFAULT, K_EDGE_MEAN, Measurements, SizeEstimate, estimate_size,
         format_bytes, measure_prepass,
     },
+    layout::TileCache,
     positions::{BuildSettings, K0},
-    tests_support::{Rig, glass},
+    tests_support::{Rig, SIZE, glass},
 };
 use crate::{
     geometry::GpuFacetPlane,
@@ -233,4 +235,48 @@ fn sizes_read_well() {
         SizeEstimate::from_measurements(&measured, (8000, 4000), &BuildSettings::default(), 2.0);
     assert!(estimate.size_text().starts_with("about "));
     assert!(estimate.size_text().ends_with(" GB"));
+}
+
+/// The size of the tile's zstd chunk.
+#[cfg(feature = "path-cache-disk")]
+fn zstd_bytes(tile: &TileCache) -> usize {
+    use crate::renderer::accel::CacheCompression;
+    super::compress::encode_tile(tile, CacheCompression::Zstd).map_or(0, |chunk| chunk.len())
+}
+
+/// Without the `path-cache-disk` feature there is no codec: the size is reported as zero.
+#[cfg(not(feature = "path-cache-disk"))]
+const fn zstd_bytes(_tile: &TileCache) -> usize {
+    0
+}
+
+/// Prints the estimate against the built cache of the cube frame, for the owner's calibration of
+/// `K_EDGE_MEAN` and `COMPRESSION_RATIO_DEFAULT`. It asserts nothing.
+#[test]
+#[ignore = "calibration diagnostic, prints only: cargo test -p pleochroma --lib --features path-cache-disk estimate_against_the_built_cube -- --ignored --nocapture"]
+fn estimate_against_the_built_cube_prints_the_ratios() {
+    let rig = Rig::cube_from_above(glass());
+    let scene = rig.scene(SIZE, 8);
+    let prepared = PreparedMaterial::new(&rig.material);
+    let settings = BuildSettings::default();
+    let estimate = estimate_size(&scene, &prepared, &rig.soa, &settings);
+
+    let builder = TileBuilder::new(&scene, &prepared, &rig.soa, settings);
+    let (mut built_bytes, mut compressed_bytes) = (0_usize, 0_usize);
+    for index in 0..builder.tile_count() {
+        let tile = builder.build_tile(index);
+        built_bytes += tile.byte_len();
+        compressed_bytes += zstd_bytes(&tile);
+    }
+    println!(
+        "estimate: raw {} B, compressed {} B (assumed ratio {COMPRESSION_RATIO_DEFAULT}); \
+         built: raw {built_bytes} B, zstd {compressed_bytes} B (0 without path-cache-disk)",
+        estimate.raw_bytes, estimate.compressed_bytes,
+    );
+    let ratio = |a: f64, b: f64| if b > 0.0 { a / b } else { f64::NAN };
+    println!(
+        "built / estimated raw: {:.3}; measured compression ratio: {:.3}",
+        ratio(built_bytes as f64, estimate.raw_bytes as f64),
+        ratio(built_bytes as f64, compressed_bytes as f64),
+    );
 }

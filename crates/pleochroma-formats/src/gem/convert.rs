@@ -1,21 +1,19 @@
 //! [`gem_to_asc_schedule`]: a decoded `.gem` design as `.asc` cutting instructions.
 
 use super::model::{GemDesign, GemFacet};
-use crate::asc::{AscLineEnding, AscParseError, AscSchedule, AscTier, one_line};
+use crate::asc::{
+    AscLineEnding, AscParseError, AscSchedule, AscTier, DEFAULT_GEAR_TEETH,
+    DEFAULT_REFRACTIVE_INDEX, DEFAULT_SYMMETRY_ORDER, one_line,
+};
 use std::collections::HashMap;
 
-/// The refractive index (quartz) used when the file's is missing, not finite or not
-/// above 1, which [`crate::asc::parse_asc`] would reject. Mirrors the `.gcs`
-/// converter's default.
-const DEFAULT_REFRACTIVE_INDEX: f64 = 1.54;
-
 /// The gear used when the file's tooth count is zero or beyond
-/// [`AscParseError::MAX_GEAR_TEETH`]. Mirrors the `.gcs` converter's default.
-const DEFAULT_GEAR: i32 = 96;
-
-/// The symmetry order used when the file's is zero, negative or beyond
-/// [`AscParseError::MAX_GEAR_TEETH`]. Mirrors the `.gcs` converter's default.
-const DEFAULT_SYMMETRY: u32 = 1;
+/// [`AscParseError::MAX_GEAR_TEETH`]: the shared `.asc` default, as the signed gear.
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "the default gear is 96, far inside i32"
+)]
+const DEFAULT_GEAR: i32 = DEFAULT_GEAR_TEETH as i32;
 
 /// A tooth position within this distance of a whole tooth is written as that
 /// whole tooth; anything further off is a fractional ("cheater") position.
@@ -151,11 +149,11 @@ fn checked_header(design: &GemDesign, warnings: &mut Vec<String>) -> CheckedHead
         _ => {
             warnings.push(format!(
                 "the .gem file states a symmetry order of {}, outside 1..={}; \
-                 {DEFAULT_SYMMETRY} assumed",
+                 {DEFAULT_SYMMETRY_ORDER} assumed",
                 design.symmetry,
                 AscParseError::MAX_GEAR_TEETH
             ));
-            DEFAULT_SYMMETRY
+            DEFAULT_SYMMETRY_ORDER
         }
     };
     let ri = design.refractive_index;
@@ -209,24 +207,62 @@ impl Setting {
     }
 }
 
+/// The cell of a setting value on a grid of [`SAME_TIER_EPS`]: two values within the
+/// tolerance of each other lie in the same or in neighboring cells.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a finite angle (at most 90) or distance (at most 1e6) over 1e-9 fits i64 far inside its range"
+)]
+fn setting_cell(value: f64) -> i64 {
+    (value / SAME_TIER_EPS).floor() as i64
+}
+
+/// The key of the cell a facet's setting lies in: its tier number, the sign of its angle and
+/// the cells of its angle and its distance. `None` for a setting that is not finite, which
+/// matches no other and so starts a group of its own.
+fn setting_key(tier: i32, setting: Setting) -> Option<(i32, bool, i64, i64)> {
+    (setting.angle.is_finite() && setting.distance.is_finite()).then(|| {
+        (
+            tier,
+            setting.angle.is_sign_negative(),
+            setting_cell(setting.angle),
+            setting_cell(setting.distance),
+        )
+    })
+}
+
 /// Facet positions grouped by tier number (and plane setting), in order of first
-/// appearance. The groups of one tier number are found through a map from the number,
-/// each facet's setting is computed once, and a facet joins the first group of its tier
-/// number whose first facet has the same setting.
+/// appearance. Each facet's setting is computed once, groups are looked up by the grid cell of
+/// their first facet's setting (the cell of the facet and its eight neighbors), and a facet
+/// joins the first group of its tier number whose first facet has the same setting.
 fn group_tiers(facets: &[GemFacet]) -> Vec<Vec<usize>> {
     let settings: Vec<Setting> = facets.iter().map(Setting::of).collect();
     let mut groups: Vec<Vec<usize>> = Vec::new();
-    let mut groups_of_tier: HashMap<i32, Vec<usize>> = HashMap::new();
+    let mut groups_of_cell: HashMap<(i32, bool, i64, i64), Vec<usize>> = HashMap::new();
     for (k, facet) in facets.iter().enumerate() {
-        let of_this_tier = groups_of_tier.entry(facet.tier).or_default();
-        let existing = of_this_tier
-            .iter()
-            .copied()
-            .find(|&g| settings[groups[g][0]].matches(settings[k]));
+        let key = setting_key(facet.tier, settings[k]);
+        let existing = key.and_then(|(tier, negative, angle, distance)| {
+            (-1..=1_i64)
+                .flat_map(|da| (-1..=1_i64).map(move |dd| (da, dd)))
+                .filter_map(|(da, dd)| {
+                    groups_of_cell.get(&(
+                        tier,
+                        negative,
+                        angle.saturating_add(da),
+                        distance.saturating_add(dd),
+                    ))
+                })
+                .flatten()
+                .copied()
+                .filter(|&g| settings[groups[g][0]].matches(settings[k]))
+                .min()
+        });
         if let Some(g) = existing {
             groups[g].push(k);
         } else {
-            of_this_tier.push(groups.len());
+            if let Some(key) = key {
+                groups_of_cell.entry(key).or_default().push(groups.len());
+            }
             groups.push(vec![k]);
         }
     }

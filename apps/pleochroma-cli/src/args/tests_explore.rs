@@ -72,6 +72,31 @@ fn the_run_size_takes_its_three_words_in_any_letter_case() {
 }
 
 #[test]
+fn the_steps_are_one_to_five_and_absent_by_default() {
+    assert_eq!(explore("explore a.psdd").steps, None);
+    assert_eq!(explore("explore a.psdd --steps 2").steps, Some(2));
+    assert_eq!(explore("explore a.psdd --steps 1").steps, Some(1));
+    assert_eq!(explore("explore a.psdd --steps 5").steps, Some(5));
+    for wrong in ["0", "6", "x", "-1", "2.5"] {
+        let message = error(&format!("explore a.psdd --steps {wrong}"));
+        assert!(
+            message.contains("--steps needs a whole number from 1 to 5"),
+            "{message}"
+        );
+    }
+    assert!(error("explore a.psdd --steps").contains("needs a value"));
+}
+
+#[test]
+fn the_order_of_the_steps_flag_does_not_matter() {
+    let first = explore("explore --steps 3 --budget quick a.psdd --paths 2");
+    let last = explore("explore a.psdd --paths 2 --budget quick --steps 3");
+    assert_eq!(first, last);
+    assert_eq!(first.steps, Some(3));
+    assert_eq!(first.budget, BudgetPreset::Quick);
+}
+
+#[test]
 fn the_rating_range_is_30_or_90_and_nothing_else() {
     assert_eq!(explore("explore a.psdd --rate-tilt 30").rate_tilt_deg, 30);
     assert_eq!(explore("explore a.psdd --rate-tilt 90").rate_tilt_deg, 90);

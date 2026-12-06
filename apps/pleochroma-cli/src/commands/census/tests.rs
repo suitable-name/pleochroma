@@ -29,8 +29,11 @@ use std::path::PathBuf;
 const TINY_ASC: &str = "GemCad 5.0\ng 96 0.0\ny 4 y\nI 1.54\na -41.000000 0.64991234 92 n 1 84\n";
 
 /// A `GemCad` 4.51 schedule with five-decimal masts: its designed meets open by a few
-/// millionths of the stone, and the capture must still accept it.
-const SHAH_ASC: &[u8] = include_bytes!("../../../tests/fixtures/shah.asc");
+/// millionths of the stone, and the capture must still accept it. Shah (Replica) comes from
+/// the design library (`pleochroma_vault::test_designs`); `None` when it is missing.
+fn shah_asc() -> Option<String> {
+    pleochroma_vault::test_designs::asc(pleochroma_vault::test_designs::TestDesign::ShahReplica)
+}
 
 /// A census of nothing yet: the tests set what they measure.
 fn blank() -> CensusArgs {
@@ -822,7 +825,10 @@ fn the_diamond_to_sapphire_brilliant_is_measured_under_the_census_policy() {
 
 #[test]
 fn a_five_decimal_schedule_captures_and_reports_its_quantisation() {
-    let loaded = from_bytes("shah.asc", SHAH_ASC).expect("the schedule reads");
+    let Some(text) = shah_asc() else {
+        return;
+    };
+    let loaded = from_bytes("shah.asc", text.as_bytes()).expect("the schedule reads");
     assert_eq!(loaded.mast_decimals, Some(5));
     let subject = Subject {
         source: "file",

@@ -1,10 +1,11 @@
 //! The pattern rating thread of the compare window: the request it runs, the report it posts to
 //! the UI thread and the guard that makes sure the end of a run is always reported.
 //!
-//! Slint-free, like `super` (which keeps the state of a run). "Rate the Pattern" traces the rock
-//! stack of each side (13 poses, grid 64, about 33 units a side) under the grading tray and hands
-//! back the figures and the four maps; it never starts by itself. `super::host` posts the report
-//! onto the UI thread, where the maps become images.
+//! Slint-free, like `super` (which keeps the state of a run). The rating traces the rock stack of
+//! each side (13 poses, grid 64, about 33 units a side) under the grading tray and hands back the
+//! figures and the four maps. `super::host` starts it as soon as the strip is shown ("Rate the
+//! Pattern" only starts it again after a failure) and posts the report onto the UI thread, where
+//! the maps become images.
 
 use pleochroma::{
     color::metrics::{

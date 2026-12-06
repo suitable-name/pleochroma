@@ -33,15 +33,18 @@ use super::{
 };
 use crate::design::Design;
 use pleochroma::optics::materials::GemMaterial;
+use pleochroma_vault::test_designs::{self, TestDesign};
 use std::{
     cell::{Cell, RefCell},
     sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant},
 };
 
-/// The 103-tier design of the optimizer's cost probe.
-const CRACKOTTO_STEP: &str =
-    include_str!("../../../tests/data/optimize_cost_probe_crackotto_step.asc");
+/// The 103-tier design of the optimizer's cost probe, from the design library
+/// (`pleochroma_vault::test_designs`); `None` when the library or the design is missing.
+fn crackotto_step() -> Option<String> {
+    test_designs::asc(TestDesign::CrackOttoStep)
+}
 /// How long after its baseline the round brilliant's run may go on.
 const SMALL_CAP: Duration = Duration::from_secs(60);
 /// How long after its baseline the 103-tier run may go on before it is cancelled
@@ -315,8 +318,11 @@ fn run_case(case: &str, design: &Design, cap: Duration) {
 #[ignore = "timing tool: measures the axial tries in one optimizer run on the round brilliant; \
             run with --release -- --ignored --nocapture"]
 fn timing_axial_tries_round_brilliant() {
+    let Some(design) = rbc_445() else {
+        return;
+    };
     print_header();
-    run_case("rbc_445", &rbc_445(), SMALL_CAP);
+    run_case("rbc_445", &design, SMALL_CAP);
 }
 
 /// [`timing_axial_tries_round_brilliant`] on the 103-tier "`CrackOtto`-Step", cancelled after
@@ -325,7 +331,10 @@ fn timing_axial_tries_round_brilliant() {
 #[ignore = "timing tool: measures the axial tries in one optimizer run on the 103-tier design; \
             run with --release -- --ignored --nocapture"]
 fn timing_axial_tries_103_tiers() {
+    let Some(text) = crackotto_step() else {
+        return;
+    };
     print_header();
-    let design = design_with_real_meet_structure(CRACKOTTO_STEP);
+    let design = design_with_real_meet_structure(&text);
     run_case("crackotto_step_103", &design, LARGE_CAP);
 }

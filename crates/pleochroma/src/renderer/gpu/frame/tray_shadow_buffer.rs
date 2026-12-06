@@ -222,6 +222,42 @@ mod tests {
         );
     }
 
+    /// Two scenes taking turns (A, B, A) swap their buffers through the spare slot: the third
+    /// call uploads nothing, and the buffer that was current becomes the spare.
+    #[test]
+    fn the_tray_buffer_swaps_back_to_the_spare_without_an_upload() {
+        let name = "the_tray_buffer_swaps_back_to_the_spare_without_an_upload";
+        let Some(ctx) = merge_tests::context_or_skip(name) else {
+            return;
+        };
+        let device = &ctx.device;
+        let map = build_tray_shadow_check_map();
+        let mirror = TrayMirror::new(-1.0, 0.04).expect("valid mirror");
+        let key_a = tray_buffer_key(Some(&map), None);
+        let key_b = tray_buffer_key(None, Some(mirror));
+        assert_ne!(key_a, key_b);
+
+        let mut tray = TrayShadowGpu::default();
+        tray.ensure(device, Some(&map), None);
+        let size_a = tray.buffer.as_ref().map(wgpu::Buffer::size);
+        assert_eq!(tray.key, Some(key_a));
+        tray.ensure(device, None, Some(mirror));
+        let size_b = tray.buffer.as_ref().map(wgpu::Buffer::size);
+        assert_eq!(tray.key, Some(key_b));
+        assert_ne!(size_a, size_b, "a mirror-only buffer has no texels");
+
+        tray.ensure(device, Some(&map), None);
+        assert_eq!(tray.key, Some(key_a));
+        assert_eq!(tray.buffer.as_ref().map(wgpu::Buffer::size), size_a);
+        assert_eq!(
+            tray.spare
+                .as_ref()
+                .map(|(key, buffer)| (*key, buffer.size())),
+            size_b.map(|size| (key_b, size)),
+            "the buffer that was current is the spare"
+        );
+    }
+
     #[test]
     fn the_tray_buffer_key_follows_the_map_and_the_mirror_bits() {
         let a = TrayMirror::new(-1.0, 0.04);

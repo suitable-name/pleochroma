@@ -54,6 +54,8 @@ glam = { workspace = true }
 [dev-dependencies]
 # The scene a test job is built from (`SceneState`); `render` is the feature the app already enables.
 pleochroma-net = { workspace = true, features = ["render"] }
+# Published designs the tests read from the design library at run time (skipped when missing).
+pleochroma-vault = { workspace = true, features = ["test-designs"] }
 
 [features]
 # No optional features by default: every `--local` choice renders on the processor.
@@ -76,6 +78,10 @@ adaptive-sampling = ["pleochroma-cut/adaptive-sampling"]
 # `RUSTFLAGS="--cfg beam_tests"` (scripts/run_beam_tests.sh). Beam tracing includes adaptive
 # sampling.
 beam = ["adaptive-sampling", "pleochroma/beam", "pleochroma-cut/beam"]
+# Experimental features bundle, as the desktop app's of the same name: physical color, beam
+# tracing and adaptive sampling. The PGO scripts' experimental switch turns it on in a quick
+# build, which builds this CLI with the desktop app.
+experimental = ["physical-color", "beam", "adaptive-sampling", "pleochroma-cut/experimental"]
 
 [lints]
 workspace = true

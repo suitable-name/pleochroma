@@ -1622,6 +1622,9 @@ impl FluorescenceData {
                 return Err(format!("{ctx}: {name} must be empty or one per line"));
             }
         }
+        if !self.emission_weight.is_empty() && self.emission_weight.iter().sum::<f64>() <= 0.0 {
+            return Err(format!("{ctx}: emission_weight must not all be zero"));
+        }
         if self.emission_fwhm_nm.iter().any(|w| *w <= 0.0) {
             return Err(format!("{ctx}: emission_fwhm_nm must be > 0"));
         }

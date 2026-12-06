@@ -10,8 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use glam::Vec3;
 
 use crate::{
-    geometry::tool::{GPU_MAX_TOOL_PRIMITIVES, ToolPrimitive, pack_planes_and_tools},
-    optics::raytracer::environment::environment_white_balance,
+    geometry::tool::{GPU_MAX_TOOL_PRIMITIVES, ToolPrimitive},
     renderer::{
         buffers::{GpuCameraParams, GpuGemMaterial},
         gpu::timing::{self, TurnSlot},
@@ -24,7 +23,8 @@ use super::{
     TurnRequest, TurnSetup, WORKGROUP_SIZE,
     bind_groups::wavefront_pixel_cap,
     classify_material,
-    dispatch::{chunk_pixels_for, environment_params},
+    dispatch::chunk_pixels_for,
+    prepared::PreparedData,
     renderer::{GpuFrameRenderer, collect_applies, resolve_estimator},
     scene_buffers::{FrameSceneBuffers, SceneBufferInputs},
 };
@@ -380,7 +380,8 @@ impl GpuFrameRenderer {
     ///
     /// Fallible: [`FrameSceneBuffers::ensure`] can fail to (re)build the HDR environment
     /// buffers for an oversized map. Every `EnvironmentSource` maps to an `env_mode` (see
-    /// [`environment_params`]). [`GpuFrameError::UnsupportedMaterial`] is checked by
+    /// [`environment_params`](super::dispatch::environment_params)).
+    /// [`GpuFrameError::UnsupportedMaterial`] is checked by
     /// [`Self::accumulate_turn_body`] before this is called.
     ///
     /// # Errors
@@ -394,19 +395,37 @@ impl GpuFrameRenderer {
         &mut self,
         request: &TurnRequest<'a>,
     ) -> Result<TurnSetup<'a>, GpuFrameError> {
+        // The CPU half (`PreparedData::compute`) touches no renderer state beyond the fallback
+        // surface; the GPU half (`bind_data`) is what `bind_prepared` runs for a picture
+        // prepared on another thread.
+        let surface = request.surface.unwrap_or(&self.surface);
+        let data = PreparedData::compute(request.scene, request.tools, surface)?;
+        self.bind_data(request, &data)
+    }
+
+    /// The GPU half of [`Self::prepare_turn`]: binds already derived scene data to this renderer
+    /// and sizes its buffers.
+    ///
+    /// `data` was computed from `request.scene` and `request.tools` (and the surface finish the
+    /// request is traced with): [`PreparedData::compute`] for [`Self::prepare_turn`], the
+    /// picture's own data for [`Self::bind_prepared`]. Everything that reads renderer state stays
+    /// here: the estimator, the workload key, the pipeline class, the buffer capacities and the
+    /// scene upload, in the order they always had.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::prepare_turn`], except that the empty plane list is reported by
+    /// [`PreparedData::compute`].
+    pub(super) fn bind_data<'a>(
+        &mut self,
+        request: &TurnRequest<'a>,
+        data: &PreparedData,
+    ) -> Result<TurnSetup<'a>, GpuFrameError> {
         let scene = request.scene;
         let num_pixels = scene.width as usize * scene.height as usize;
-
-        let packed = pack_planes_and_tools(scene.planes, request.tools);
-        // The shader takes its plane count from the binding's length and the plane buffer
-        // never shrinks, so an empty list would trace the previous stone. Declined before any
-        // buffer is touched.
-        if packed.is_empty() {
-            return Err(GpuFrameError::InvalidRequest(
-                "the scene has no facet planes".to_string(),
-            ));
-        }
-
+        let packed = &data.packed;
+        let gpu_material = data.gpu_material;
+        let gpu_finishes = &data.gpu_finishes;
         let (
             env_mode,
             temp_k,
@@ -417,24 +436,14 @@ impl GpuFrameRenderer {
             use_d65,
             studio_model,
             backdrop,
-        ) = environment_params(scene.environment);
-        // The per-preset adaptation the CPU tracer applies (identity for an HDR map and
-        // for the lit D65 models, Planckian for the rest), so a hybrid frame's CPU and
-        // GPU tiles agree.
-        let white_balance = environment_white_balance(scene.environment);
-
-        let surface = request.surface.unwrap_or(&self.surface);
-        let gpu_material = surface.apply_to_material(GpuGemMaterial::encode(scene.material));
-        // One entry per packed `planes` entry, not per facet: the binding sizes `planes` and
-        // `facet_finishes` from the same length, and a facet id (planes, then tools) only
-        // ever indexes the first `planes + tools` of them -- the rest are never read.
-        let gpu_finishes = surface.encode_finishes(scene.facet_finishes, packed.len());
+        ) = data.environment;
+        let white_balance = data.white_balance;
 
         // Exit collection needs the surface the CPU tracer calls ideal; the estimator is the
         // request's, else the renderer's. Both are part of what the frame costs (`note_workload`).
-        let ideal_surface = surface.is_ideal_for_cpu();
+        let ideal_surface = data.ideal_surface;
         let estimator = self.turn_estimator(request, env_mode, studio_model, ideal_surface)?;
-        self.note_workload(request, &packed, &gpu_material, &gpu_finishes, estimator);
+        self.note_workload(request, packed, &gpu_material, gpu_finishes, estimator);
 
         let pipeline_class = self.prepare_turn_pipeline(request, &gpu_material)?;
 
@@ -457,14 +466,8 @@ impl GpuFrameRenderer {
         // calls (see FrameSceneBuffers::ensure). camera_params carries the full frame's size,
         // not a chunk's.
         let camera_params = GpuCameraParams {
-            origin: scene.camera.origin.to_array(),
-            fov_tan: scene.camera.fov_tan,
-            forward: scene.camera.forward.to_array(),
-            width: scene.width as f32,
-            right: scene.camera.right.to_array(),
-            height: scene.height as f32,
-            up: scene.camera.up.to_array(),
             num_samples: request.spp,
+            ..data.camera
         };
         // Taken out of `self.scene_buffers` and returned by value, so dispatch_chunk and
         // drain_pending_chunk can borrow `self` freely. The caller puts it back once the turn
@@ -476,8 +479,8 @@ impl GpuFrameRenderer {
             &SceneBufferInputs {
                 camera_params: &camera_params,
                 material: &gpu_material,
-                planes: &packed,
-                facet_finishes: &gpu_finishes,
+                planes: packed,
+                facet_finishes: gpu_finishes,
                 environment: scene.environment,
             },
         )?;

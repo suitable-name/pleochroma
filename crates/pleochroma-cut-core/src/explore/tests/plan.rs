@@ -5,7 +5,11 @@ use crate::explore::{
     plan::{
         CONTROL_FAMILIES, ExplorePlan, NOTHING_FIRED_SEEDS_PER_FAMILY, default_target, moves_for,
     },
-    types::{ExploreBudget, ExploreOptions, MoveFamily, NotTried, Region, Weakness, WeaknessKind},
+    types::{
+        ExploreBudget, ExploreOptions, MoveFamily, NotTried, Region, STANDARD_GATE_CHECKS,
+        STANDARD_KEEP_PER_FAMILY, STANDARD_PROBE_PER_FAMILY, THOROUGH_GATE_CHECKS,
+        THOROUGH_KEEP_PER_FAMILY, THOROUGH_PROBE_PER_FAMILY, Weakness, WeaknessKind,
+    },
 };
 use std::collections::BTreeSet;
 
@@ -253,10 +257,147 @@ fn quick_does_not_refine_and_standard_does() {
     assert_eq!(quick.counts.evaluations, 0);
     let standard = ExplorePlan::build(&weaknesses, &options, &ExploreBudget::standard());
     assert!(standard.counts.refinements > 0);
+    let budget = ExploreBudget::standard();
     assert_eq!(
         standard.counts.evaluations,
-        standard.counts.refinements * ExploreBudget::standard().refine_evaluations
+        standard.counts.probes * budget.probe_evaluations
+            + standard.counts.refinements * (budget.refine_evaluations - budget.probe_evaluations)
     );
+}
+
+/// At 12 families the reserve for probes and refinements leaves the seeds per family where they
+/// were: the old checks less the old reserve, and the new checks less the new reserve, give the
+/// same number.
+#[test]
+fn step_one_keeps_todays_seeds_per_family() {
+    let seeds_at_twelve = |checks: usize, reserve_each: usize| (checks - 12 * reserve_each) / 12;
+    // Today: Standard 240 checks and 2 kept, Thorough 480 checks and 3 kept.
+    assert_eq!(seeds_at_twelve(240, 2), 18);
+    assert_eq!(seeds_at_twelve(480, 3), 37);
+    assert_eq!(
+        seeds_at_twelve(
+            STANDARD_GATE_CHECKS,
+            STANDARD_PROBE_PER_FAMILY + STANDARD_KEEP_PER_FAMILY
+        ),
+        18
+    );
+    assert_eq!(
+        seeds_at_twelve(
+            THOROUGH_GATE_CHECKS,
+            THOROUGH_PROBE_PER_FAMILY + THOROUGH_KEEP_PER_FAMILY
+        ),
+        37
+    );
+}
+
+/// The plan reserves a gate check for every probe result as well as for every kept seed: a budget
+/// with probes and the checks of a probe-free budget less the probes' share deal out the same seeds.
+#[test]
+fn the_probes_are_reserved_gate_checks() {
+    let weaknesses = all_fired();
+    let options = ExploreOptions::default();
+    for (base, checks) in [
+        (ExploreBudget::standard(), 200),
+        (ExploreBudget::standard(), STANDARD_GATE_CHECKS),
+        (ExploreBudget::thorough(), 300),
+        (ExploreBudget::thorough(), THOROUGH_GATE_CHECKS),
+    ] {
+        let with_probes = ExploreBudget {
+            gate_checks: checks,
+            ..base
+        };
+        // 11 families are tried when every weakness fired and the outline is kept.
+        let without = ExploreBudget {
+            probe_per_family: 0,
+            probe_evaluations: 0,
+            gate_checks: checks - 11 * base.probe_per_family,
+            ..base
+        };
+        let seeds = |budget: &ExploreBudget| -> Vec<usize> {
+            ExplorePlan::build(&weaknesses, &options, budget)
+                .tried()
+                .map(|entry| entry.max_seeds)
+                .collect()
+        };
+        assert_eq!(seeds(&with_probes), seeds(&without), "{checks} checks");
+    }
+}
+
+/// The counts of the three presets when every weakness fired: 11 families are tried (the girdle
+/// family is asked for by no row), and the new fields follow the budget.
+#[test]
+fn the_counts_of_the_presets_include_the_probes_and_the_steps() {
+    let weaknesses = all_fired();
+    let options = ExploreOptions::default();
+
+    let quick = ExplorePlan::build(&weaknesses, &options, &ExploreBudget::quick()).counts;
+    assert_eq!(
+        (quick.families_tried, quick.seeds, quick.gate_checks),
+        (6, 48, 48)
+    );
+    assert_eq!(
+        (quick.probes, quick.refinements, quick.evaluations),
+        (0, 0, 0)
+    );
+    assert_eq!(
+        (quick.steps, quick.later_designs, quick.later_seeds),
+        (1, 0, 0)
+    );
+
+    // Standard: 220 seeds; 44 probes of 20 evaluations; 22 kept seeds of 40 more; the 1,920
+    // solves leave room for 26 of them.
+    let standard = ExplorePlan::build(&weaknesses, &options, &ExploreBudget::standard()).counts;
+    assert_eq!(
+        (standard.families_tried, standard.seeds, standard.screenings),
+        (11, 220, 220)
+    );
+    assert_eq!(
+        (standard.finalists, standard.probes, standard.refinements),
+        (22, 44, 22)
+    );
+    assert_eq!(standard.evaluations, 44 * 20 + 22 * 40);
+    assert_eq!(standard.gate_checks, 220 + 44 + 22);
+    assert_eq!(
+        (standard.steps, standard.later_designs, standard.later_seeds),
+        (3, 10, 10 * 12 * 8)
+    );
+
+    // Thorough: 440 seeds; 66 probes of 30 evaluations; 33 kept seeds of 120 more.
+    let thorough = ExplorePlan::build(&weaknesses, &options, &ExploreBudget::thorough()).counts;
+    assert_eq!(
+        (thorough.families_tried, thorough.seeds, thorough.screenings),
+        (11, 440, 440)
+    );
+    assert_eq!(
+        (thorough.finalists, thorough.probes, thorough.refinements),
+        (33, 66, 33)
+    );
+    assert_eq!(thorough.evaluations, 66 * 30 + 33 * 120);
+    assert_eq!(thorough.gate_checks, 440 + 66 + 33);
+    assert_eq!(
+        (thorough.steps, thorough.later_designs, thorough.later_seeds),
+        (5, 20, 20 * 12 * 12)
+    );
+}
+
+/// The later designs are the carry entries below the step count.
+#[test]
+fn the_later_designs_follow_the_steps() {
+    let weaknesses = all_fired();
+    let options = ExploreOptions::default();
+    let counts = |steps: usize| {
+        ExplorePlan::build(
+            &weaknesses,
+            &options,
+            &ExploreBudget::standard().with_steps(steps),
+        )
+        .counts
+    };
+    assert_eq!((counts(1).steps, counts(1).later_designs), (1, 0));
+    assert_eq!(counts(1).later_seeds, 0);
+    assert_eq!((counts(2).steps, counts(2).later_designs), (2, 6));
+    assert_eq!(counts(2).later_seeds, 6 * 12 * 8);
+    assert_eq!((counts(5).steps, counts(5).later_designs), (5, 14));
 }
 
 #[test]

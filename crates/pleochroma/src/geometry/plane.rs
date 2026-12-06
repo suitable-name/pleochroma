@@ -18,6 +18,9 @@ use glam::{DVec3, Vec3};
 /// File order is never consulted: an unsigned zero must not inherit a neighbouring
 /// tier's side, since the sign of a zero is the only way to tell a culet from a
 /// table.
+///
+/// A NaN angle fails every comparison and is classified pavilion (`false`);
+/// parsers reject non-finite angles.
 #[must_use]
 pub const fn tier_is_crown_side(angle_deg: f64) -> bool {
     angle_deg > 0.0 || (angle_deg == 0.0 && !angle_deg.is_sign_negative())
@@ -40,8 +43,15 @@ pub struct GpuFacetPlane {
 impl GpuFacetPlane {
     /// Builds a plane from a (not-necessarily-normalized) normal and offset,
     /// normalizing `normal` first.
+    ///
+    /// `d` is the offset along the **unit** normal; it is not rescaled when
+    /// `normal` is normalised. A zero normal yields NaN components.
     #[must_use]
     pub fn new(normal: Vec3, d: f32) -> Self {
+        debug_assert!(
+            normal.length_squared() > 0.0,
+            "GpuFacetPlane::new needs a non-zero normal"
+        );
         let n = normal.normalize();
         Self {
             normal: [n.x, n.y, n.z],
@@ -88,6 +98,15 @@ mod tests {
         );
         assert!(!tier_is_crown_side(-41.0));
         assert!(!tier_is_crown_side(-90.0));
+        assert!(!tier_is_crown_side(f64::NAN));
+    }
+
+    /// `new` normalises the normal and leaves `d` as given.
+    #[test]
+    fn new_normalises_the_normal_and_keeps_d() {
+        let plane = GpuFacetPlane::new(Vec3::new(2.0, 0.0, 0.0), -1.0);
+        assert_eq!(plane.normal, [1.0, 0.0, 0.0]);
+        assert_eq!(plane.d, -1.0);
     }
 
     /// Locks in that `to_halfspace_f64` inverts `from_asc_schedule`'s
@@ -102,5 +121,20 @@ mod tests {
         let (n, m) = plane.to_halfspace_f64();
         assert!((n - DVec3::Y).length() < 1e-12);
         assert!((m - f64::from(mast)).abs() < 1e-12);
+    }
+
+    /// A TOML round trip of a plane returns an equal plane. `serde_json` is not a dependency of
+    /// this crate, so `toml` (a regular dependency) carries the struct.
+    #[cfg(feature = "serde")]
+    #[test]
+    fn a_plane_survives_a_serde_round_trip() {
+        for plane in [
+            GpuFacetPlane::new(Vec3::Y, -0.6),
+            GpuFacetPlane::new(Vec3::new(1.0, -2.0, 0.5), -0.85),
+        ] {
+            let text = toml::to_string(&plane).expect("a plane serialises to TOML");
+            let back: GpuFacetPlane = toml::from_str(&text).expect("the TOML text parses back");
+            assert_eq!(back, plane, "{text}");
+        }
     }
 }

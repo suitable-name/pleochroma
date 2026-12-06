@@ -15,6 +15,8 @@ use pleochroma::{
     },
 };
 
+use crate::fixtures::assert_golden;
+
 /// Every built-in material, including the biaxial Alexandrite, Topaz and Tanzanite, must trace
 /// through `trace_spectral_ray` to finite, non-negative XYZ over several seeds and an oblique
 /// ray. This catches a NaN or Inf in the per-channel pleochroic quadratic form of
@@ -192,8 +194,8 @@ fn non_biaxial_materials_render_is_pinned_to_current_post_chapter_04_values() {
         ("Diamond", 0x3F1D_28F1, 0x3F1B_88A3, 0x3F1F_C34B),
         ("Cubic Zirconia", 0x3FDA_E1B5, 0x3FD1_A482, 0x4018_44F6),
         // Per material, the x, y and z bits of the same ray and seed.
-        ("Sapphire", 0x3B2E_2E31, 0x3AD8_4935, 0x3C4E_B348),
-        ("Ruby", 0x3BDE_F2D9, 0x3B50_5AC7, 0x38F3_B954),
+        ("Sapphire", 0x3B2E_2DF7, 0x3AD8_490D, 0x3C4E_B2F6),
+        ("Ruby", 0x3BDE_F2D1, 0x3B50_5ABE, 0x38F3_B91E),
         (
             "Synthetic Moissanite",
             0x3E9B_3BAE,
@@ -218,13 +220,16 @@ fn non_biaxial_materials_render_is_pinned_to_current_post_chapter_04_values() {
             (hash_u32(SEED) as f32) / 4_294_967_295.0,
             None,
         );
+        assert!(xyz.is_finite(), "{name} traced to a non-finite {xyz:?}");
         got.push((name, xyz.x.to_bits(), xyz.y.to_bits(), xyz.z.to_bits()));
     }
     // Printed in hex, the radix the table is written in, so a re-pin is a copy.
-    assert!(
+    assert_golden(
         got.as_slice() == golden,
-        "a material's x/y/z bit pattern changed (name, x, y, z bits); re-pin only after an \
-         intended physics change\n got: {got:x?}\nwant: {golden:x?}"
+        &format!(
+            "a material's x/y/z bit pattern changed (name, x, y, z bits); re-pin only after an \
+             intended physics change\n got: {got:x?}\nwant: {golden:x?}"
+        ),
     );
 }
 

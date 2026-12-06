@@ -210,6 +210,20 @@ pub trait Platform: Send + Sync {
     /// When the share sheet cannot be opened.
     fn share(&self, file: OutgoingFile) -> Result<(), PlatformError>;
 
+    /// Keeps a copy of an exported picture on the device, where the gallery and the file
+    /// manager find it, so the picture stays when the user backs out of the share sheet.
+    /// An existing picture of the same name is kept too: the copy gets a name of its own.
+    /// Returns where the copy went, as the user reads it (Android: `"Pictures/Pleochroma"`).
+    /// The default keeps no copy.
+    ///
+    /// # Errors
+    /// When this platform keeps no copies, or the copy cannot be written.
+    fn keep_picture_copy(&self, _file: &OutgoingFile) -> Result<String, PlatformError> {
+        Err(PlatformError::new(
+            "This platform keeps no copy of exported pictures.",
+        ))
+    }
+
     /// Opens the system print dialog for an HTML document (the cutting sheet).
     ///
     /// # Errors
@@ -453,6 +467,8 @@ mod tests {
             mime: "application/zip".to_owned(),
             bytes: vec![1],
         };
+        // The default keeps no picture copy, and says so (the export shows the sentence).
+        assert!(platform.keep_picture_copy(&attachment).is_err());
         // The default hands the attachment to the share sheet, which the bare platform accepts.
         assert!(
             platform

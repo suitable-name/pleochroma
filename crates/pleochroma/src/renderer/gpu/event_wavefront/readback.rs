@@ -174,7 +174,7 @@ fn native_wait() -> std::time::Duration {
 /// [`EwError::ChunkTimeout`] if the browser's `mapAsync` callback does not fire before the
 /// chunk deadline, or [`EwError::DeviceLost`] if the mapping fails or its callback is dropped.
 #[cfg(target_arch = "wasm32")]
-#[allow(
+#[expect(
     clippy::future_not_send,
     reason = "wgpu web backend buffer mapping futures are !Send; wasm32 is single-threaded"
 )]

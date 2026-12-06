@@ -6,6 +6,7 @@
 use pleochroma::geometry::meet_solver::{
     MeetConstraint, MeetTierInput, SolveStrategy, meet_tier_inputs_from_asc, solve_meet_points,
 };
+use pleochroma_vault::test_designs::{self, TestDesign};
 
 fn check(name: &str, ok: bool, detail: &str) -> bool {
     println!(
@@ -141,12 +142,10 @@ fn main() {
         );
     }
 
-    // 3. Determinism on a real design (Round Trichecker-12).
-    {
-        let schedule = pleochroma_formats::asc::parse_asc(include_str!(
-            "../tests/fixtures/asc/trichecker12.asc"
-        ))
-        .expect("must parse");
+    // 3. Determinism on a real design (Round Trichecker-12, from the design library; the check
+    //    is skipped when the library or the design is missing).
+    if let Some(text) = test_designs::asc(TestDesign::RoundTrichecker12) {
+        let schedule = pleochroma_formats::asc::parse_asc(&text).expect("must parse");
         let mut tiers = meet_tier_inputs_from_asc(&schedule);
         tiers[0].constraint = MeetConstraint::ScaleReference(schedule.tiers[0].mast);
         tiers[1].constraint = MeetConstraint::ScaleReference(schedule.tiers[1].mast);

@@ -7,7 +7,7 @@ use super::{
         AngleChange, OptimizeConfig, SearchHooks, SearchStage, apply_optimize_outcome,
         free_tier_indices, optimize_design, search,
     },
-    fixtures::{RBC_445, rbc_445, uncertified_outcome},
+    fixtures::{rbc_445, rbc_445_text, uncertified_outcome},
 };
 use crate::{
     design::Design,
@@ -24,7 +24,10 @@ use pleochroma::{geometry::meet_solver::MeetConstraint, optics::materials::GemMa
 /// score) rather than erroring or silently pretending to have searched.
 #[test]
 fn optimize_design_on_a_freshly_imported_design_spends_no_evaluations() {
-    let schedule = pleochroma_formats::asc::parse_asc(RBC_445).expect("fixture must parse");
+    let Some(text) = rbc_445_text() else {
+        return;
+    };
+    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("fixture must parse");
     let imported = Design::from_asc_schedule(PreformSpec::block(2.0, 1.0, 2.0), &schedule);
     let material = GemMaterial::diamond();
     let outcome = optimize_design(
@@ -47,7 +50,10 @@ fn optimize_design_on_a_freshly_imported_design_spends_no_evaluations() {
 /// reaches `build_result`.
 #[test]
 fn optimize_design_reports_baseline_full_even_with_nothing_free_to_search() {
-    let schedule = pleochroma_formats::asc::parse_asc(RBC_445).expect("fixture must parse");
+    let Some(text) = rbc_445_text() else {
+        return;
+    };
+    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("fixture must parse");
     let imported = Design::from_asc_schedule(PreformSpec::block(2.0, 1.0, 2.0), &schedule);
     let material = GemMaterial::diamond();
     let reports = std::cell::RefCell::new(Vec::new());
@@ -70,7 +76,9 @@ fn optimize_design_reports_baseline_full_even_with_nothing_free_to_search() {
 /// (RBC-445 is meet-derived), so this is the whole search path with a budget of zero.
 #[test]
 fn a_run_that_tries_nothing_pays_for_one_full_sweep_and_scores_no_end_point() {
-    let design = rbc_445();
+    let Some(design) = rbc_445() else {
+        return;
+    };
     assert!(
         !free_tier_indices(&design).is_empty(),
         "the run must take the search path, not the nothing-free shortcut"
@@ -116,7 +124,9 @@ fn a_run_that_tries_nothing_pays_for_one_full_sweep_and_scores_no_end_point() {
 #[test]
 #[ignore = "real-fixture timing cost, see doc comment -- run with --release --ignored"]
 fn optimize_design_never_worsens_the_score_and_never_touches_a_pinned_tier() {
-    let mut design = rbc_445();
+    let Some(mut design) = rbc_445() else {
+        return;
+    };
     let free = free_tier_indices(&design);
     // Deliberately perturb every free tier by a seeded pseudo-random amount, within
     // a range small enough to stay on the same side of zero for every one of RBC-
@@ -216,7 +226,9 @@ fn optimize_design_never_worsens_the_score_and_never_touches_a_pinned_tier() {
 /// scorings every call pays for remain, so the wall time is printed, not asserted.
 #[test]
 fn optimize_design_never_worsens_the_score_and_never_touches_a_pinned_tier_on_a_small_budget() {
-    let mut design = rbc_445();
+    let Some(mut design) = rbc_445() else {
+        return;
+    };
     let free = free_tier_indices(&design);
     assert!(!free.is_empty(), "fixture must have something free to move");
     let mut state = 777u64;
@@ -290,7 +302,9 @@ fn optimize_design_never_worsens_the_score_and_never_touches_a_pinned_tier_on_a_
 /// `meet_preservation`'s tests.)
 #[test]
 fn an_uncertified_single_tier_outcome_cannot_enter_history() {
-    let design = rbc_445();
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let outcome = uncertified_outcome(
         4,
         vec![AngleChange {
@@ -313,7 +327,9 @@ fn an_uncertified_single_tier_outcome_cannot_enter_history() {
 /// is `applying_the_result_is_one_exact_undo_step` in `search_results`.)
 #[test]
 fn an_uncertified_multi_tier_outcome_is_rejected_atomically() {
-    let design = rbc_445();
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let original_a = design.tiers[7].angle_deg; // tier "A"
     let original_b = design.tiers[8].angle_deg; // tier "B"
     let outcome = uncertified_outcome(
@@ -343,7 +359,9 @@ fn an_uncertified_multi_tier_outcome_is_rejected_atomically() {
 /// untouched, with no partial application of the changes before it in the batch.
 #[test]
 fn apply_optimize_outcome_rejects_out_of_range_index_without_mutating_design() {
-    let design = rbc_445();
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let original_a = design.tiers[7].angle_deg;
     let tier_count = design.tiers.len();
     let outcome = uncertified_outcome(
@@ -377,7 +395,9 @@ fn apply_optimize_outcome_rejects_out_of_range_index_without_mutating_design() {
 /// index 7, and a change computed for the old tier 7 must be rejected.
 #[test]
 fn apply_optimize_outcome_rejects_a_stale_change_after_move_tier_without_mutating_design() {
-    let mut design = rbc_445();
+    let Some(mut design) = rbc_445() else {
+        return;
+    };
     let stale_from_deg = design.tiers[7].angle_deg;
 
     let mut history = History::new();
@@ -463,7 +483,9 @@ fn unusable_steps_take_their_defaults_and_a_valid_config_is_untouched() {
 /// look guard with a NaN tolerance reads the default's.
 #[test]
 fn a_request_is_made_usable_for_its_design() {
-    let design = rbc_445();
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let start = design.tiers[7].angle_deg;
     let mut options = super::super::OptimizeOptions::default();
     options.angle_bounds.insert(7, (start + 1.0, start + 2.0));

@@ -129,9 +129,6 @@ fn history_description_log_accumulates_applied_edits_in_order() {
         .apply(&mut design, Edit::SetPreformYOffset { y_offset: 0.3 })
         .expect("must apply");
     assert_eq!(history.description_log().len(), 2);
-    assert_eq!(
-        history.description_log()[0],
-        "Set girdle diameter to 7.00 mm"
-    );
+    assert_eq!(history.description_log()[0], "Set girdle width to 7.00 mm");
     assert_eq!(history.description_log()[1], "Set preform offset to 0.30");
 }

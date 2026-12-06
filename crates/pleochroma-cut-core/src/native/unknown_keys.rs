@@ -15,7 +15,7 @@
 
 use crate::design::TierId;
 use pleochroma_formats::native::{
-    ColorVariantTable, SurfaceColumns,
+    ColorVariantTable, MeetPickFacetTable, RayBandsTable, SurfaceColumns,
     design::{CrystalAxisPlanTable, InclusionEffectsTable, StructureEffectsTable},
 };
 use std::collections::BTreeMap;
@@ -56,8 +56,20 @@ pub struct UnknownFileKeys {
     /// Keys of `[material.color_variant]` that this build did not claim, for a variant it reads.
     pub color_variant_keys: toml::Table,
     /// The surface columns of each tier whose record this build cannot hold whole (a grade
-    /// label it does not know, a value it repairs), by the tier's id.
+    /// label it does not know, a value it repairs, a key a facet entry carries), by the
+    /// tier's id.
     pub surfaces: BTreeMap<TierId, SurfaceColumns>,
+    /// Keys of `[source]`.
+    pub source: toml::Table,
+    /// The `meet_pick` entries of each tier whose entries carry keys this build does not claim,
+    /// by the tier's id. Written back while the tier's pick is still what they state.
+    pub meet_picks: BTreeMap<TierId, Vec<MeetPickFacetTable>>,
+    /// `[material.color_variant]` as read, kept for a variant this build reads when a band
+    /// carries keys it does not claim. The keys follow a band while it is unchanged.
+    pub color_variant_bands: Option<ColorVariantTable>,
+    /// `[material.custom.absorption_ray_bands_per_mm]` as read, kept when it carries keys this
+    /// build does not claim. The keys are written back while the rows are unchanged.
+    pub ray_bands: Option<RayBandsTable>,
     /// Keys of each `[[attachments]]` entry that this build did not claim, and a role it does
     /// not know, by the attachment's name.
     pub attachments: BTreeMap<String, toml::Table>,
@@ -81,6 +93,10 @@ impl UnknownFileKeys {
             && self.color_variant.is_none()
             && self.color_variant_keys.is_empty()
             && self.surfaces.is_empty()
+            && self.source.is_empty()
+            && self.meet_picks.is_empty()
+            && self.color_variant_bands.is_none()
+            && self.ray_bands.is_none()
             && self.attachments.values().all(toml::Table::is_empty)
     }
 }

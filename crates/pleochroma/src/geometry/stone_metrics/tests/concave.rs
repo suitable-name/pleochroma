@@ -407,6 +407,40 @@ fn tools_sharing_side_planes_carve_their_union() {
     }
 }
 
+/// Total area of a mesh's face rings.
+fn surface_area(mesh: &SolidMesh) -> f64 {
+    let mut area = 0.0;
+    for (_, ring) in &mesh.rings {
+        let mut vector_area = DVec3::ZERO;
+        for w in ring[1..].windows(2) {
+            vector_area += 0.5 * (w[0] - ring[0]).cross(w[1] - ring[0]);
+        }
+        area += vector_area.length();
+    }
+    area
+}
+
+/// Two cylinders on one axis whose caps meet in one plane inside the stone share that
+/// coplanar cap: it is no surface of the union, so the carved surface (in either list
+/// order) has the area of one cylinder spanning both.
+#[test]
+fn tools_sharing_a_coplanar_cap_carve_one_surface() {
+    let planes = slab(2.0, 0.5, 2.0);
+    let lower = ToolPrimitive::cylinder(Vec3::new(0.3, -0.125, 0.2), Vec3::Y, 0.7, 0.125);
+    let upper = ToolPrimitive::cylinder(Vec3::new(0.3, 0.125, 0.2), Vec3::Y, 0.7, 0.125);
+    let whole = ToolPrimitive::cylinder(Vec3::new(0.3, 0.0, 0.2), Vec3::Y, 0.7, 0.25);
+    let want = surface_area(&carve(&planes, &[whole]));
+    for order in [[lower, upper], [upper, lower]] {
+        let mesh = carve(&planes, &order);
+        let got = surface_area(&mesh);
+        assert!(
+            ((got - want) / want).abs() < 1e-9,
+            "surface area {got} vs the single cylinder's {want}"
+        );
+        assert_zero_flux(&mesh, 4.0);
+    }
+}
+
 /// The carved volume of a tool wholly inside a stone is the stone's minus the tool
 /// polytope's, for the shapes and sweeps the through-cut tests do not reach.
 #[test]

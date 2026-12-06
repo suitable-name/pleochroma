@@ -301,6 +301,8 @@ mod p2_uniaxial_internal_wiring_energy_conservation_tests {
                             split_mis_weight: 1.0,
                             direction_match:
                                 crate::optics::raytracer::refraction::DirectionMatch::default(),
+                            spectral_bases: lambdas
+                                .map(crate::renderer::env_map::SpectralBasis::at),
                         };
                         let mut state_t = BounceState {
                             stokes: &mut stokes_t,
@@ -513,6 +515,7 @@ mod entry_mode_projection_tests {
             compat: [u8::MAX; NUM_CHANNELS],
             split_mis_weight: 1.0,
             direction_match: crate::optics::raytracer::refraction::DirectionMatch::default(),
+            spectral_bases: lambdas.map(crate::renderer::env_map::SpectralBasis::at),
         };
         let mut exit_event = ExitEvent {
             exit: &mut exit_ctx,

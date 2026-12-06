@@ -243,6 +243,21 @@ fn numbered(
     }
 }
 
+/// A callback with two numbers.
+fn paired(
+    weak: &Weak<MainWindow>,
+    side: Side,
+    handler: fn(&MainWindow, i32, i32),
+) -> impl Fn(i32, i32) + 'static {
+    let weak = weak.clone();
+    move |first, second| {
+        if let Some(ui) = weak.upgrade() {
+            view::mirror_inputs(&ui, side);
+            handler(&ui, first, second);
+        }
+    }
+}
+
 /// Answers every callback of one instance of `PathsModel`.
 fn wire(model: &PathsModel<'_>, side: Side, weak: &Weak<MainWindow>) {
     wire_form_and_run(model, side, weak);
@@ -259,6 +274,7 @@ fn wire_form_and_run(model: &PathsModel<'_>, side: Side, weak: &Weak<MainWindow>
         view::each_model(ui, |model| {
             model.set_seeds_text(slint::SharedString::new());
             model.set_refine_text(slint::SharedString::new());
+            model.set_steps_text(slint::SharedString::new());
         });
         view::push_all(ui);
     }));
@@ -283,6 +299,7 @@ fn wire_cards(model: &PathsModel<'_>, side: Side, weak: &Weak<MainWindow>) {
     model.on_preview(numbered(weak, side, actions::preview));
     model.on_compare(numbered(weak, side, actions::compare));
     model.on_apply(numbered(weak, side, actions::apply));
+    model.on_apply_step(paired(weak, side, actions::apply_step));
     model.on_save_as_variant(numbered(weak, side, actions::save_as_variant));
     model.on_keep_as_trial(numbered(weak, side, actions::keep_as_trial));
     model.on_explore_further(numbered(weak, side, actions::explore_further));

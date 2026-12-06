@@ -49,11 +49,11 @@ export global EditorModel {
     changed body_color_readout => { ViewportModel.render_color_refresh(); }
     changed design_material_is_physics => { ViewportModel.render_color_refresh(); }
     changed design_material_is_zoned => { ViewportModel.render_color_refresh(); }
-    // The Stone tab's "Stone width (mm)" field (text, arithmetic allowed; blank clears): one
+    // The Stone tab's "Girdle width (mm)" field (text, arithmetic allowed; blank clears): one
     // undoable edit of the design's girdle diameter, the same value as the Preform tab's field.
     callback apply_stone_width(string);
     // An explicit "use this material" action (Save & Apply in the material editor, the planner's
-    // "Use Color"): sets the open design's material by name, plus the stone width when it is
+    // "Use Color"): sets the open design's material by name, plus the girdle width when it is
     // above zero, as ONE undoable edit, and ends any preview. Returns 0 when the design took it,
     // 1 when there is no editable design on the viewport (a library design is shown; the caller
     // then uses the library view selection instead) and 2 when the design was busy and nothing
@@ -232,7 +232,7 @@ export global EditorModel {
     in-out property <string> preform_y_offset_mm: "0.00";
     callback apply_preform_y_offset(string);
 
-    // The scratch text of the stone width, edited by both the Stone tab and the Preform tab
+    // The scratch text of the girdle width, edited by both the Stone tab and the Preform tab
     // (both commit it on Enter or when the field loses focus).
     in-out property <string> girdle_diameter_mm: "";
     // The design's own girdle diameter, "" when unset, in the same format Rust seeds the scratch

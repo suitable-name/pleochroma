@@ -556,6 +556,12 @@ fn run_cpu_curve(
         "    {:>6}  {:>12}  {:>9}  {:>12}  {:>10}  {:>9}",
         "cap", "wall time", "x vs 12", "mean lum.", "% of ref", "sRGB MAD/max"
     );
+    if estimator == Estimator::ExitCollection {
+        println!(
+            "    note: the reference is Branching; % of ref is comparable, but sRGB MAD/max include \
+             the noise difference between the two estimators and do not reach 0 at any cap."
+        );
+    }
     // (cap, wall time, mean luminance, mean sRGB difference, max sRGB difference)
     let mut rows: Vec<(u32, Duration, f64, f64, u8)> = Vec::with_capacity(CPU_CAP_LIST.len());
     for &cap in &CPU_CAP_LIST {

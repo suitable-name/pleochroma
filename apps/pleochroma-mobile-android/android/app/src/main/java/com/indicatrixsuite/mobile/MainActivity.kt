@@ -6,16 +6,19 @@ import android.app.NativeActivity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.PowerManager
 import android.print.PrintAttributes
 import android.print.PrintManager
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.util.Log
 import android.view.WindowManager
 import android.webkit.WebView
@@ -44,7 +47,7 @@ import kotlin.concurrent.thread
  *
  * Convention: every service method returns `null` on success and a sentence for the
  * user on failure. `thermalHeadroom`, `cacheDirPath`, `deviceFacts` and `lastExitInfo`
- * return their value.
+ * return their value; `keepPictureCopy` answers where the copy went, or why it failed.
  *
  * NativeActivity is not a ComponentActivity, so results come through
  * `startActivityForResult` / `onActivityResult` with request codes mapped to the Rust
@@ -186,6 +189,70 @@ class MainActivity : NativeActivity() {
         val chooser = Intent.createChooser(send, null).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         onUi { startActivity(chooser) }
         null
+    }
+
+    /**
+     * `keepPictureCopy(Ljava/lang/String;Ljava/lang/String;[B)Ljava/lang/String;`: keeps a copy
+     * of an exported picture on the phone, so it stays when the user backs out of the share
+     * sheet. Answers `key=value` lines: `place=` where the copy went, as the user reads it, or
+     * `error=` a sentence for the user.
+     *
+     * Android 10 and later: the shared Pictures/Pleochroma folder through MediaStore. That needs
+     * no permission, the gallery shows the picture, and a name already there gets a number.
+     * Android 9: the app's own Pictures folder, which needs no permission either but goes with
+     * the app when it is uninstalled.
+     */
+    fun keepPictureCopy(name: String, mime: String, bytes: ByteArray): String =
+        try {
+            "place=" + writePictureCopy(safeFileName(name), mime.ifBlank { "image/png" }, bytes)
+        } catch (e: Exception) {
+            Log.w(TAG, "keeping a copy of the picture failed", e)
+            "error=" + describe(e).replace('\n', ' ')
+        }
+
+    /** Writes the copy for [keepPictureCopy]; returns where it went. */
+    private fun writePictureCopy(name: String, mime: String, bytes: ByteArray): String {
+        val folder = "${Environment.DIRECTORY_PICTURES}/$PICTURE_FOLDER"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, folder)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val collection = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val uri = contentResolver.insert(collection, values)
+                ?: throw IOException("Could not keep a copy in $folder.")
+            try {
+                contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                    ?: throw IOException("Could not keep a copy in $folder.")
+                val published = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                contentResolver.update(uri, published, null, null)
+            } catch (e: Exception) {
+                // No half-written entry stays behind in the gallery.
+                runCatching { contentResolver.delete(uri, null, null) }
+                throw e
+            }
+            return folder
+        }
+        val root = getExternalFilesDir(Environment.DIRECTORY_PICTURES)
+            ?: throw IOException("The phone's storage is not available.")
+        val dir = File(root, PICTURE_FOLDER)
+        if (!dir.isDirectory && !dir.mkdirs()) throw IOException("Could not prepare the pictures folder.")
+        File(dir, freeName(dir, name)).writeBytes(bytes)
+        return "Android/data/$packageName/files/$folder"
+    }
+
+    /** [name] in [dir], or `stem (2).ext`, `(3)` and so on when that file exists already. */
+    private fun freeName(dir: File, name: String): String {
+        if (!File(dir, name).exists()) return name
+        val stem = name.substringBeforeLast('.')
+        val extension = name.substringAfterLast('.', "")
+        val dot = if (extension.isEmpty()) "" else ".$extension"
+        return (2..9999).asSequence()
+            .map { "$stem ($it)$dot" }
+            .firstOrNull { !File(dir, it).exists() }
+            ?: name
     }
 
     /**
@@ -854,6 +921,9 @@ class MainActivity : NativeActivity() {
 
         /** The FileProvider authority declared in the manifest. */
         private const val FILE_AUTHORITY = "com.indicatrixsuite.mobile.files"
+
+        /** The folder below Pictures that keeps a copy of every exported picture. */
+        private const val PICTURE_FOLDER = "Pleochroma"
 
         /** Request kind for a save dialog (never sent from Rust). */
         private const val KIND_SAVE = 100

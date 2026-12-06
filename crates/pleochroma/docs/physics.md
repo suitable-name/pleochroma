@@ -74,7 +74,11 @@ a sentence here that the code no longer satisfies is worse than no sentence.
 | Isotropic material | scalar Fresnel, per-channel index | `refraction/reflect_refract.rs` |
 | Biaxial material (entry and all internal events) | scalar Fresnel with a per-mode index | `refraction/reflect_refract.rs`, `refraction/dispatch.rs::apply_partial_fresnel_bounce` |
 | Uniaxial wave normal within `1e-6` (squared cross product) of the optic axis | falls through to the scalar path at `n_o`, where both eigenmodes coincide | `refraction/dispatch.rs::try_dispatch_uniaxial_bounce` |
-| Frosted facet | diffuse BSDF instead of any of the above | `scattering/frosted.rs::apply_frosted_bounce` |
+| Frosted facet | GGX rough-dielectric BSDF (section 3) instead of any of the above | `surface/ground.rs::apply_ground_bounce`, called from `transport/bounce.rs` |
+
+The CPU frosted path is `surface/ground.rs::apply_ground_bounce`.
+`scattering/frosted.rs::apply_frosted_bounce` (the Lambertian bounce) is kept only as the
+reference the GPU checks compare against.
 
 ### 2.2 Reflect versus transmit selection
 
@@ -121,8 +125,8 @@ weighted, and nothing is divided by 0.5:
   `p_o = 0.5` (no uniaxial ordinary eigenmode to weight against) and passes the Stokes
   vector through unprojected.
 - **Frosted entry** is a flat 50/50 draw with no polarisation weighting and no division
-  (`scattering/frosted.rs::apply_frosted_bounce`, `split_rand < 0.5`); the Stokes state is
-  already depolarised there.
+  (`surface/ground.rs::apply_ground_bounce`, the `< 0.5` draw on `BIREFRINGENT_SPLIT_STREAM`);
+  the Stokes state is already depolarised there.
 
 ### 2.4 Internal o <-> e (A <-> B) mode coupling
 
@@ -210,8 +214,13 @@ facet, whose Lambertian bounce was replaced (section 11).
   `alpha_o == alpha_e` there. Path lengths are multiplied by
   `GemMaterial::absorption_path_scale` (1.0 for every built-in). Nothing is re-emitted at
   another wavelength.
+- **Unpolarised body color** (`color/body_color.rs`). The color of an anisotropic stone in
+  unpolarised light is mixed per wavelength from the eigenmode transmittances, before the
+  colorimetric integration (it is not a mix of colors): `(2 T_o + T_e) / 3` for a uniaxial
+  pleochroic stone and `(T_o + T_beta + T_e) / 3` for a biaxial one, so each principal axis of
+  the absorption tensor weighs the same.
 - **Physical chromophore mode (`optics::chromophore`).** Custom materials can specify a physical
-  gem recipe (`ColorRecipe`) combining a host crystal (23 supported hosts) with real mineralogical
+  gem recipe (`ColorRecipe`) combining a host crystal (every host in `data/chromophores.toml`) with real mineralogical
   chromophores (transition metals, intervalence charge-transfer pairs, radiation centres). The CPU
   forward model resolves the recipe into $\le 8$ energy-domain Gaussian bands
   (`BandShape::GaussianEnergy`) per eigenmode (ordinary, extraordinary, and optional beta ray for
@@ -352,13 +361,17 @@ facet, whose Lambertian bounce was replaced (section 11).
 
 ## 4. Next-event estimation and light/BSDF MIS
 
-NEE exists only for an `EnvironmentSource::HdrMap`: the analytic studio rig has no
-importance distribution (`transport/mod.rs` passes `enable_nee = matches!(environment,
-HdrMap)`; `environment/rig.rs::sample_environment_for_nee` returns `None` for `Studio`).
-It fires at two kinds of event:
+NEE exists for an `EnvironmentSource::HdrMap` (the map's importance distribution) and for
+the sun cone of the `DaylightSun` rig (a uniform direction in the sun disc, pdf
+`1 / solid angle`). `transport/mod.rs` passes `environment_supports_nee(environment)`
+(`environment/nee.rs`) as `enable_nee`, and `environment/nee.rs::sample_environment_for_nee`
+returns `None` for every other analytic rig, which has no importance distribution. It fires
+at two kinds of event:
 
-- **Henyey-Greenstein scatter points** (`scattering/hg_nee.rs::nee_contribution_hg_scatter`):
-  a shadow ray to the exit facet, the exit Fresnel transmittance, refraction of the
+- **Henyey-Greenstein scatter points** (`scattering/hg_nee.rs::nee_contribution_hg_scatter`;
+  HDR maps only, because the sun's light sample is an exterior direction that the
+  scatter-point probe cannot reach, so a scattering medium under `DaylightSun` gets no NEE
+  here): a shadow ray to the exit facet, the exit Fresnel transmittance, refraction of the
   sampled direction through that facet, the medium transmittance, then a balance-heuristic
   weight against the phase-function density. The medium transmittance is exactly what a
   phase-sampled continuation in the same direction would pay: for an anisotropic material
@@ -376,9 +389,13 @@ It fires at two kinds of event:
   frosted exit at any crossing. The walk keeps the interior direction through the air
   gaps and bends it once, at the last exit, where the environment is looked up: an
   approximation, exact only when no cavity is in the way.
-- **Frosted exterior events** (`scattering/frosted.rs::nee_contribution_frosted_exterior`):
-  only for the two outcomes that leave the surface into the outward half-space, against a
-  Lambertian `cos / pi` density. No shadow ray is needed for a convex stone: a surface
+- **Frosted exterior events** (`surface/ground.rs::nee_contribution_ground`): only for the two
+  outcomes that leave the surface into the outward half-space (a reflection while outside, a
+  transmission while inside). The light direction is drawn from the environment, the facet's
+  GGX lobe is evaluated at it (`GroundCtx::eval`), and the deposit carries the balance
+  heuristic of the light density against the lobe's density. The Lambertian
+  `scattering/frosted.rs::nee_contribution_frosted_exterior` is kept only as the reference for
+  the GPU checks. No shadow ray is needed for a convex stone: a surface
   point moving outward along its own outward normal cannot re-enter a convex solid. That
   argument fails for a concave stone, whose groove walls face a cavity, so with tools a
   real shadow probe is cast against the whole stone and the sample is deposited only on a
@@ -398,27 +415,27 @@ design (the continuation keeps full weight there).
 
 ### 5.1 Models and presets
 
-`environment/mod.rs::LightingPreset` has more presets than the
-table below lists (the light-tent variants, Incandescent A,
-DaylightSun and Aset are described in 5.2) over six
-`LightingModel`s. The CPU radiance is `environment/rig.rs::direction_lighting`; the WGSL
+`environment/mod.rs::LightingPreset` has presets over six
+`LightingModel`s; the table lists them (each model is described in 5.2). The CPU radiance is `environment/rig.rs::direction_lighting`; the WGSL
 twins live under `renderer/shaders/` (see [gpu.md](gpu.md)).
 
 | Preset | Model | Illuminant | White balance |
 |---|---|---|---|
-| Daylight (default) | Studio | tabulated CIE D65 | identity |
+| Daylight | Studio | tabulated CIE D65 | identity |
 | Incandescent | Studio | Planckian 3200 K | Planckian -> D65 |
+| IlluminantA (Incandescent A) | Studio | Planckian 2856 K | Planckian -> D65 |
 | RingLights | Studio | Planckian 5000 K | Planckian -> D65 |
 | DarkSpotlight | Studio | Planckian 6000 K | Planckian -> D65 |
 | IsoHemisphere | IsoHemisphere | tabulated CIE D65 | identity |
-| LightTent | LightTent | Planckian 5000 K | Planckian -> D65 |
+| LightTent (default) | LightTent | Planckian 5000 K | Planckian -> D65 |
 | DaylightDome | DaylightDome | tabulated CIE D65 | identity |
 | DaylightSun | DaylightSun | tabulated CIE D65 | identity |
 | Aset | Aset | three Gaussian bands | identity |
 | WhiteTray, ShopLights, WindowDaylight | LightTent (variants) | tabulated CIE D65 | identity |
 
 `LightingPreset::params` gives each preset's color temperature and `spot_mult`
-(Incandescent 1.2, RingLights 1.6, DarkSpotlight 2.4, all others 1.0). The D65 curve is
+(Incandescent and IlluminantA 1.2, RingLights 1.6, DarkSpotlight 2.4, WhiteTray 0, all
+others 1.0). The D65 curve is
 the CIE 15:2004 table, not a 6500 K blackbody (`environment/spectral.rs::d65_relative_spectral_power`).
 
 ### 5.2 What each model computes
@@ -444,10 +461,10 @@ rotation sense.
 - **DaylightDome** (`rig.rs::daylight_dome_lighting`): sky only, `0.10 + 0.08 (1 - max(y, 0))`,
   an aureole `0.30 * max(sun_dot, 0)^8`, and `0.04` ground. There is no sun disc.
 - **DaylightSun** (`LightingModel::DaylightSun`): the same sky and aureole plus a
-  hard-edged sun disc of angular diameter 0.27 degrees (`SUN_DISC_COS = 0.9999889`,
+  hard-edged sun disc of angular radius 0.27 degrees (diameter 0.54; `SUN_DISC_COS = 0.9999889`,
   solid angle about `7.0e-5` sr) at radiance `SUN_RADIANCE = 40 000`, D65 spectrum. At the
   default key pitch of 72 degrees the sky irradiance on a horizontal plane is `0.577` and the
-  sun's `2.65`, so the sun is about 82 % of the light (74 % at 30 degrees, 88 % at 90).
+  sun's `2.65`, so the sun is about 82 % of the light (74 % at 30 degrees, 83 % at 90).
   It is sampled analytically: next-event estimation draws a uniform direction in the cone
   (pdf `1 / solid angle`) and combines with the BSDF by the balance heuristic, on CPU and
   GPU alike. NEE acts at frosted exteriors; a polished facet is a delta interface, so it
@@ -634,8 +651,8 @@ scale that maps the preset's illuminant white to D65 at equal luminance
 (`color.rs::compute_illuminant_white_balance`, `apply_von_kries_white_balance`, applied in
 `transport/inner.rs::trace_spectral_ray_inner`). The rule is explicit:
 `LightingPreset::uses_white_balance()` is true only for the presets with a Planckian
-illuminant, so only those four are adapted: Incandescent, RingLights, DarkSpotlight and
-LightTent. The scale is the identity for the presets that sample the tabulated D65 curve
+illuminant, so only those five are adapted: Incandescent, IlluminantA, RingLights,
+DarkSpotlight and LightTent. The scale is the identity for the presets that sample the tabulated D65 curve
 (`uses_d65`: Daylight, IsoHemisphere, DaylightDome, DaylightSun, Aset and the tent variants).
 `HdrMap` skips the transform entirely (the Bradford matrices are not exact
 inverses, so running it at scale one would not be the identity in `f32`).
@@ -661,7 +678,7 @@ chroma on a bright sapphire than Whiten.
 ## 7. The metrics model
 
 `color/metrics/evaluate.rs::evaluate_gem_optical_metrics` does **not** run the path
-tracer and does not describe the rendered image's lighting. It is an analytic fan:
+tracer. It is an analytic fan:
 
 - **One scalar index per line.** Classification uses the d-line index, the fire replay
   uses the F- and C-line indices (`evaluate.rs::build_grid_eval_setup`); each ray is
@@ -687,18 +704,32 @@ tracer and does not describe the rendered image's lighting. It is an analytic fa
   Finish / Play-of-Color" when one is on.
   Birefringence curves do reach the metrics: `Modes::for_material` uses
   `extraordinary_index_at` and the principal-curve indicatrix per line.
-- **No lighting preset input.** The signature takes `light_yaw` / `light_pitch` only, so
-  Studio, IsoHemisphere, LightTent and DaylightDome give identical numbers. "Returned to
-  the observer" is a fixed test: outside a 16-degree head-shadow cone, and within
-  `key_dot > 0.70` (about 46 degrees) or `fill_dot > 0.75` (about 41 degrees) or the ring
-  annulus (`color/metrics/visibility.rs::ray_is_visibly_returned`). The renderer's key
-  lobe is `key_dot^28` (half power at about 12.7 degrees), so the metrics' acceptance
-  cones are several times wider than the lit region.
-- **Sampling disc.** An 18 x 18 grid is kept where `u^2 + v^2 <= 0.70` and the ray origin
-  is scaled by 0.95 (`evaluate.rs::evaluate_gem_optical_metrics`,
-  `classify.rs::classify_aperture_sample`), a disc of radius about 0.80 model units
-  regardless of the design's size: the central ~80% of a unit-radius girdle (about 63% of
-  its area); the crown rim is never sampled. Each cell uses five sub-aperture directions.
+- **Lighting is the environment's** (`color/metrics/lighting.rs::ExitLighting`). The metrics
+  take the scene's `EnvironmentSource`, so a preset change moves the numbers the way it moves
+  the picture. A direction is lit when its radiance exceeds a threshold relative to the
+  ambient level, the median radiance over 96 golden-spiral directions spread evenly over the
+  upper hemisphere (the mean when that median is zero, as for a map that is black over half
+  the hemisphere). The radiance is the tracer's own rig radiance at 550 nm, or an HDR texel's
+  Rec. 709 luminance. The threshold is `SOURCE_OVER_AMBIENT` = 4 times the ambient level for
+  the Studio rigs and for an HDR map whose brightest reference direction exceeds 4 times the
+  ambient level (a pinpoint source on a dim surround), and `UNIFORM_FRACTION_OF_AMBIENT` =
+  0.5 times for every other model (tent, dome, ISO hemisphere) and for an HDR map without
+  such a peak. Aset is scored as IsoHemisphere (`scoring_preset`); exposure and backdrop are
+  ignored. A ray is "returned to the observer" when it leaves outside the head-shadow cone
+  and along a lit direction (`color/metrics/visibility.rs::ray_is_visibly_returned`). The
+  cone is the fixed cosine 0.96 (about 16 degrees) for the Studio rigs and HDR maps and
+  follows the scene's `head_shadow_deg` for the lit models
+  (`visibility.rs::head_shadow_cone_cos`).
+- **Sampling disc.** An 18 x 18 grid is kept where `u^2 + v^2 <= 0.70`
+  (`evaluate.rs::evaluate_gem_optical_metrics`, `classify.rs::classify_aperture_sample`).
+  A cell's ray origin lies `0.95 * half_width / sqrt(0.70)` per unit of `u` or `v` from the
+  view axis, where `half_width` is the stone's measured girdle half-width (the short axis of
+  an elongated outline, 1 for a design that does not measure), so the edge of the disc
+  reaches 95 % of the half-width at any size of design (`color/metrics/fan.rs`); the crown
+  rim beyond it is never sampled. The origins start 2.5 half-widths in front of the stone,
+  or 1.01 times the radius of the sphere around the model origin that holds every vertex when
+  that is larger, so they lie outside the stone at every tilt. Each cell uses five
+  sub-aperture directions.
 - **Fire** is the transmittance- and exit-cosine-weighted F/C exit-direction separation,
   normalised by all incident rays and scaled by `FIRE_DEGREES_TO_DISPLAY_SCALE = 275`
   (a display scale, not a fit); a pair contributes only when both traces leave by the same
@@ -754,7 +785,7 @@ changes no digit.
   figures (per-ray seeds, independent of the thread count); Contrast is the noisiest because every
   spot draws independently.
 - **Concave tiers**: the stone with tools goes through the same intersector, and a ray that leaves
-  through a groove wall is scored as having left (the simplification of the concave section below), so
+  through a groove wall is scored as having left (the simplification of section 12), so
   a groove can add Leak or move a ray into another zone.
 - **Contrast** (`aset.rs::pattern_contrast`) is Pleochroma's own measure. For spot `i` of the
   18 x 18 grid, `b_i` is the Blue weight of its rays over the weight of its rays that hit the stone
@@ -787,12 +818,15 @@ changes no digit.
 
 ## 8. The GPU routing predicate
 
-`GemMaterial::gpu_supported` is `const fn ... { true }`
-(`optics/materials/optics.rs::gpu_supported`): every built-in and every custom material is
-routed to the GPU when a scene is otherwise eligible. It is an API seam kept so a future
-incompatible material can opt out, not a per-scene check that currently discriminates.
-Whether the GPU actually reproduces the CPU is what [gpu.md](gpu.md) and the recorded
-harness run are for.
+`GemMaterial::gpu_supported` is `renderer::buffers::gpu_material_decline(self).is_none()`
+(`optics/materials/optics.rs::gpu_supported`); it is not `const`. A scene whose materials are
+all supported is routed to the GPU when it is otherwise eligible. A material is CPU only when
+one of its band sets has more than `MAX_ABSORPTION_BANDS` (8) bands, or, for a zoned material
+in per-millimeter units, when its zoning has a mesh-shell zone, a scattering haze without
+oriented inclusions, is invalid, or has a zone over 8 bands (`gpu_zoning_decline` names the
+reason). The check reads material data only, so the viewer and the worker agree. Every
+built-in, the three biaxial ones included, is supported. Whether the GPU actually reproduces
+the CPU is what [gpu.md](gpu.md) and the recorded harness run are for.
 
 `renderer::gpu_backend::scene_routes_to_gpu(material, geom, lighting)` is the
 plane-only per-scene predicate: it is false for a stone with tools. `scene_routes_to_gpu_with_tools` also admits a concave stone
@@ -840,7 +874,8 @@ not keep."), both visibly.
 
 The stone shadow omits paper–stone interreflection and birefringent doubling of
 caustics. It treats frosted facets and rounded edges as polished, sharp surfaces;
-scattering bodies are opaque, and zoned materials use their base absorption.
+haze attenuates every interior photon segment by `exp(-sigma_s * L)` (no scattered light
+reaches the paper), and zoned materials use their base absorption.
 A fixed chunk order makes maps bit-identical across thread counts on one machine;
 small ULP differences between operating systems are accepted.
 
@@ -886,8 +921,9 @@ those pixels through unfiltered, so the reflection stays noisier than the direct
 - **Mismatched-direction re-entry** at an exit probe is truncated (energy loss, section 2.6).
 - **Mueller depolarisation** at scatter and frosted events is total.
 - **HDR spectral lift** has no round-trip guarantee for saturated colors (section 5.3).
-- **Metrics** do not model the renderer's lighting, birefringence, absorption or the
-  crown rim (section 7).
+- **Metrics** score light against the environment's own ambient level, but follow
+  unpolarised single-wavelength rays with no scattering and never sample the crown rim
+  (section 7).
 - **Render-physics approximations.** The compensation table divides by the
   directional albedo of the whole ground event and uses the geometric-mean width for an
   anisotropic lobe; the directionality of multiple microfacet scattering is not modelled.
@@ -937,7 +973,9 @@ drifted when nobody meant it to.
 ones. When a re-capture moves a value, the previous value is kept as a comment next to the new one.
 
 *Wavelength-dependent birefringence.* The extraordinary ray of **Sapphire** and **Ruby** (Malitson
-and Dodge 1972; `n_e - n_o` is -0.008074 at 589.3 nm, the stored -0.0081 is kept) and of
+and Dodge 1972; `n_e - n_o` is -0.008074 at 589.3 nm, the stored -0.0081 is kept; the
+ordinary ray's Sellmeier `c` terms are Malitson's published resonance wavelengths squared, to
+full `f32` precision) and of
 **Synthetic Moissanite** (Wang 2013, 6H) has a wavelength curve, as do the principal curves
 (alpha, gamma) of **Alexandrite** (Walling 1980, total 0.007581) and **Chrysoberyl (Yellow)**
 (the same fit, total 0.007567), and **Benitoite**'s per-ray Cauchy fits (ordinary B-G 0.039,
@@ -966,7 +1004,7 @@ A default `cargo test -p pleochroma` does not compile the `gpu`-gated pins; run
 `cargo test -p pleochroma --features gpu` after touching anything under `renderer::gpu`
 (see the README).
 
-## Concave stones: transport shortcuts
+## 12. Concave stones: transport shortcuts
 
 A stone with tools (`StoneGeometry::is_convex() == false`) is traced by the same loop as a
 planar one; every convexity shortcut is gated on that predicate, so a planar design takes
@@ -990,3 +1028,27 @@ the old code and stays bit-identical.
   narrow groove just as it under-samples a narrow facet.
 - **Caches.** `hash_geometry` extends `hash_planes` with the tool bytes only when tools are
   present, so a planar key is unchanged.
+
+## 13. Geometry conventions
+
+Every consumer of facet planes reads the same conventions (`geometry/plane.rs`,
+`geometry/girdle.rs`, `geometry/brep.rs`).
+
+- **Half-space form.** A plane is `n . x + d <= 0` with a unit outward normal `n` and
+  `d < 0`, so the origin is strictly inside (`GpuFacetPlane`, the form the tracer and the GPU
+  read). `GpuFacetPlane::new` normalizes `normal` and keeps `d` as the offset along the unit
+  normal: it does not rescale `d`, and a zero normal gives NaN components.
+  `GpuFacetPlane::to_halfspace_f64` gives the other form, `n . x <= m` with `m = -d`, which
+  `stone_metrics` and the SIMD feasibility scan read.
+- **Tier side.** `geometry/plane.rs::tier_is_crown_side` decides crown or pavilion from the
+  sign of the angle alone: positive is crown, negative is pavilion, and zero is crown (the
+  table) unless it is a sign-negative zero (`-0.0`, the culet). File order is never consulted,
+  and a NaN angle is pavilion (parsers reject non-finite angles).
+- **Girdle plane.** A girdle plane is one with `|n.y| <= GIRDLE_NORMAL_Y_EPSILON`
+  (`geometry/girdle.rs`): a facet standing vertical within that tolerance.
+- **Reconstruction.** `GemPolyhedron::from_planes` is deterministic: identical input gives
+  identical bytes. It checks the plane count first, then each plane in input order, and
+  returns the first error (a non-finite plane, a non-unit normal, a non-negative offset).
+  It then divides every offset by the power of two nearest the largest one, a bit-exact
+  operation, so every tolerance is relative to the stone's size. `untouched_planes` lists the
+  input planes that contribute no facet to the reconstructed hull.

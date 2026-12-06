@@ -143,6 +143,13 @@ mod wavelength_cache;
 /// itself is [`directions_match`], which evaluates it as a squared distance.
 pub const DIRECTION_MATCH_COS_TOL: f32 = 1.0 - 1e-6;
 
+/// Gate on `|k x c|^2` below which a wave normal counts as parallel to the optic axis.
+///
+/// The closed-form uniaxial solves are singular there, so the scalar path at `n_o` takes over
+/// (`physics.md` section 2.1). The WGSL twin is the `uniaxial_nondegenerate` gate in
+/// `shaders/transport_bounce/08a_index_setup.wgsl`, which carries the same value.
+pub(super) const UNIAXIAL_AXIS_GATE_SIN2: f32 = 1e-6;
+
 /// The direction-match tolerance as the squared distance of two unit directions: `2e-6`
 /// (`|a - b|^2 = 2 (1 - cos)`, so the cosine is [`DIRECTION_MATCH_COS_TOL`]).
 ///
@@ -297,6 +304,10 @@ pub(crate) use context::{RayMaterialContext, RayWavelengthCache};
 pub(in crate::optics::raytracer) use dispatch::{
     apply_collect_bounce, apply_partial_fresnel_bounce,
 };
+#[cfg(test)]
+pub(crate) use exit_split::leaf_mis_weight;
+#[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
+pub(crate) use exit_split::{ChannelTransmissionInputs, compute_channel_transmission};
 pub(crate) use geometry::{
     BounceRefractionGeometry, compute_bounce_refraction_geometry, poynting_dir_for_mode,
     theta_c_for_bounce,
@@ -304,6 +315,8 @@ pub(crate) use geometry::{
 pub(in crate::optics::raytracer) use tir::apply_tir_bounce;
 pub(crate) use tir::tir_phase_delta;
 pub(crate) use uniaxial_entry::entry_eigenmode_selection;
+#[cfg(all(feature = "gpu", any(test, feature = "gpu-self-test")))]
+pub(crate) use uniaxial_internal::compute_uniaxial_exit_transmission;
 pub(in crate::optics::raytracer) use wavelength_cache::{
     build_ray_wavelength_cache, build_ray_wavelength_cache_prepared,
     build_ray_wavelength_cache_tabled,

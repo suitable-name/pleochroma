@@ -6,8 +6,9 @@
 //! scintillation, [`pleochroma_editor::metric_deltas::measure_table_up_finished`], concave
 //! tools and frosted facets and girdle included) in its own material and under the
 //! viewport's lighting, right after the session is built, on the solve's worker thread.
-//! The strip can then add the tilt averages over four axes (2 x 724 traced poses) on a worker
-//! thread of their own that the cutter can cancel. They are scored under the tilt standard
+//! The tilt averages over four axes (2 x 724 traced poses) start by themselves as soon as the
+//! strip is shown (`super::host::on_session_built`), on a worker thread of their own that the
+//! cutter can cancel and start again. They are scored under the tilt standard
 //! (`pleochroma_cut_core::optimize::canonical_environment`), as every tilt curve is, not under
 //! the viewport's lighting. The run keeps the four 181-point profiles of
 //! each side; the rows are their mean over the Preferences range "Tilt Average Range" (every
@@ -26,14 +27,15 @@
 //!
 //! "Rate the Pattern" is a second, separate run ([`pattern_run`]): the rock stack of each side
 //! under the grading tray, which gives the three pattern rows, the sentence and the maps. It
-//! never starts by itself, and it ends with the session.
+//! starts by itself beside the tilt run when the strip is shown; its button only starts it again
+//! after a failure. Both runs end with the session.
 
 mod pattern_run;
 mod tilt_run;
 
 use super::session::{CompareSession, CompareSide, resolve_metrics_material, sized_for_design};
 use crate::gui::solid_preview::cut_slider::cut_geometry_no_solve;
-use pattern_run::{PatternOutcome, PatternRunRequest, PatternSide, RatedSide};
+use pattern_run::{PatternOutcome, PatternSide, RatedSide};
 use pleochroma::{
     color::metrics::{
         AsetAreaShares, AxisProfile, FinishedStone, PatternFigures, total_evaluations,
@@ -61,11 +63,13 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use tilt_run::{TiltOutcome, TiltRequest, TiltSide};
-// What `super::host` names: the reports a pattern thread posts and the call that starts one.
-pub(super) use pattern_run::{MAP_SIZE, PatternReport, spawn_pattern};
-// What `super::host` names: the reports a tilt thread posts and the call that starts one.
-pub(super) use tilt_run::{TiltEvent, TiltReport, spawn_tilt};
+use tilt_run::{TiltOutcome, TiltSide};
+// What `super::host` names: a rating's request, the reports a pattern thread posts and the call
+// that starts one.
+pub(super) use pattern_run::{MAP_SIZE, PatternReport, PatternRunRequest, spawn_pattern};
+// What `super::host` names: a tilt run's request, the reports a tilt thread posts and the call
+// that starts one.
+pub(super) use tilt_run::{TiltEvent, TiltReport, TiltRequest, spawn_tilt};
 
 /// The subject of the snapshot dialog's sentence: the design on the bench now, compared
 /// against the snapshot.
@@ -110,7 +114,7 @@ impl Drop for CancelOnDrop {
 /// Where the tilt average of a session stands.
 #[derive(Debug)]
 enum TiltState {
-    /// Not asked for yet, or cancelled.
+    /// Not started yet (the host starts it as soon as the strip is shown), or cancelled.
     NotRun,
     /// Running on its worker thread.
     Running {
@@ -138,7 +142,7 @@ enum TiltState {
 /// Where the pattern rating of a session stands.
 #[derive(Debug)]
 enum PatternState {
-    /// Not asked for yet, or it failed (the strip says so and offers the button again).
+    /// Not started yet: the host starts it as soon as the strip is shown.
     NotRated,
     /// Running on its worker thread.
     Running {
@@ -172,8 +176,11 @@ pub(super) const PATTERN_RATING: i32 = 2;
 /// `CompareModel.pattern_state`: the three rows, the sentence and the pair.
 pub(super) const PATTERN_RATED: i32 = 3;
 
-/// The row's line while neither side has pattern figures.
+/// The row's line while neither side has pattern figures and no rating runs (it failed).
 const PATTERN_MISSING_TEXT: &str = "Pattern (center): neither side has pattern figures";
+
+/// The row's line while the rating runs.
+const PATTERN_RATING_TEXT: &str = "Pattern (center): measuring both stones";
 
 /// The Zones (ASET-style) row of the strip: both sides' shares and the words for the change.
 /// The row is neutral: it carries no better or worse.
@@ -497,7 +504,12 @@ impl SessionMetrics {
                     .unwrap_or(-1);
                 text.pattern_row_count = 3;
             } else {
-                PATTERN_MISSING_TEXT.clone_into(&mut text.pattern_missing);
+                let line = if matches!(self.pattern, PatternState::Running { .. }) {
+                    PATTERN_RATING_TEXT
+                } else {
+                    PATTERN_MISSING_TEXT
+                };
+                line.clone_into(&mut text.pattern_missing);
                 // The "Rate the Pattern" row stands after Contrast, before the tilt rows.
                 let tilt_rows = if tilt.is_some() { 3 } else { 0 };
                 text.pattern_first_row =
@@ -1172,7 +1184,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pattern_rating_never_starts_by_itself_and_offers_one_row() {
+    fn a_measured_session_is_unrated_until_the_host_starts_the_rating() {
         let session = session(round_brilliant(), steeper_crown());
         let metrics = SessionMetrics::measure(&session, lighting());
         let strip = metrics.strip();
@@ -1181,6 +1193,22 @@ mod tests {
         assert_eq!(strip.rows.len(), 6, "no pattern rows before the rating");
         assert_eq!(strip.pattern_missing, PATTERN_MISSING_TEXT);
         assert_eq!(strip.pattern_sentence, "");
+    }
+
+    #[test]
+    fn a_shown_session_begins_the_rating_and_the_tilt_run_at_once() {
+        let session = session(round_brilliant(), steeper_crown());
+        let mut metrics = SessionMetrics::measure(&session, lighting());
+        let pattern = metrics
+            .begin_pattern(&session, false)
+            .expect("the rating starts");
+        let tilt = metrics.begin_tilt(&session).expect("the tilt run starts");
+        assert_ne!(pattern.run, tilt.run, "each run has its own number");
+        let strip = metrics.strip();
+        assert_eq!(strip.pattern_state, PATTERN_RATING);
+        assert_eq!(strip.pattern_missing, PATTERN_RATING_TEXT);
+        assert!(strip.tilt_running && !strip.tilt_available && !strip.tilt_done);
+        assert!(strip.note.is_empty(), "nothing failed: {:?}", strip.note);
     }
 
     #[test]
@@ -1197,6 +1225,7 @@ mod tests {
         let mut metrics = SessionMetrics::measure(&session, lighting());
         let request = metrics.begin_pattern(&session, false).expect("started");
         assert_eq!(metrics.strip().pattern_state, PATTERN_RATING);
+        assert_eq!(metrics.strip().pattern_missing, PATTERN_RATING_TEXT);
         assert!(metrics.begin_pattern(&session, false).is_none());
         assert!(!metrics.pattern_finished(request.run + 1, PatternOutcome::Stopped));
         assert!(metrics.pattern_finished(request.run, PatternOutcome::Stopped));

@@ -102,19 +102,34 @@ New tiers never get a free depth. Every new facet is cut to a corner that the st
 
 **HOW FAR TO LOOK** has three tiles:
 
-- **Quick**: a short run. It tries the most promising move types and does not refine what it finds.
-- **Standard** (the default): most move types, and each promising design is refined a little, as Optimize would.
-- **Thorough**: every move type with more tries and more refinement.
+- **Quick**: a short run. It tries the most promising move types, one move per path, and does not refine what it finds.
+- **Standard** (the default): paths of up to three moves. Each promising design is refined a little, as Optimize would, and the best designs of a step are carried on and tried again.
+- **Thorough**: paths of up to five moves, with more tries and more refinement.
 
-Each tile says how many designs it tries, and under the tiles the estimate reads, for example, "About 240 designs tried, about 2 minutes on this computer." Before this computer has measured a run, the line says "The time is shown once a run has measured this computer." after the count. The time comes from the speed of your last run on this machine, as the Optimize estimate does.
+Each tile says how many designs it tries, and under the tiles the estimate reads, for example, "About 1250 designs tried, about 5 minutes on this computer." Before this computer has measured a run, the line says "The time is shown once a run has measured this computer." after the count. The time comes from the speed of your last run on this machine, as the Optimize estimate does.
 
 **Rate Tilt Over** (Advanced) has two choices: **±30°** (the default) and **±90° (all tilts)**. Paths rates the tilt part of each path over the range you choose. Its hint: "±30° rates the stone as it is worn and looked at. ±90° also counts the views from the side and from below, as Optimize does, and takes longer." The estimate follows the choice. In the Simple interface the row is hidden; when it stands at ±90° the tab says that a hidden option is in use. Paths names the figure it rates "Rated tilt, to ±30°" (or "to ±90°"), and never calls it "Tilt average", which is the figure of your own Tilt Average Range preference (Chapter 17); see "The Detail Page".
 
-The Advanced interface also has a folded run card: the number of paths to show (3 to 10), seeds per move, refine steps and a seed. The same design, settings and seed give the same paths.
+The Advanced interface also has a folded run card: the number of paths to show (3 to 10), seeds per move, refine steps, **Steps** and a seed. **Steps** (1 to 5) is how many moves a path may chain; its tooltip reads "How many moves a path may chain, 1 to 5. Each step builds on the one before." Steps is part of the estimate under the tiles: more steps, longer time. The other numbers of the card are not. The same design, settings and seed give the same paths.
+
+## Paths of Several Steps
+
+A path of Standard or Thorough size may chain several moves, each one built on the design the step before it left. Each step is a design you can cut, and the rules below keep a long chain honest:
+
+- **Every step is scored against your design**, not against the step before. A path is never good only because it improved on its own earlier step.
+- **A dip is allowed on the way.** A step may score lower than the one before while more steps remain, within a small allowance, if a later step makes up for it. A path never ends in a dip below your design.
+- **Every step after the first must add a clear gain.** If it does not, the shorter path is shown instead.
+- **The cut checks of every step hold against your design too**, so a chain cannot drift. A girdle thinned a little at each step, for example, is caught by the step that crosses the limit.
+- **At most two paths start with the same kind of move**, so the gallery does not fill with variations of one idea.
+- **Explore Further still starts a new run** from a path, as deep as its run size says (see below).
+
+The allowance and the size of the clear gain are start values that may change, so this chapter gives no numbers for them.
 
 ## Running and Stopping
 
 Click **Explore Paths**. The run goes through these stages, shown in the run line: "Looking at your design", "Trying moves: 86 of 240", "Refining 7 of 24: Culet facets", "Scoring 5 of 24" (or "Scoring on Render Server: 5 of 24"), "Choosing paths". The totals are the run's own numbers.
+
+A run of several steps puts a prefix before every stage but "Choosing paths": "Step 2 of 3: Trying moves: 86 of 576". The bar starts again for each design and each stage.
 
 - While a run is active, "What May Change" and "How Far to Look" fold to one line each, so the run controls stand right under "What the App Sees".
 - When the gallery is open in the main window, **its header** carries the run line, the bar and **Cancel**, and the inspector shows only the disabled **Explore Paths** button and the line "Exploring. Progress and Cancel are above the cards." When the gallery is closed or popped out, the inspector shows the bar, the stage text and **Cancel** itself.
@@ -134,10 +149,10 @@ Its header has the title **Design Paths** (with the breadcrumb when you explore 
 
 ### A Card
 
-A card has, from the top: the title (the kind of change, for example "Culet facets"), the line **Addresses** (the weakness it is about, for example "viewer's reflection in the center"), two pictures, one sentence, the cutting status, the badges, the figure chips and the actions.
+A card has, from the top: the title (the kind of change, for example "Culet facets"; for a path of several steps the moves joined, for example "Culet facets, then smaller table"), the line **Addresses** (the weakness it is about, for example "viewer's reflection in the center"), two pictures, one sentence, the cutting status, the badges, the figure chips and the actions.
 
 - **The pictures** show the design face-up and tilted 10°, toward the direction in which the path differs most from your design. Hover the tilted picture and it shows your own design at the same pose, labeled "Your design, rocked 10°". A picture that is still a quick drawing carries a small tag, "Tracing…" while this computer draws the traced one, or "Render Server" while the server does. The pictures use your current lighting, taken when the run started, so every card compares fairly. The footer says so: "Pictures use your current light. Figures are rated under the grading tray." If the lighting changes, **Refresh Pictures** draws them again; the figures are not touched.
-- **The sentence** says what changes, the main effect and the largest cost, built from parts, for example: "Adds 10 culet facets at 38.5°: the center now flashes when the stone is rocked; brilliance −1 point." When nothing else changes beyond the noise, it says "nothing else changes much".
+- **The sentence** says what changes, the main effect and the largest cost, built from parts, for example: "Adds 10 culet facets at 38.5°: the center now flashes when the stone is rocked; brilliance −1 point." When nothing else changes beyond the noise, it says "nothing else changes much". For a path of several steps it starts with the steps instead: "3 steps: culet facets, smaller table, deeper pavilion: ...", then the effect and the cost of the whole path.
 - **The cutting status** is a line in words ("Cuts to meet points; the girdle stays level."), with **More** at its right end in the Advanced interface.
 - **Badges**, always from what the checked design really is:
   - **Meet-point**: every tier of the path has a meet point on the stone as cut. The word appears only when this is true.
@@ -146,7 +161,8 @@ A card has, from the top: the title (the kind of change, for example "Culet face
   - **Girdle level** or **Girdle not level**.
   - **Outline changed**: the girdle tiers or their depths differ from your design.
   - **+12 facets**, **−5 facets**, **+1 tier**: the counts against your design.
-  - **Smallest facet 0.4 mm**: when a girdle diameter is set; amber when the smallest facet is close to the polishing limit.
+  - **N steps** (for example **3 steps**): a path of more than one step.
+  - **Smallest facet 0.4 mm**: when a girdle width is set (**Girdle Width (mm)** on the Preform tab); amber when the smallest facet is close to the polishing limit.
 - **Chips**, at most four, each a figure the path was chosen by, with its change against your design: the target figure, table-up brilliance, the rated tilt brilliance ("Rated tilt, to ±30°") and the largest cost. A better change is green, a worse one red, and "same" gray (inside the noise).
 - **The selected card** has the selected-row border; Up and Down in the Paths view's list move the selection and scroll the gallery. **The previewed card** is filled and tagged **In the view**.
 
@@ -156,9 +172,10 @@ Cards are shown by the weakness they address (the most severe first), then by ga
 
 In the Advanced interface **More** opens a page for one path, inside the gallery. The head stays at the top: **‹ All Paths** (back to the grid at the same scroll position), the title, a counter such as "2 of 8", and **‹** and **›** to step to the previous or next path (Up and Down in the Paths view do the same). In a large gallery the head also holds the card's pictures, the sentence, the badges and the actions; in a small one only the title and the actions stay in the head, and the sentence, the badges and the pictures are the first block of the page.
 
-The body has four sections that fold:
+The body has up to five sections that fold. For a path of two or more steps the first is **Steps**; the others are always there.
 
-1. **Figures**: your design, the path and the change for every figure, in groups:
+1. **Steps**: one row per step, with its number, its move, and the chips of what that step changed against the step before (the first step against your design). Every row but the last has **Apply up to Here**; the last row reads "This path". The section's note reads "Each step is a design you can cut. A step may look worse before a later one makes up for it."
+2. **Figures**: your design, the path and the change for every figure, in groups:
    - **Table up**, and **Rocked**, whose line says "Pattern rows are rated table up and rocked under the grading tray."
    - **Window at small tilts**: the windowing at 5°, 10°, 15° and 20° of tilt.
    - **Rated tilt, to ±30°**, with the line "What this run rated the paths on." This is the figure the paths were chosen by.
@@ -166,9 +183,9 @@ The body has four sections that fold:
    - **Stone**: the proportions, the facet and tier counts, the smallest facet and the carat weight when a size is set.
 
    A change inside the noise reads **same** (tooltip: "Within the noise band, about the same."). Percentages change in points, yield in relative percent, facets in counts.
-2. **By region**: center, mid and rim as stacked bars (bright, viewer's reflection, dark): the upper bar is your design, the lower bar the path.
-3. **Rock maps**: a map of the face for your design and one for the path, side by side, with a choice **Static When Rocked | Viewer's Reflection**. A cell is filled where the stone is static when rocked (the same lit or dark state in every pose), or where it shows the viewer's reflection table up. The thin rings mark the center, mid and rim.
-4. **What changes on the sheet**: the tier rows that are new, changed or removed, in cutting order, each with a small tag (**New**, **Changed**, **Removed**) and the meet text it will print on the cutting sheet.
+3. **By region**: center, mid and rim as stacked bars (bright, viewer's reflection, dark): the upper bar is your design, the lower bar the path.
+4. **Rock maps**: a map of the face for your design and one for the path, side by side, with a choice **Static When Rocked | Viewer's Reflection**. A cell is filled where the stone is static when rocked (the same lit or dark state in every pose), or where it shows the viewer's reflection table up. The thin rings mark the center, mid and rim.
+5. **What changes on the sheet**: the tier rows that are new, changed or removed, in cutting order, each with a small tag (**New**, **Changed**, **Removed**) and the meet text it will print on the cutting sheet.
 
 ## Preview, Compare, Apply and Undo
 
@@ -177,6 +194,7 @@ Each card has three buttons:
 - **Preview** shows the path as a ghost in the picture of the Edit view. It is a toggle; one path is previewed at a time, and the button then reads **Previewing**. Where the gallery hides the picture (a narrow or a normal-width window), Preview shows the picture alone under a bar, "Previewing: Culet facets", with **Back to Paths** and **Apply**. Back to Paths returns to the gallery at its scroll position, and the preview stays on: the card is filled and tagged In the view. **Close** ends the preview in every layout, and so does pressing **Previewing**. Leaving the Edit view (to Live Render or another tab) also ends it.
 - **Compare…** opens the Compare window (Chapter 14) with your design and the path. It is view-only there; Apply stays on the card.
 - **Apply** changes the design. The design as it was is kept first as the trial **Before Design Paths**, the path is applied as **one undo step** (the Steps list reads Apply Design Path "Culet facets"), and the new design is kept as the trial **Design Path** (Chapter 18). One **Undo** puts your design back whole. Apply is refused with a note if the design changed since the run; run Paths again.
+- **Apply up to Here** (in the Steps section of the detail page) applies the design after that step instead of the whole path. It is one undo step, with the same trials as Apply, and the Steps list names the chain up to there. The last row is the whole path and uses Apply.
 
 After Apply, treat the design as after any edit: **Solve** again and read the Checks.
 
@@ -191,7 +209,7 @@ The **···** menu of a card holds:
 
 ## What Was Tried
 
-The last item of the gallery says in one line what the run did and why other designs were dropped: "11 move types, 214 designs tried: 31 could not be cut to meet points, 9 too sensitive to cutting error, 166 worse than your design, 8 shown." The parts always add up. A design **too sensitive to cutting error** lost most of its gain when its angles were moved by a few tenths of a degree, so it would not survive a real cut.
+The last item of the gallery says in one line what the run did and why other designs were dropped: "11 move types, 214 designs tried: 31 could not be cut to meet points, 9 too sensitive to cutting error, 4 same as an earlier design, 162 worse than your design, 8 shown." The parts always add up. "Same as an earlier design" appears only above zero, in a run of several steps: a design that an earlier step had already reached is not tried again. A design **too sensitive to cutting error** lost most of its gain when its angles were moved by a few tenths of a degree, so it would not survive a real cut.
 
 In the Advanced interface a fold lists each move type with its count, and the move types that were not tried with the reason ("Girdle facets: not tried, Keep the Outline is on").
 

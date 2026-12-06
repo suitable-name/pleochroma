@@ -98,8 +98,10 @@ pub fn build_solid_mesh_and_measure_with_vertices(
         Err(status) => return (*status, None),
     };
     let rings = arrangement::face_rings(&arr);
-    let measured = measure::measure_from_arrangement(&arr, Some(&rings));
-    let status = mesh::mesh_from_arrangement(&arr, &rings);
+    // One volume sum feeds both the measures and the mesh.
+    let volume = arrangement::volume_from_rings(&arr, &rings);
+    let measured = measure::measure_from_arrangement_with_volume(&arr, volume);
+    let status = mesh::mesh_from_arrangement_with_volume(&arr, &rings, volume);
     (status, measured)
 }
 
@@ -122,6 +124,9 @@ pub fn build_solid_mesh_and_measure_with_vertices(
 /// Returns `None` when a well-conditioned feasible vertex reaches the bounding blank
 /// (the planes enclose no finite stone). Triples that involve a blank-box plane are
 /// never reported.
+///
+/// Every normal must be unit length: the pair prune and the `EPS_FEAS` slack assume it;
+/// normalisation rescales offsets only.
 #[must_use]
 pub fn feasible_plane_triples(
     planes: &[(glam::DVec3, f64)],

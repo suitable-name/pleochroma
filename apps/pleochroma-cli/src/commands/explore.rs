@@ -64,20 +64,28 @@ struct Run<'a> {
     written: Vec<String>,
 }
 
-/// The request `args` asks for: the run size, the seed, the path count and the rating range, under
-/// the grading tray.
+/// The request `args` asks for: the run size and its depth, the seed, the path count and the rating
+/// range, under the grading tray.
 const fn config_for(args: &ExploreArgs) -> ExploreConfig {
-    ExploreConfig::new(args.seed, args.budget.budget())
+    let budget = match args.steps {
+        Some(steps) => args.budget.budget().with_steps(steps),
+        None => args.budget.budget(),
+    };
+    ExploreConfig::new(args.seed, budget)
         .with_max_paths(args.paths)
         .with_tilt_rating_range(args.rate_tilt_deg)
 }
 
+/// What the last progress line said: the step, the stage, the move type (refining only) and whether
+/// the stage was done.
+type LineKey = (usize, ExploreStage, Option<MoveFamily>, bool);
+
 /// The progress lines of a run: one when a stage (or, while refining, a move type) starts and one
-/// when it is done, never one per step.
+/// when it is done, never one per step. A run of several steps prefixes each line with its step.
 #[derive(Debug, Default)]
 struct ProgressLines {
-    /// The stage, the move type (refining only) and whether the stage was done at the last line.
-    last: Option<(ExploreStage, Option<MoveFamily>, bool)>,
+    /// The last line's key.
+    last: Option<LineKey>,
 }
 
 impl ProgressLines {
@@ -88,7 +96,7 @@ impl ProgressLines {
         } else {
             None
         };
-        let key = (step.stage, family, step.done >= step.total);
+        let key = (step.step, step.stage, family, step.done >= step.total);
         if self.last == Some(key) {
             return None;
         }
@@ -109,7 +117,14 @@ impl ProgressLines {
             ExploreStage::Scoring => format!("Scoring {done} of {total}"),
             ExploreStage::Choosing => "Choosing paths".to_string(),
         };
-        Some(format!("explore: {text}"))
+        if step.steps > 1 {
+            Some(format!(
+                "explore: step {}/{}: {text}",
+                step.step, step.steps
+            ))
+        } else {
+            Some(format!("explore: {text}"))
+        }
     }
 }
 

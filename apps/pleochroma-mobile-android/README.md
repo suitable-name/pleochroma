@@ -5,7 +5,7 @@ The phone and tablet app: a touch-first [Slint](https://slint.dev) UI over
 Kotlin `NativeActivity` shim. The same UI also runs in a desktop window for development
 (the desktop preview, below).
 
-**Status.** Version 0.12.3 (versionCode 20), public on
+**Status.** Version 0.12.4 (versionCode 21), public on
 [Google Play](https://play.google.com/store/apps/details?id=com.indicatrixsuite.mobile). Anyone can also build the app and install it on their own
 Android phone or tablet: a debug APK from Android Studio or from `gradlew assembleDebug` plus
 `adb install` (see "Build and run"). The same UI also runs in a desktop window with the
@@ -50,7 +50,7 @@ apps/pleochroma-mobile-android/
   android/                    the Gradle project (Kotlin side, manifest, cargo-ndk task)
 ```
 
-Package and application id: `com.indicatrixsuite.mobile`. versionName 0.12.3, versionCode 20,
+Package and application id: `com.indicatrixsuite.mobile`. versionName 0.12.4, versionCode 21,
 minSdk 28, targetSdk 37, compileSdk 37, ABI `arm64-v8a`.
 
 ## One-time setup (Windows)
@@ -199,13 +199,18 @@ cargo run -p pleochroma-mobile-android --features desktop-preview --bin pleochro
 
 The Kotlin `MainActivity` is the NativeActivity instance, so Rust calls its public methods
 by name over JNI (`src/platform_android/mod.rs`): `openDocuments`, `createDocument`,
-`share`, `printHtml`, `setClipboardText`, `keepScreenOn`, `thermalHeadroom`, `openUrl`,
+`share`, `keepPictureCopy`, `printHtml`, `setClipboardText`, `keepScreenOn`, `thermalHeadroom`, `openUrl`,
 `cacheDirPath`, `systemPowerSave`, `networkMetered` (1 metered, 0 unmetered, -1 unknown),
 `setBackTarget`, and `storeRemoteCredentials` / `loadRemoteCredentials` /
 `forgetRemoteCredentials` (the Keystore-wrapped remote credentials; Forget Server deletes the
 encrypted file and the Keystore key `pleochroma.remote.credentials.v1`). Most return `null` or a
 message for the user; `loadRemoteCredentials` returns the bundle, or lets a Java exception
-escape, which Rust reports as "enroll again".
+escape, which Rust reports as "enroll again". `keepPictureCopy` runs before the share sheet
+opens for an exported picture, so the picture stays when sharing is cancelled: on Android 10
+and later it goes to Pictures/Pleochroma through MediaStore (no permission, shown in the
+gallery, a name already there gets a number), on Android 9 to the app's own Pictures folder
+(`Android/data/<package>/files/Pictures/Pleochroma`, removed with the app). It answers
+`place=` or `error=` lines, and the export sheet names the place.
 Answers to asynchronous requests (pick, save) come back through three `native*` functions
 (`src/platform_android/natives.rs`) tagged with the request id, and Back commits through two
 more (`src/platform_android/back.rs`); files that other apps send

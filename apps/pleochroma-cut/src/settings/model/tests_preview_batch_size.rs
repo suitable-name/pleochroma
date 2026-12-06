@@ -35,7 +35,7 @@ fn the_batch_size_is_limited_to_one_through_thirty_two() {
 }
 
 #[test]
-fn a_gpu_worker_gets_two_dispatchers_until_the_user_sets_a_lane_count() {
+fn a_gpu_worker_gets_one_dispatcher_until_the_user_sets_a_lane_count() {
     let mut settings = AppSettings::default();
     let effective = |settings: &AppSettings, remote_is_gpu: bool| {
         effective_remote_batch_lanes(
@@ -45,10 +45,11 @@ fn a_gpu_worker_gets_two_dispatchers_until_the_user_sets_a_lane_count() {
         )
     };
     assert_eq!(effective(&settings, true), GPU_REMOTE_BATCH_LANES);
+    assert_eq!(GPU_REMOTE_BATCH_LANES, 1);
     assert_eq!(effective(&settings, false), 4);
     settings.set_remote_batch_lanes(4);
     assert!(settings.remote_batch_lanes_user_set);
-    assert_eq!(effective(&settings, true), 4);
+    assert_eq!(effective(&settings, true), 4, "the user's value wins");
     settings.set_remote_batch_lanes(9);
     assert_eq!(effective(&settings, false), 9);
 }

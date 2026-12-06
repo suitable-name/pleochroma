@@ -115,7 +115,8 @@ pub struct VerifiedSolveReport {
     /// Anchor-value moves the search committed (coarse grid and fine steps).
     pub anchor_moves_applied: usize,
     /// Total pipeline runs spent (1 = the plain solve was already accepted or
-    /// the search found nothing to try).
+    /// the search found nothing to try). 0 when the input was refused before any run
+    /// (`TooManyPlanes`, `NonFiniteInput`).
     pub pipeline_runs: usize,
 }
 
@@ -355,8 +356,9 @@ impl VerifiedSearch<'_, '_> {
     }
 
     /// Coarse anchor-calibration grid: per adjustable anchor (ascending), try
-    /// [`ANCHOR_GRID`] multiples of its current value against the fixed level
-    /// state, committing every improvement as it is found.
+    /// [`ANCHOR_GRID`] multiples of the anchor's value when its grid starts (read once;
+    /// an improvement committed mid-grid does not rebase later multiples) against the
+    /// fixed level state, committing every improvement as it is found.
     ///
     /// # Errors
     ///
@@ -564,6 +566,56 @@ mod tests {
             .collect();
         assert!(alternatives.contains(&0));
         assert!(!alternatives.contains(&1));
+    }
+
+    /// The repair search commits a level override when the printed figures are those of the
+    /// forced level: the capped box of the pipeline tests with its 45 degree facet on the
+    /// first-touch level (level 0) instead of the rank-1 one.
+    #[test]
+    fn the_repair_search_commits_a_level_override_that_matches_the_printed_figures() {
+        let anchor = |angle_deg: f64, indices: Vec<f64>, mast: f64| MeetTierInput {
+            angle_deg,
+            indices,
+            constraint: MeetConstraint::ScaleReference(mast),
+            names: vec![],
+            pick: None,
+        };
+        let tiers = vec![
+            anchor(90.0, vec![0.0, 1.0, 2.0, 3.0], 1.0),
+            anchor(0.0, vec![], 0.6),
+            anchor(-0.0, vec![], 0.6),
+            MeetTierInput {
+                angle_deg: 45.0,
+                indices: vec![0.5],
+                constraint: MeetConstraint::MeetExisting,
+                names: vec![],
+                pick: None,
+            },
+        ];
+        let ctx = SolveContext::new(4, &tiers);
+        let control = SolveControl::default();
+        let forced = ctx
+            .run_pipeline(&BTreeMap::from([(3, 0)]), &BTreeMap::new(), &control)
+            .expect("an unused control never cancels");
+        let planes: Vec<(glam::DVec3, f64)> = super::super::tier_instance_normals(4, &tiers)
+            .iter()
+            .zip(&forced.mast)
+            .flat_map(|(normals, &mast)| normals.iter().map(move |&n| (n, mast)))
+            .collect();
+        let metrics = crate::geometry::stone_metrics::measure_solid(&planes)
+            .expect("the forced configuration is a closed solid");
+        let w = metrics.width_axis;
+        let targets = ExternalProportions {
+            vol_w3: Some(metrics.volume / (w * w * w)),
+            lw: Some(metrics.length_axis / w),
+            hw: Some(metrics.total_height / w),
+            ..Default::default()
+        };
+
+        let (solved, report) = solve_meet_points_verified(4, &tiers, &targets, &[]);
+        assert!(report.overrides_applied >= 1, "report: {report:?}");
+        assert!(report.accepted, "report: {report:?}");
+        assert_eq!(solved[3].mast.to_bits(), forced.mast[3].to_bits());
     }
 
     /// The calibrated search must recover a corrupted *estimated* anchor from

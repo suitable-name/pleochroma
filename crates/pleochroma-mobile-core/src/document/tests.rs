@@ -259,7 +259,7 @@ fn raw_form_values_that_are_wrong_name_the_field() {
         "{ratio}"
     );
     let width = NewDesignForm::from_raw(&raw("1.35", "-2")).expect_err("negative");
-    assert!(width.contains("Stone width"), "{width}");
+    assert!(width.contains("Girdle width"), "{width}");
     let shape = RawNewDesignForm {
         shape_index: 9,
         ..raw("1.35", "")

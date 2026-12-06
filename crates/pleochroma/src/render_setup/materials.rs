@@ -23,6 +23,9 @@ use std::cell::Cell;
 /// Returns `None` when `material_name` matches neither table -- deliberately no
 /// `materials[0]` (Diamond) fallback, so a caller cannot silently
 /// trace/export/tilt-sweep an unrecognized or unset name as a different stone.
+///
+/// Exact (ASCII case-insensitive) names only, unlike `GemMaterial::by_name`, which also accepts
+/// surrounding words and aliases: a stored material name must resolve to exactly that entry.
 #[must_use]
 pub fn resolve_material(
     materials: &[GemMaterial],
@@ -121,8 +124,8 @@ pub fn apply_material_overrides(
 }
 
 /// A crystal-axis override the optics can use: `None` for a zero or non-finite vector (no
-/// direction), the vector itself when it is already unit length (so a unit axis stays bit for
-/// bit), otherwise the normalised vector.
+/// direction), the vector itself when its squared length is within 1e-6 of 1 (about 5e-7 in
+/// length), so a unit axis stays bit for bit; otherwise the normalised vector.
 fn usable_axis(axis: Vec3) -> Option<Vec3> {
     let len_sq = axis.length_squared();
     if !len_sq.is_finite() || len_sq <= f32::MIN_POSITIVE {
@@ -307,6 +310,9 @@ thread_local! {
     /// Measuring enumerates every plane triple, while a comparison or sweep sizes many
     /// materials on one design in a row. The width is a pure function of the planes, so
     /// reusing it changes no result. The plane count corroborates the hash.
+    ///
+    /// A 64-bit hash collision with an equal plane count (about 2^-64 per design pair) would
+    /// serve the other design's width and mis-size the absorption.
     static LAST_WIDTH: Cell<Option<(u64, usize, Option<f64>)>> = const { Cell::new(None) };
 }
 

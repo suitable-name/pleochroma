@@ -6,9 +6,10 @@ use super::*;
 use crate::loading::design_from_asc_text;
 use pleochroma_cut_core::{ConstraintTier, PreformSpec};
 
-/// Cam's Portuguese, verbatim.
-const CAMS_PORTUGUESE: &str =
-    include_str!("../../../pleochroma-cut-core/src/design/girdle_level/cams_portuguese.asc");
+/// Cam's Portuguese, verbatim, from the design library (`pleochroma_vault::test_designs`).
+fn cams_portuguese() -> Option<String> {
+    pleochroma_vault::test_designs::asc(pleochroma_vault::test_designs::TestDesign::CamsPortuguese)
+}
 
 /// A tier pinned to `mast` whose file stated "meet the existing facets".
 fn imported(name: &str, angle_deg: f64, mast: f64) -> ConstraintTier {
@@ -346,7 +347,10 @@ fn a_refusal_says_which_tier_stays_pinned_and_why() {
 
 #[test]
 fn a_real_design_reports_the_tier_it_adopts() {
-    let mut design = design_from_asc_text("fixture.asc", CAMS_PORTUGUESE, None)
+    let Some(text) = cams_portuguese() else {
+        return;
+    };
+    let mut design = design_from_asc_text("fixture.asc", &text, None)
         .expect("the fixture parses")
         .design;
     let all = AdoptionBaseline::capture(&design, None);

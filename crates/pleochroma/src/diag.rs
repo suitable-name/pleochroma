@@ -645,4 +645,113 @@ mod tests {
         assert!(!StepKind::Compile.is_cache());
         assert_eq!(Engine::RayTraced.index(), 1);
     }
+
+    #[test]
+    fn every_step_kind_has_a_phrase_for_every_engine_choice() {
+        // (kind, phrase with no engine, phrase for Path-Traced, phrase for Ray-Traced)
+        let table: [(StepKind, &str, &str, &str); 10] = [
+            (
+                StepKind::AdapterRequest,
+                "looking for the graphics card",
+                "looking for the graphics card",
+                "looking for the graphics card",
+            ),
+            (
+                StepKind::DeviceRequest,
+                "starting the graphics card",
+                "starting the graphics card",
+                "starting the graphics card",
+            ),
+            (
+                StepKind::CacheLoad,
+                "loading saved shaders",
+                "loading saved shaders",
+                "loading saved shaders",
+            ),
+            (
+                StepKind::CacheCreate,
+                "preparing the shader cache",
+                "preparing the shader cache",
+                "preparing the shader cache",
+            ),
+            (
+                StepKind::CacheSave,
+                "saving shaders",
+                "saving shaders",
+                "saving shaders",
+            ),
+            (
+                StepKind::Compile,
+                "building shaders",
+                "building the Path-Traced shaders",
+                "building the Ray-Traced shader",
+            ),
+            (
+                StepKind::FirstDispatch,
+                "starting the first trace",
+                "starting the first Path-Traced trace",
+                "starting the first Ray-Traced trace",
+            ),
+            (
+                StepKind::FirstReadback,
+                "reading back the first result",
+                "reading back the first Path-Traced result",
+                "reading back the first Ray-Traced result",
+            ),
+            (
+                StepKind::ProbeStage,
+                "running the graphics card probe",
+                "running the graphics card probe",
+                "running the graphics card probe",
+            ),
+            (
+                StepKind::DebugCrash,
+                "a forced test crash",
+                "a forced test crash",
+                "a forced test crash",
+            ),
+        ];
+        for (kind, none, path, ray) in table {
+            assert_eq!(kind.phrase(None), none, "{kind:?} with no engine");
+            assert_eq!(
+                kind.phrase(Some(Engine::PathTraced)),
+                path,
+                "{kind:?} Path-Traced"
+            );
+            assert_eq!(
+                kind.phrase(Some(Engine::RayTraced)),
+                ray,
+                "{kind:?} Ray-Traced"
+            );
+        }
+    }
+
+    #[test]
+    fn the_process_clock_never_runs_backwards() {
+        let first = super::process_ms();
+        let second = super::process_ms();
+        assert!(second >= first, "{second} after {first}");
+    }
+
+    #[test]
+    fn the_global_progress_follows_set_and_clear_for_its_engine() {
+        // A cell of its own: the process-wide one is also written by GPU tests running in
+        // parallel, and `set_prepare` / `clear_prepare` only forward to the cell.
+        let cell = super::PrepareCell::new();
+        cell.set(Engine::PathTraced, PrepareStep::BuildingShaders, 2, 9, 40);
+        let progress = cell.get();
+        assert_eq!(progress.engine, Engine::PathTraced);
+        assert_eq!(progress.step, PrepareStep::BuildingShaders);
+        assert_eq!((progress.done, progress.total), (2, 9));
+        assert_eq!(progress.start_ms, 40);
+        // The same engine and step keep their start; another engine's clear leaves it alone.
+        cell.set(Engine::PathTraced, PrepareStep::BuildingShaders, 3, 9, 90);
+        assert_eq!(cell.get().start_ms, 40);
+        cell.clear(Engine::RayTraced);
+        assert_eq!(cell.get().step, PrepareStep::BuildingShaders);
+        cell.clear(Engine::PathTraced);
+        let idle = cell.get();
+        assert_eq!(idle.step, PrepareStep::Idle);
+        assert_eq!((idle.done, idle.total), (0, 0));
+    }
 }

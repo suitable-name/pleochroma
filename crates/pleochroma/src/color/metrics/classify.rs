@@ -144,7 +144,7 @@ pub(super) fn classify_ray_pair(
     observer: Vec3,
 ) -> Option<[RayClassification; 2]> {
     let Ok(entry) = entry_ray(ctx, ray, &mut None)? else {
-        return None;
+        return Some([RayClassification::Invalid, RayClassification::Invalid]);
     };
     Some(Mode::BOTH.map(|mode| classify_entry(ctx, entry, observer, None, Some(mode))))
 }
@@ -182,9 +182,7 @@ fn entry_ray(
         d.entry_facet = Some(hit_rec.facet_idx);
     }
     let hit_point_entry = ray.origin + hit_rec.t * ray.dir;
-    if detail.is_some()
-        && (!hit_rec.t.is_finite() || !hit_point_entry.is_finite() || !hit_rec.normal.is_finite())
-    {
+    if !hit_rec.t.is_finite() || !hit_point_entry.is_finite() || !hit_rec.normal.is_finite() {
         if let Some(d) = detail.as_deref_mut() {
             d.reason = super::image_types::ExtinctionReason::Invalid;
         }

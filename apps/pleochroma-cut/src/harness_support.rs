@@ -114,6 +114,8 @@ pub(crate) fn viewport_rendering_disabled() -> bool {
 /// Whether a render job waits after its first progress (see [`hold_render_jobs`]).
 static RENDER_JOBS_HELD: AtomicBool = AtomicBool::new(false);
 
+/// Holds a rendering job after its first progress (`true`), or lets it go on (`false`).
+///
 /// With `true`, a render job that is rendering stops after its first progress and waits
 /// between two sample batches, still Running, until it is paused, cancelled or the app closes,
 /// or until this is called with `false`.

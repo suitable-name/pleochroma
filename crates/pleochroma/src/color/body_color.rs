@@ -127,7 +127,8 @@ pub fn body_color(alpha_per_mm: impl Fn(f64) -> f64, path_mm: f64, ill: Illumina
 
 /// Beer-Lambert transmittance of absorption `alpha_per_mm` over `path_mm`. A zero path
 /// transmits everything whatever the coefficient (an infinite one included), and a NaN
-/// coefficient counts as none.
+/// coefficient counts as none. A NaN or infinite-NaN product (a NaN path, or 0 times infinity)
+/// yields a NaN transmittance, which `integrate_weighted` counts as opaque.
 fn transmittance(alpha_per_mm: f64, path_mm: f64) -> f64 {
     if path_mm == 0.0 {
         1.0
@@ -166,8 +167,16 @@ pub fn body_colors(tensor: &AbsorptionTensor, path_mm: f64, ill: Illuminant) -> 
             })
             .collect()
     };
+    // An isotropic tensor whose two band sets are equal gives bit-identical o and e colors:
+    // the e spectrum is not evaluated and the e color is the o color.
+    let same_modes =
+        tensor.beta_ray.is_none() && !tensor.is_pleochroic && tensor.e_ray == tensor.o_ray;
     let alpha_o = bands_alpha(&tensor.o_ray);
-    let alpha_e = bands_alpha(&tensor.e_ray);
+    let alpha_e = if same_modes {
+        Vec::new()
+    } else {
+        bands_alpha(&tensor.e_ray)
+    };
     let weights = illuminant_weights(|lambda| ill.spectral_power(lambda));
     let adaptation = display_adaptation(ill);
     let single = |alpha: &[f64]| {
@@ -179,13 +188,14 @@ pub fn body_colors(tensor: &AbsorptionTensor, path_mm: f64, ill: Illuminant) -> 
     };
 
     let o_col = single(&alpha_o);
-    let e_col = single(&alpha_e);
+    let e_col = if same_modes { o_col } else { single(&alpha_e) };
 
     let (beta_col, unpol_col) = if let Some(ref beta_bands) = tensor.beta_ray {
         let alpha_beta = bands_alpha(beta_bands);
         let b_col = single(&alpha_beta);
 
-        // Biaxial unpolarised: mean of the three eigenmode transmittances.
+        // Biaxial unpolarised: mean of the three eigenmode transmittances. The mixing rule is
+        // explained in docs/physics.md (section 3).
         let unpol = integrate_weighted(
             &weights,
             |i, _| {
@@ -198,7 +208,8 @@ pub fn body_colors(tensor: &AbsorptionTensor, path_mm: f64, ill: Illuminant) -> 
         );
         (Some(b_col), unpol)
     } else if tensor.is_pleochroic {
-        // Uniaxial dichroic: (2*T_o + T_e) / 3
+        // Uniaxial dichroic: (2*T_o + T_e) / 3. The mixing rule is explained in
+        // docs/physics.md (section 3).
         let unpol = integrate_weighted(
             &weights,
             |i, _| {
@@ -319,7 +330,11 @@ fn integrate_weighted(
     }
 
     let [white_x, white_y, white_z] = weights.white;
-    let norm_y = if white_y > 1e-12 { white_y } else { 1.0 };
+    // An illuminant with no luminance (all zero, negative or NaN) has no white to normalise by.
+    if white_y.is_nan() || white_y <= 1e-12 {
+        return unlit_body_color();
+    }
+    let norm_y = white_y;
     let xyz = [sum_x / norm_y, sum_y / norm_y, sum_z / norm_y];
     let white_xyz = [white_x / norm_y, 1.0, white_z / norm_y];
 
@@ -399,6 +414,10 @@ pub fn xyz_to_lab(xyz: [f64; 3], white: [f64; 3]) -> [f64; 3] {
 }
 
 /// Converts sRGB [0..1] to CIE L*a*b* under D65 illuminant.
+///
+/// The decode is the IEC 61966-2-1 sRGB transfer function (the same as `TransferFunction::Srgb`
+/// in `color/space.rs`), the matrix is Lindbloom's sRGB-to-XYZ (D65) matrix, and the white is
+/// D65 (0.95047, 1, 1.08883).
 #[must_use]
 pub fn srgb_to_lab(srgb: [f64; 3]) -> [f64; 3] {
     fn srgb_to_linear(c: f64) -> f64 {
@@ -832,6 +851,34 @@ mod tests {
         let clear = body_color(|_| 0.0, 5.0, Illuminant::D65);
         assert_eq!(colour_bits(&colors.o_ray), colour_bits(&clear));
         assert_eq!(colour_bits(&colors.unpolarised), colour_bits(&clear));
+    }
+
+    #[test]
+    fn an_illuminant_without_luminance_gives_the_unlit_swatch() {
+        let col = body_color_from_spectra(|_| 1.0, |_| 0.0, None);
+        assert_eq!(col, unlit_body_color());
+    }
+
+    #[test]
+    fn a_nan_path_is_opaque_black_with_a_finite_lab() {
+        let col = body_color(|_| 0.1, f64::NAN, Illuminant::D65);
+        assert_eq!(col.srgb, [0, 0, 0]);
+        assert!(col.xyz.iter().chain(&col.lab).all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn a_narrow_green_transmittance_is_out_of_the_srgb_gamut() {
+        let col = body_color_transmittance(
+            |l| {
+                if (515.0..=525.0).contains(&l) {
+                    1.0
+                } else {
+                    0.0
+                }
+            },
+            Illuminant::D65,
+        );
+        assert!(col.out_of_gamut, "{col:?}");
     }
 
     #[test]

@@ -89,13 +89,13 @@ impl GemMaterial {
     pub(super) fn built_in_materials_garnets_pyrope_through_spessartine() -> Vec<Self> {
         vec![
             // Pyrope (Mg3Al2(SiO4)3): n_d=1.714, B-G 0.022 -> Delta n(F-C) = 0.01274,
-            // A=1.714-0.006668/0.5893^2=1.694804, B=0.006668. Abbe V_d ~ 56.05.
+            // A=1.714-0.006668/0.5893^2=1.694799, B=0.006668. Abbe V_d ~ 56.05.
             Self {
                 name: "Pyrope Garnet".to_string(),
                 crystal_system: CrystalSystem::Cubic,
                 optical_character: OpticalCharacter::Isotropic,
                 dispersion: DispersionModel::Cauchy {
-                    a: 1.694_804,
+                    a: 1.694_799,
                     b: 0.006_668,
                     c: 0.0,
                 },
@@ -123,13 +123,13 @@ impl GemMaterial {
                 biaxial_principal_dispersion: None,
             },
             // Almandine (Fe3Al2(SiO4)3): n_d=1.790, B-G 0.024 -> Delta n(F-C) =
-            // 0.01390, A=1.790-0.007274/0.5893^2=1.769057, B=0.007274. Abbe V_d~56.86.
+            // 0.01390, A=1.790-0.007274/0.5893^2=1.769054, B=0.007274. Abbe V_d~56.86.
             Self {
                 name: "Almandine Garnet".to_string(),
                 crystal_system: CrystalSystem::Cubic,
                 optical_character: OpticalCharacter::Isotropic,
                 dispersion: DispersionModel::Cauchy {
-                    a: 1.769_057,
+                    a: 1.769_054,
                     b: 0.007_274,
                     c: 0.0,
                 },
@@ -153,13 +153,13 @@ impl GemMaterial {
                 biaxial_principal_dispersion: None,
             },
             // Spessartine (Mn3Al2(SiO4)3): n_d=1.800, B-G 0.027 -> Delta n(F-C) =
-            // 0.01563, A=1.800-0.008182/0.5893^2=1.776445, B=0.008182. Abbe V_d~51.19.
+            // 0.01563, A=1.800-0.008182/0.5893^2=1.776439, B=0.008182. Abbe V_d~51.19.
             Self {
                 name: "Spessartine Garnet".to_string(),
                 crystal_system: CrystalSystem::Cubic,
                 optical_character: OpticalCharacter::Isotropic,
                 dispersion: DispersionModel::Cauchy {
-                    a: 1.776_445,
+                    a: 1.776_439,
                     b: 0.008_182,
                     c: 0.0,
                 },

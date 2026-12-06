@@ -72,6 +72,33 @@ mod tests {
         assert!((f.a2 - r * frame.a2).length() < 1e-6);
     }
 
+    /// A set with a family and a Bragg structure: the family direction, the lamella normal and
+    /// the lattice map all turn with a 30 degree turn about X.
+    #[test]
+    fn the_bragg_structure_turns_with_the_set() {
+        use super::super::bragg::BraggStructure;
+        let normal = Vec3::new(0.0, 0.6, 0.8);
+        let structure = BraggStructure::new(7, 0.2, (440.0, 680.0), 0.05, 0.8, 0.6, 0.03, normal);
+        let set = CrystalFrame::new(Vec3::Y, None)
+            .resolve(&families()[..1])
+            .with_structure(structure);
+        let r = Mat3::from_rotation_x(30.0_f32.to_radians());
+        let turned = set.rotated(r);
+        assert!((turned.families()[0].dir - r * Vec3::Y).length() < 1e-6);
+        let before = set.structure().expect("the structure is kept");
+        let after = turned.structure().expect("the structure is kept");
+        assert!((after.normal - r * normal).length() < 1e-6);
+        let expected = before.lattice_from_world * r.transpose();
+        for (got, want) in after
+            .lattice_from_world
+            .to_cols_array()
+            .iter()
+            .zip(expected.to_cols_array())
+        {
+            assert!((got - want).abs() < 1e-6);
+        }
+    }
+
     /// Rotating by the identity changes nothing.
     #[test]
     fn the_identity_rotation_keeps_the_set() {

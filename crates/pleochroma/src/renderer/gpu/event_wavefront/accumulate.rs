@@ -31,7 +31,10 @@ use crate::{
                 kernels::{EwKernel, needed_kernels_with_surface},
                 pipelines::EwPipelines,
             },
-            frame::{classify_material, environment_params, material_class, tables_supported_by},
+            frame::{
+                SceneBufferInputs, classify_material, environment_params, material_class,
+                tables_supported_by,
+            },
         },
     },
 };
@@ -143,7 +146,7 @@ fn commit_pass(accum: &mut [Vec3], chunks: &[PassChunk]) {
 }
 
 /// What the timing estimate of a renderer is valid for: another design, resolution, material
-/// class, scattering switch, bounce count or kernel list changes the cost of a ray tuple.
+/// class, scattering switch, bounce count or kernel set changes the cost of a ray tuple.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct SceneKey {
     width: u32,
@@ -152,7 +155,8 @@ struct SceneKey {
     material_class: u32,
     scatters: bool,
     max_bounces: u32,
-    kernel_count: usize,
+    /// One bit per [`EwKernel`] variant of the kernel list.
+    kernel_mask: u32,
 }
 
 /// Sizing for the next chunk from EMA timing and budget constraints.
@@ -360,6 +364,13 @@ impl EventWavefrontRenderer {
         let mut renderer = Self::new(ctx);
         renderer.validate_raw_samples = true;
         renderer
+    }
+
+    /// Makes every later frame dispatch over each ray slot instead of by the flag record, as an
+    /// adapter without indirect dispatch does (tests only).
+    #[cfg(test)]
+    pub(super) const fn force_direct_dispatch(&mut self) {
+        self.pipelines.force_direct_dispatch();
     }
 
     /// Sets the surface finish of every later frame (see
@@ -606,9 +617,12 @@ impl EventWavefrontRenderer {
     /// # Errors
     ///
     /// See [`Self::accumulate_via_class`].
-    #[allow(
-        clippy::future_not_send,
-        reason = "wgpu web backend buffer mapping futures are !Send; wasm32 is single-threaded"
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(
+            clippy::future_not_send,
+            reason = "wgpu web backend buffer mapping futures are !Send; wasm32 is single-threaded"
+        )
     )]
     pub async fn accumulate(
         &mut self,
@@ -634,9 +648,12 @@ impl EventWavefrontRenderer {
     ///
     /// [`EwError::TooManyTools`] beyond `GPU_MAX_TOOL_PRIMITIVES` tools (route first with the
     /// same limit); otherwise see [`Self::accumulate_via_class`].
-    #[allow(
-        clippy::future_not_send,
-        reason = "wgpu web backend buffer mapping futures are !Send; wasm32 is single-threaded"
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(
+            clippy::future_not_send,
+            reason = "wgpu web backend buffer mapping futures are !Send; wasm32 is single-threaded"
+        )
     )]
     pub async fn accumulate_with_tools(
         &mut self,
@@ -661,9 +678,12 @@ impl EventWavefrontRenderer {
     /// [`EwError::UnsupportedMaterial`] if the material has no GPU support,
     /// [`EwError::KernelCompile`] if the driver cannot build one of the kernels, or any GPU,
     /// readback or device-loss error raised while running a chunk.
-    #[allow(
-        clippy::future_not_send,
-        reason = "wgpu web backend buffer mapping futures are !Send; wasm32 is single-threaded"
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(
+            clippy::future_not_send,
+            reason = "wgpu web backend buffer mapping futures are !Send; wasm32 is single-threaded"
+        )
     )]
     pub async fn accumulate_via_class(
         &mut self,
@@ -683,9 +703,12 @@ impl EventWavefrontRenderer {
     ///
     /// As [`Self::accumulate_via_class`], and [`EwError::TooManyTools`] beyond
     /// `GPU_MAX_TOOL_PRIMITIVES` tools.
-    #[allow(
-        clippy::future_not_send,
-        reason = "wgpu web backend buffer mapping futures are !Send; wasm32 is single-threaded"
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(
+            clippy::future_not_send,
+            reason = "wgpu web backend buffer mapping futures are !Send; wasm32 is single-threaded"
+        )
     )]
     pub async fn accumulate_via_class_with_tools(
         &mut self,
@@ -728,7 +751,7 @@ impl EventWavefrontRenderer {
         let packed = pack_planes_and_tools(scene.planes, tools);
         let kernels =
             needed_kernels_with_surface(material_class, scene, self.surface.needs_ground_arm());
-        self.reset_timing_for(scene, &packed, material_class, kernels.len());
+        self.reset_timing_for(scene, &packed, material_class, &kernels);
 
         // A failed context must be replaced, never revived by clearing its error.
         self.check_uncaptured_error()?;
@@ -766,15 +789,18 @@ impl EventWavefrontRenderer {
 
     /// Drops the timing estimate when the scene is not the one it was measured on. The estimate
     /// is a per-scene cost; a different design, resolution, material class, scattering switch,
-    /// bounce count or kernel list (`kernel_count`) makes the old one size the first chunk
+    /// bounce count or kernel set (`kernel_mask`) makes the old one size the first chunk
     /// wrongly.
     fn reset_timing_for(
         &mut self,
         scene: &FrameScene<'_>,
         packed: &[GpuFacetPlane],
         material_class: u32,
-        kernel_count: usize,
+        kernels: &[EwKernel],
     ) {
+        let kernel_mask = kernels
+            .iter()
+            .fold(0u32, |mask, kernel| mask | 1u32 << (*kernel as u32));
         let key = SceneKey {
             width: scene.width,
             height: scene.height,
@@ -782,7 +808,7 @@ impl EventWavefrontRenderer {
             material_class,
             scatters: scene.material.scatters(),
             max_bounces: scene.max_bounces,
-            kernel_count,
+            kernel_mask,
         };
         if self.last_scene_key != Some(key) {
             self.ns_per_tuple_ema = None;
@@ -793,7 +819,12 @@ impl EventWavefrontRenderer {
     /// Records a chunk that ran `elapsed_ns` without finishing: its wall time stands in for its
     /// cost per ray tuple, so the next call sizes its first chunk to finish in time instead of
     /// repeating the one that did not.
-    fn note_chunk_failure(&mut self, error: &EwError, elapsed_ns: f64, chunk_rays: usize) {
+    pub(super) fn note_chunk_failure(
+        &mut self,
+        error: &EwError,
+        elapsed_ns: f64,
+        chunk_rays: usize,
+    ) {
         if matches!(error, EwError::ChunkTimeout) {
             self.ns_per_tuple_ema =
                 clock::timeout_ema(self.ns_per_tuple_ema, elapsed_ns, chunk_rays);
@@ -836,11 +867,13 @@ impl EventWavefrontRenderer {
             sb.update(
                 &self.ctx.device,
                 &self.ctx.queue,
-                &camera_params,
-                &material_params,
-                packed,
-                &facet_finishes,
-                scene.environment,
+                &SceneBufferInputs {
+                    camera_params: &camera_params,
+                    material: &material_params,
+                    planes: packed,
+                    facet_finishes: &facet_finishes,
+                    environment: scene.environment,
+                },
             )?;
         } else {
             self.scene_buffers = Some(SceneBuffers::new(
@@ -874,9 +907,12 @@ impl EventWavefrontRenderer {
         }
     }
 
-    #[allow(
-        clippy::future_not_send,
-        reason = "wgpu web backend buffer mapping futures are !Send; wasm32 is single-threaded"
+    #[cfg_attr(
+        target_arch = "wasm32",
+        expect(
+            clippy::future_not_send,
+            reason = "wgpu web backend buffer mapping futures are !Send; wasm32 is single-threaded"
+        )
     )]
     #[expect(
         clippy::too_many_arguments,

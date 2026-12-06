@@ -91,14 +91,14 @@ fn brep_standard_round_brilliant_reconstructs_valid_closed_solid() {
     let hull = GemPolyhedron::from_planes(planes)
         .expect("standard_round_brilliant()'s planes must reconstruct into a valid solid");
 
-    let (v, e, f) = assert_euler_formula(&hull);
+    let (vertices, edges, facets) = assert_euler_formula(&hull);
     assert_eq!(
-        f, plane_count,
+        facets, plane_count,
         "every one of the {plane_count} SRB planes should surface as its own facet"
     );
     assert!(
-        v > 0 && e > 0,
-        "expected a non-trivial mesh, got V={v} E={e}"
+        vertices > 0 && edges > 0,
+        "expected a non-trivial mesh, got V={vertices} E={edges}"
     );
 
     assert!(
@@ -119,6 +119,28 @@ fn brep_standard_round_brilliant_reconstructs_valid_closed_solid() {
         "SRB's girdle outline should trace a many-sided polygon, got only {} points",
         girdle.len()
     );
+
+    // Every outline point lies between the girdle's inscribed radius (1) and its
+    // circumradius (1 / cos(PI/16)), and the loop is convex and counter-clockwise.
+    let outer = 1.0 / (std::f32::consts::PI / 16.0).cos();
+    for p in &girdle {
+        let radius = p.x.hypot(p.z);
+        assert!(
+            (1.0 - 1e-5..=outer + 1e-5).contains(&radius),
+            "outline point {p:?} has xz radius {radius}, outside [1, {outer}]"
+        );
+    }
+    let count = girdle.len();
+    for (i, &first) in girdle.iter().enumerate() {
+        let (second, third) = (girdle[(i + 1) % count], girdle[(i + 2) % count]);
+        let forward = (second.x - first.x) * (third.z - second.z);
+        let cross = (second.z - first.z).mul_add(-(third.x - second.x), forward);
+        assert!(
+            cross > 0.0,
+            "girdle outline must be convex and counter-clockwise; turn at point {} is {cross}",
+            (i + 1) % count
+        );
+    }
 }
 
 #[test]

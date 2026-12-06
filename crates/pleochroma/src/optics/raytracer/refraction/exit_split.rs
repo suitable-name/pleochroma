@@ -11,7 +11,7 @@ use crate::optics::{
     raytracer::{
         NUM_CHANNELS,
         camera::Ray,
-        environment::{sample_environment_channel_at, sample_environment_channels_at},
+        environment::{sample_environment_channel_at, sample_environment_channels_at_with_bases},
         intersect_stone::intersect_stone_soa,
     },
     tables::{OpticsTableSet, fresnel_amplitudes},
@@ -51,15 +51,18 @@ pub fn exit_split_truncated_energy_take() -> f64 {
 ///
 /// That function returns the transmitted Stokes state and channel k's unpolarized reflectance
 /// `r_unpol_k`, whose factor the split branch applies to `path_pdf[k]`.
-pub(super) struct ChannelTransmissionInputs {
-    pub(super) n1k: f32,
-    pub(super) n2k: f32,
-    pub(super) cos_i: f32,
-    pub(super) cos_t_k: f32,
-    pub(super) r_unpol: f32,
-    pub(super) entering_anisotropic: bool,
-    pub(super) entry_mode_azimuth2: Option<(f32, f32)>,
-    pub(super) incident_stokes_k: StokesVector,
+///
+/// Declared `pub` in this private module and re-exported `pub(crate)` by `refraction`, so the GPU
+/// transport check can build one (`clippy::redundant_pub_crate` flags a `pub(crate)` item here).
+pub struct ChannelTransmissionInputs {
+    pub n1k: f32,
+    pub n2k: f32,
+    pub cos_i: f32,
+    pub cos_t_k: f32,
+    pub r_unpol: f32,
+    pub entering_anisotropic: bool,
+    pub entry_mode_azimuth2: Option<(f32, f32)>,
+    pub incident_stokes_k: StokesVector,
 }
 
 /// The unpolarized reflectance `0.5 (r_s^2 + r_p^2)` of one channel, clamped to the shared PDF
@@ -89,7 +92,11 @@ pub(super) fn channel_unpol_reflectance(
     clippy::similar_names,
     reason = "the s/p polarisation pair t_s_k/t_p_k is the established Fresnel naming"
 )]
-pub(super) fn compute_channel_transmission(
+/// Channel k's transmitted Stokes state at a refract or exit interface and its unpolarized
+/// reflectance `r_unpol_k`.
+///
+/// Re-exported `pub(crate)` by `refraction`: the GPU transport check calls this real function.
+pub fn compute_channel_transmission(
     inputs: &ChannelTransmissionInputs,
     tables: Option<&OpticsTableSet>,
 ) -> (StokesVector, f32) {
@@ -208,7 +215,11 @@ pub(super) fn transmitting_techniques(sin2_t_ch: &[f32; NUM_CHANNELS]) -> u8 {
 /// chain without sampled branches every density is one and the weight is `N / #family`; summed
 /// over the heroes of the family it is exactly one, which makes the estimator unbiased. Zero when
 /// the hero is not in the family (the channel left the hero's path, and its radiance is zero).
-pub(super) fn leaf_mis_weight(
+///
+/// Returns 0.0 (the leaf is dropped) when the family density is at most `1e-12`, unlike the 1.0
+/// fallback of the comb-sum sites (`physics.md` section 10). The WGSL twin
+/// (`08_exit_splitting.wgsl`) returns the same 0.0.
+pub fn leaf_mis_weight(
     compat_c: u8,
     path_pdf: &[f32; NUM_CHANNELS],
     hero: usize,
@@ -314,11 +325,12 @@ pub(super) fn deposit_entry_leaf(
         return;
     }
     let exit = &*event.exit;
-    let env_spectral = sample_environment_channels_at(
+    let env_spectral = sample_environment_channels_at_with_bases(
         exit.environment,
         event.hit_point + leaf.dir * 1e-4,
         leaf.dir,
         leaf.lambdas,
+        &exit.spectral_bases,
         exit.studio_rig.as_ref(),
         exit.observer,
     );
@@ -333,6 +345,10 @@ pub(super) fn deposit_entry_leaf(
 #[cfg(test)]
 mod collect_weight_tests {
     use super::*;
+    use crate::{
+        optics::raytracer::environment::sample_environment_channels_at,
+        renderer::env_map::SpectralBasis,
+    };
 
     /// With every technique alive and producing the leaf, the weight is one.
     #[test]
@@ -378,6 +394,176 @@ mod collect_weight_tests {
         let w = leaf_mis_weight(u8::MAX, &pdf, 0, u8::MAX);
         assert!((w - 8.0 / 7.0).abs() < 1e-6, "weight {w}");
         assert!(leaf_mis_weight(0b0000_0110, &pdf, 0, u8::MAX).abs() < f32::EPSILON);
+    }
+
+    /// A studio environment with a lit backdrop, so every direction reads a positive radiance.
+    fn lit_studio() -> crate::optics::raytracer::environment::EnvironmentSource<'static> {
+        crate::optics::raytracer::environment::EnvironmentSource::Studio {
+            preset: crate::optics::LightingPreset::RingLights,
+            exposure: 1.0,
+            light_yaw: 0.0,
+            light_pitch: 0.85,
+            backdrop: 1.0,
+            surface_glare: 1.0,
+            tray_shadow: None,
+            tray_mirror: None,
+            head_shadow_deg: crate::optics::raytracer::DEFAULT_HEAD_SHADOW_DEG,
+        }
+    }
+
+    /// The rig of [`lit_studio`]'s light pose, which a studio lookup needs prebuilt.
+    fn lit_studio_rig() -> crate::optics::studio_rig::StudioRig {
+        crate::optics::studio_rig::StudioRig::new(0.0, 0.85)
+    }
+
+    /// Whether two leaf radiances agree to a few ULP.
+    fn close(got: f32, expected: f32) -> bool {
+        (got - expected).abs() <= 1e-6 * expected.abs().max(1.0)
+    }
+
+    /// An exit leaf is the transmitted intensity times the environment along the channel's own
+    /// direction times `leaf_mis_weight`; a channel without a direction or intensity adds nothing.
+    #[test]
+    fn deposit_exit_leaves_is_intensity_times_environment_times_weight() {
+        let soa = crate::simd::PlanesSoA32::from_normals_d(std::iter::empty(), 0);
+        let mut split = [0.0f32; NUM_CHANNELS];
+        let lambdas = [450.0f32, 470.0, 490.0, 510.0, 530.0, 550.0, 570.0, 590.0];
+        let rig = lit_studio_rig();
+        let mut exit_ctx = ExitSplitCtx {
+            plane_soa: &soa,
+            tools: &[],
+            environment: lit_studio(),
+            studio_rig: Some(rig),
+            observer: Vec3::ZERO,
+            split_radiance: &mut split,
+            enabled: true,
+            compat: [u8::MAX; NUM_CHANNELS],
+            split_mis_weight: 1.0,
+            direction_match: crate::optics::raytracer::refraction::DirectionMatch::default(),
+            spectral_bases: lambdas.map(SpectralBasis::at),
+        };
+        let event = ExitEvent {
+            exit: &mut exit_ctx,
+            hit_point: Vec3::ZERO,
+        };
+        let dir = Vec3::new(0.3, 0.9, 0.1).normalize();
+        let mut dirs = [Some(dir); NUM_CHANNELS];
+        dirs[5] = None;
+        let mut intensities = [0.5f32; NUM_CHANNELS];
+        intensities[6] = 0.0;
+        let mut path_pdf = [1.0f32; NUM_CHANNELS];
+        path_pdf[1] = 0.0;
+        let hero = 0;
+        let mut collected = [0.0f32; NUM_CHANNELS];
+        let mut collect = ExitCollect {
+            active: true,
+            credit: true,
+            entry_leaf_scale: 1.0,
+            collected: &mut collected,
+        };
+        let leaves = ExitLeaves {
+            lambdas: &lambdas,
+            dirs: &dirs,
+            intensities: &intensities,
+            path_pdf: &path_pdf,
+            hero,
+            producers: u8::MAX,
+        };
+        deposit_exit_leaves(&event, &mut collect, &leaves);
+        let weight = leaf_mis_weight(u8::MAX, &path_pdf, hero, u8::MAX);
+        assert!((weight - 8.0 / 7.0).abs() < 1e-6, "weight {weight}");
+        for k in 0..NUM_CHANNELS {
+            let env = sample_environment_channel_at(
+                lit_studio(),
+                dir * 1e-4,
+                dir,
+                lambdas[k],
+                Some(&rig),
+                Vec3::ZERO,
+            );
+            let expected = if k == 5 || k == 6 {
+                0.0
+            } else {
+                0.5 * weight * env
+            };
+            assert!(
+                close(collected[k], expected),
+                "channel {k}: {} vs {expected}",
+                collected[k]
+            );
+        }
+        assert!(collected[0] > 0.0, "the lit backdrop must light the leaf");
+    }
+
+    /// The entry mirror leaf is each channel's reflected intensity times the environment along the
+    /// mirror direction times the glare scale and its weight; `credit == false` deposits nothing.
+    #[test]
+    fn deposit_entry_leaf_scales_by_glare_and_weight() {
+        let soa = crate::simd::PlanesSoA32::from_normals_d(std::iter::empty(), 0);
+        let mut split = [0.0f32; NUM_CHANNELS];
+        let lambdas = [450.0f32, 470.0, 490.0, 510.0, 530.0, 550.0, 570.0, 590.0];
+        let rig = lit_studio_rig();
+        let mut exit_ctx = ExitSplitCtx {
+            plane_soa: &soa,
+            tools: &[],
+            environment: lit_studio(),
+            studio_rig: Some(rig),
+            observer: Vec3::ZERO,
+            split_radiance: &mut split,
+            enabled: true,
+            compat: [u8::MAX; NUM_CHANNELS],
+            split_mis_weight: 1.0,
+            direction_match: crate::optics::raytracer::refraction::DirectionMatch::default(),
+            spectral_bases: lambdas.map(SpectralBasis::at),
+        };
+        let event = ExitEvent {
+            exit: &mut exit_ctx,
+            hit_point: Vec3::ZERO,
+        };
+        let dir = Vec3::new(-0.2, 0.8, 0.4).normalize();
+        let stokes = [StokesVector::unpolarized(0.25); NUM_CHANNELS];
+        let path_pdf = [1.0f32; NUM_CHANNELS];
+        let leaf = EntryLeaf {
+            dir,
+            lambdas: &lambdas,
+            stokes: &stokes,
+            path_pdf: &path_pdf,
+            hero: 2,
+        };
+        let mut collected = [0.0f32; NUM_CHANNELS];
+        let mut collect = ExitCollect {
+            active: true,
+            credit: true,
+            entry_leaf_scale: 0.5,
+            collected: &mut collected,
+        };
+        deposit_entry_leaf(&event, &mut collect, &leaf);
+        let env = sample_environment_channels_at(
+            lit_studio(),
+            dir * 1e-4,
+            dir,
+            &lambdas,
+            Some(&rig),
+            Vec3::ZERO,
+        );
+        let weight = leaf_mis_weight(u8::MAX, &path_pdf, 2, u8::MAX);
+        for k in 0..NUM_CHANNELS {
+            let expected = stokes[k].intensity() * weight * 0.5 * env[k];
+            assert!(
+                close(collected[k], expected),
+                "channel {k}: {} vs {expected}",
+                collected[k]
+            );
+        }
+        let mut untouched = [0.0f32; NUM_CHANNELS];
+        let mut no_credit = ExitCollect {
+            active: true,
+            credit: false,
+            entry_leaf_scale: 0.5,
+            collected: &mut untouched,
+        };
+        deposit_entry_leaf(&event, &mut no_credit, &leaf);
+        assert_eq!(untouched, [0.0f32; NUM_CHANNELS]);
     }
 
     /// The densities come back for every live channel; a channel that died stays dead.

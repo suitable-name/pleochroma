@@ -345,6 +345,11 @@ impl ColorSpace {
                 // projected RGB) is equivalent for in-range colors since gamut
                 // projection is linear in luminance -- letting one bounded projection
                 // call handle both compression and desaturation together.
+                //
+                // Below an exposed luminance of 1e-5 the scale is held (the divisor stops at
+                // 1e-5), so the output is far under one display step (Y of about 2e-6). A
+                // non-finite or infinite `exposure` gives NaN here, which `encode_channel`
+                // below maps to black.
                 let luminance_scale = (y_tm / exposed_luminance.max(1e-5)) * exposure;
                 let toned_xyz = xyz * luminance_scale;
                 match highlights {

@@ -7,8 +7,10 @@
 //! Beer-Lambert absorption, Russian roulette, spectral MIS -- cubic materials), and
 //! birefringence, both uniaxial (the `theta_c` fixed-point iteration, the 50/50
 //! ordinary/extraordinary eigenmode split, `extraordinary_poynting_dir` walk-off) and
-//! biaxial (see [`pleochroma::optics::materials::GemMaterial::gpu_supported`], which is
-//! unconditionally `true`; see [`pleochroma::renderer::gpu::estimator_check`] and
+//! biaxial (see [`pleochroma::optics::materials::GemMaterial::gpu_supported`], which declines
+//! materials whose band sets exceed `MAX_ABSORPTION_BANDS` and zoned materials the GPU zone table
+//! cannot render (`renderer::buffers::gpu_material_decline`); see
+//! [`pleochroma::renderer::gpu::estimator_check`] and
 //! [`pleochroma::renderer::gpu::transport_check`]'s own doc comments).
 //!
 //! Not a `cargo test` target: it needs a real GPU adapter, which isn't guaranteed on
@@ -143,6 +145,26 @@ use scattering_and_absorption::{
     run_p1_absorption_path_scale_checks, run_task1_scattering_checks, run_zoning_checks,
 };
 
+/// The process exit codes, as the module doc's matrix documents them.
+#[derive(Clone, Copy)]
+enum RunExit {
+    /// Every check passed.
+    Passed = 0,
+    /// A check failed.
+    CheckFailed = 1,
+    /// No adapter was found, or the command line was bad.
+    NoAdapterOrBadArgs = 2,
+    /// The `--json` summary could not be written.
+    SummaryWriteFailed = 3,
+}
+
+impl RunExit {
+    /// The code `std::process::exit` takes.
+    const fn code(self) -> i32 {
+        self as i32
+    }
+}
+
 /// Runs every check group in order -- a failing or panicking group never stops the later ones --
 /// records each group's verdict for the run summary, and returns whether all of them passed.
 fn run_all_groups(ctx: &GpuContext) -> bool {
@@ -188,7 +210,7 @@ fn main() {
         Err(message) => {
             eprintln!("gpu_equivalence_harness: {message}");
             eprintln!("{}", summary::USAGE);
-            std::process::exit(2);
+            std::process::exit(RunExit::NoAdapterOrBadArgs.code());
         }
     };
 
@@ -213,7 +235,7 @@ fn main() {
                 "gpu_equivalence_harness: this is a clean skip, not a crash -- no GPU-feature \
                  check below could run. Nothing was tested; do not treat this as a pass."
             );
-            std::process::exit(2);
+            std::process::exit(RunExit::NoAdapterOrBadArgs.code());
         }
     };
     let adapter_info = ctx.adapter.get_info();
@@ -249,22 +271,38 @@ fn main() {
                     "gpu_equivalence_harness: cannot write {}: {e}",
                     path.display()
                 );
-                std::process::exit(3);
+                std::process::exit(RunExit::SummaryWriteFailed.code());
             }
         }
     }
 
-    report_run_verdict(all_passed, options.transport_regressions);
+    report_run_verdict(all_passed, options.transport_regressions)
 }
 
-/// Prints the final suite verdict and exits with failure when any check failed.
-fn report_run_verdict(all_passed: bool, transport_regressions: bool) {
+/// Prints the final suite verdict and exits: 0 when every check passed, 1 otherwise.
+fn report_run_verdict(all_passed: bool, transport_regressions: bool) -> ! {
     println!();
     println!(
         "gpu_equivalence_harness: {}",
         summary::verdict_line(all_passed, transport_regressions)
     );
-    if !all_passed {
-        std::process::exit(1);
+    let exit = if all_passed {
+        RunExit::Passed
+    } else {
+        RunExit::CheckFailed
+    };
+    std::process::exit(exit.code());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RunExit;
+
+    #[test]
+    fn exit_codes_match_the_documented_matrix() {
+        assert_eq!(RunExit::Passed.code(), 0);
+        assert_eq!(RunExit::CheckFailed.code(), 1);
+        assert_eq!(RunExit::NoAdapterOrBadArgs.code(), 2);
+        assert_eq!(RunExit::SummaryWriteFailed.code(), 3);
     }
 }

@@ -44,7 +44,7 @@ pub(super) fn compare(old: Design, current: &Design, stop: &dyn Fn() -> bool) ->
         ),
         (
             old.girdle_diameter_mm != current.girdle_diameter_mm,
-            "Girdle diameter",
+            "Girdle width",
         ),
         (
             old.tier_targets != current.tier_targets,

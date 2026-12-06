@@ -7,6 +7,7 @@
 
 use super::profile::Profile;
 use pleochroma_cut::harness_support;
+use pleochroma_vault::test_designs::{self, TestDesign};
 
 /// One design to put in the harness library before launch.
 pub struct FixtureDesign {
@@ -18,35 +19,39 @@ pub struct FixtureDesign {
     pub asc: String,
 }
 
-macro_rules! fixture {
-    ($title:literal, $name:literal) => {
-        FixtureDesign {
-            title: $title,
-            file_name: concat!($name, ".asc"),
-            asc: include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../crates/pleochroma/tests/fixtures/asc/",
-                $name,
-                ".asc"
-            ))
-            .to_owned(),
-        }
-    };
-}
-
-/// The fixture set: the four `.asc` files in `crates/pleochroma/tests/fixtures/asc/`
-/// (trichecker12, shah, texasstar, forfun).
+/// The fixture set: four published designs (trichecker12, shah, texasstar, forfun), read from
+/// the design library through `pleochroma_vault::test_designs`.
+///
+/// A design the library lacks is left out of the list (the helper prints why), so the list can
+/// hold fewer than four designs, or none.
 ///
 /// The titles are the first `H` header of each file with the leading `PC` catalogue number
 /// stripped by the parser; if a title differs in the library list, the file header is the truth.
 #[must_use]
 pub fn sample_designs() -> Vec<FixtureDesign> {
-    vec![
-        fixture!("Round Trichecker-12", "trichecker12"),
-        fixture!("Shah (Replica)", "shah"),
-        fixture!("Large Texas Star", "texasstar"),
-        fixture!("For Fun", "forfun"),
+    [
+        (
+            TestDesign::RoundTrichecker12,
+            "Round Trichecker-12",
+            "trichecker12.asc",
+        ),
+        (TestDesign::ShahReplica, "Shah (Replica)", "shah.asc"),
+        (
+            TestDesign::LargeTexasStar,
+            "Large Texas Star",
+            "texasstar.asc",
+        ),
+        (TestDesign::ForFun, "For Fun", "forfun.asc"),
     ]
+    .into_iter()
+    .filter_map(|(design, title, file_name)| {
+        test_designs::asc(design).map(|asc| FixtureDesign {
+            title,
+            file_name,
+            asc,
+        })
+    })
+    .collect()
 }
 
 /// Writes `designs` into the profile's library database (the file

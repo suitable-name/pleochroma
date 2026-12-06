@@ -42,10 +42,10 @@ use crate::{
 };
 
 use super::{
-    CHUNK_TIMING_EMA_ALPHA, ChunkCursor, ChunkFrameState, ChunkSlotResources, ChunkTurnOutcome,
-    GpuFrameError, GpuPipelineKind, TurnRequest, TurnSetup,
+    ChunkCursor, ChunkFrameState, ChunkSlotResources, ChunkTurnOutcome, GpuFrameError,
+    GpuPipelineKind, TurnRequest, TurnSetup,
     accumulate::check_dispatch_bounds,
-    dispatch::{build_chunk_params, count_u32, workgroups_for},
+    dispatch::{blend_ns_per_tuple, build_chunk_params, count_u32, workgroups_for},
     live_source::{LIVE_PIXELS_BINDING, LIVE_REDUCE_ENTRY, LIVE_REDUCE_SHADER_SRC},
     readback::copy_to_existing_staging,
     renderer::GpuFrameRenderer,
@@ -239,6 +239,8 @@ pub(super) struct LiveState {
     out: Option<LiveOut>,
     /// The readback staging buffer, grown to the largest chunk read back so far.
     staging: Option<LiveStaging>,
+    /// The host copy of the last chunk read back, kept so the next chunk reuses its allocation.
+    read_scratch: Vec<f32>,
 }
 
 impl LiveState {
@@ -923,8 +925,10 @@ impl GpuFrameRenderer {
             sums.sum[virtual_pixel] += Vec3::new(floats[0], floats[1], floats[2]);
             sums.half_b[virtual_pixel] += Vec3::new(floats[3], floats[4], floats[5]);
         }
+        // Kept for the next chunk's readback; on an error path it is simply lost.
+        self.live.read_scratch = data;
 
-        self.record_chunk_timing(started, tuples);
+        self.record_live_chunk_timing(started, tuples);
         Ok(())
     }
 
@@ -953,7 +957,7 @@ impl GpuFrameRenderer {
             floats,
         );
         let rx = compute::begin_map_read(&staging.buffer);
-        let mut data = Vec::new();
+        let mut data = std::mem::take(&mut self.live.read_scratch);
         let read = compute::finish_map_read_into::<f32>(
             device,
             &staging.buffer,
@@ -973,16 +977,16 @@ impl GpuFrameRenderer {
         Ok(data)
     }
 
-    /// Feeds one finished chunk's wall time into the chunk-size estimate.
-    pub(super) fn record_chunk_timing(&mut self, started: Instant, tuples: usize) {
+    /// Feeds one finished chunk's wall time into the chunk-size estimate. The live and path-cache
+    /// passes wait for each chunk of the scene prepared last, so the chunk always belongs to the
+    /// live estimate; the queued frame chunks book theirs with `Self::record_chunk_timing`.
+    pub(super) fn record_live_chunk_timing(&mut self, started: Instant, tuples: usize) {
         let measured_ns_per_tuple = started.elapsed().as_nanos() as f64 / tuples.max(1) as f64;
         self.measured_chunk_tuples = Some(tuples);
-        self.ns_per_tuple_ema = Some(
-            self.ns_per_tuple_ema
-                .map_or(measured_ns_per_tuple, |previous| {
-                    CHUNK_TIMING_EMA_ALPHA.mul_add(measured_ns_per_tuple - previous, previous)
-                }),
-        );
+        self.ns_per_tuple_ema = Some(blend_ns_per_tuple(
+            self.ns_per_tuple_ema,
+            measured_ns_per_tuple,
+        ));
     }
 
     /// Traces the virtual pixels `first..first + pixels_this_chunk` of `pass` and adds their
@@ -1094,7 +1098,7 @@ impl GpuFrameRenderer {
             })?;
         self.check_device_error()?;
 
-        self.record_chunk_timing(started, tuples);
+        self.record_live_chunk_timing(started, tuples);
         Ok(())
     }
 }

@@ -223,13 +223,14 @@ pub(super) fn sort_total_order(vals: &mut [f64]) {
 /// Callers pass only positive finite values (they filter `> 1e-9` first). For those,
 /// descending `partial_cmp` order and reversed [`f64::total_cmp`] order coincide, so
 /// [`sort_total_order`] gives the same output.
+#[cfg(test)]
 pub(super) fn group_levels(mut vals: Vec<f64>) -> Vec<f64> {
     group_levels_in(&mut vals)
 }
 
-/// [`group_levels`] on values the caller keeps: `vals` is sorted in place, so a caller that
+/// `group_levels` on values the caller keeps: `vals` is sorted in place, so a caller that
 /// groups many times can refill one buffer instead of handing over a new vector each time.
-/// The levels are those of [`group_levels`] on the same values, bit for bit: a sort in a
+/// The levels are those of `group_levels` on the same values, bit for bit: a sort in a
 /// total order has one result, whatever order the values came in.
 pub(super) fn group_levels_in(vals: &mut [f64]) -> Vec<f64> {
     sort_total_order(vals);
@@ -249,7 +250,7 @@ pub(super) fn group_levels_in(vals: &mut [f64]) -> Vec<f64> {
 /// copies off any meet vertex. Falls back to the unfiltered list when the filter would
 /// empty it.
 ///
-/// `levels` must be descending, as [`group_levels`] returns them. For each other instance
+/// `levels` must be descending, as `group_levels_in` returns them. For each other instance
 /// the values `n_j . v` are scanned once, unsorted: the levels a value supports form one
 /// contiguous run of `levels` (found by two binary searches) and are marked. The test per
 /// level is `head - tol <= val <= head + tol` in [`f64::total_cmp`] order, so non-finite

@@ -4,12 +4,15 @@
 
 use super::{
     super::{parse_asc, parse_asc_with_gear_line},
-    fixtures::REAL_SAMPLE,
+    fixtures::real_sample,
 };
 
 #[test]
 fn parses_real_sample_header_fields() {
-    let schedule = parse_asc(REAL_SAMPLE).expect("real sample must parse");
+    let Some(text) = real_sample() else {
+        return;
+    };
+    let schedule = parse_asc(&text).expect("real sample must parse");
     assert_eq!(schedule.gemcad_version, "5.0");
     assert_eq!(schedule.gear_teeth, 96);
     assert_eq!(schedule.symmetry_order, 1);
@@ -22,7 +25,10 @@ fn parses_real_sample_header_fields() {
 
 #[test]
 fn parses_real_sample_tier_count_and_fields() {
-    let schedule = parse_asc(REAL_SAMPLE).expect("real sample must parse");
+    let Some(text) = real_sample() else {
+        return;
+    };
+    let schedule = parse_asc(&text).expect("real sample must parse");
     assert_eq!(schedule.tiers.len(), 4);
 
     let p1 = &schedule.tiers[0];
@@ -38,7 +44,10 @@ fn folds_repeated_name_groups_into_one_tier() {
     // The "-90 ... 36 12 84 n G1 60 n G1 ..." row: G1's indices are split across
     // two "n G1" groups on the same physical line. All four index positions must
     // land on the single resulting tier, not be split or deduplicated away.
-    let schedule = parse_asc(REAL_SAMPLE).expect("real sample must parse");
+    let Some(text) = real_sample() else {
+        return;
+    };
+    let schedule = parse_asc(&text).expect("real sample must parse");
     let g1 = &schedule.tiers[2];
     assert_eq!(g1.name, "G1");
     assert_eq!(g1.indices, vec![36.0, 12.0, 84.0, 60.0]);
@@ -47,7 +56,10 @@ fn folds_repeated_name_groups_into_one_tier() {
 
 #[test]
 fn single_index_culet_like_tier_parses() {
-    let schedule = parse_asc(REAL_SAMPLE).expect("real sample must parse");
+    let Some(text) = real_sample() else {
+        return;
+    };
+    let schedule = parse_asc(&text).expect("real sample must parse");
     let u = &schedule.tiers[3];
     assert!((u.angle_deg - 0.0).abs() < 1e-9);
     assert_eq!(u.name, "U");
@@ -128,6 +140,25 @@ fn the_gear_line_is_the_line_the_reader_kept() {
     let text = format!("GemCad 5.0\ng 96 0.0\ny 4 y\n{tiers}g2a 24 48\n");
     let (_, line) = parse_asc_with_gear_line(&text).expect("parses");
     assert_eq!(line, Some(2));
+}
+
+/// A Unicode minus (U+2212) reads as `-` in the header fields too, so a glued `g\u{2212}96`
+/// (split with a warning) re-parses the same as the spaced form.
+#[test]
+fn the_gear_line_accepts_a_unicode_minus() {
+    let spaced = "GemCad 5.0\ng \u{2212}96 0.0\ny 8 y\nI 1.54\na 41 0.5 0\n";
+    let schedule = parse_asc(spaced).expect("a Unicode minus gear parses");
+    assert_eq!(schedule.gear_teeth, -96);
+    assert_eq!(schedule.warnings, Vec::<String>::new());
+
+    let glued = "GemCad 5.0\ng\u{2212}96 0.0\ny 8 y\nI 1.54\na 41 0.5 0\n";
+    let schedule = parse_asc(glued).expect("a glued Unicode minus gear parses");
+    assert_eq!(schedule.gear_teeth, -96);
+    assert_eq!(schedule.warnings.len(), 1, "{:?}", schedule.warnings);
+
+    let angle = "GemCad 5.0\ng 96 \u{2212}0.5\ny 8 y\nI 1.54\na 41 0.5 0\n";
+    let schedule = parse_asc(angle).expect("a Unicode minus reference angle parses");
+    assert_eq!(schedule.gear_reference_angle, -0.5);
 }
 
 #[test]

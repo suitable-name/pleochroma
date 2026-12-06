@@ -6,6 +6,7 @@ use super::{
     context::{BounceRay, BounceState, ExitEvent, RngDraw, UniaxialBounceContext},
     direction_matches, exit_leaves_via_floor,
     exit_split::try_split_exit_channel,
+    geometry::snell_sin2_t,
 };
 use crate::optics::{
     polarization::StokesVector,
@@ -91,7 +92,7 @@ pub(super) fn apply_uniaxial_internal_bounce(
         // walked-off S. `geo.n2 == 1.0` (air) and `geo.n1 == n_inc_hero` always hold
         // here (`inside_gem` is true on every path that reaches this function).
         let eta_dir = geo.n1 / geo.n2;
-        let sin2_t_dir = (eta_dir * eta_dir * geo.cos_i.mul_add(-geo.cos_i, 1.0)).min(1.0);
+        let sin2_t_dir = snell_sin2_t(eta_dir, geo.cos_i).min(1.0);
         let cos_t_dir = (1.0 - sin2_t_dir).max(0.0).sqrt();
         let refr_wave_dir =
             (eta_dir * k_hat + f32::mul_add(eta_dir, geo.cos_i, -cos_t_dir) * normal).normalize();
@@ -267,11 +268,14 @@ pub(super) fn apply_uniaxial_internal_reflect_solved(
 /// Stokes vector, sufficient here. Returns the transmitted state and `i_unit` (the
 /// matching branch's own `path_pdf[k] *= i_unit.clamp(..)` factor; the split branch
 /// applies this same factor unconditionally at every exit event).
+///
+/// Declared `pub` in this private module and re-exported `pub(crate)` by `refraction`, so the
+/// GPU transport check calls this real function.
 #[expect(
     clippy::similar_names,
     reason = "ts_n/tp_n are the established s/p polarisation normalised-amplitude names"
 )]
-fn compute_uniaxial_exit_transmission(
+pub fn compute_uniaxial_exit_transmission(
     sol: uniaxial_fresnel::InternalPolarizationSolution,
     r_branch: f32,
     incident_i: f32,
@@ -329,7 +333,7 @@ pub(super) fn apply_uniaxial_internal_transmit_channels(
     // `normal` rather than threaded through -- needed as the chromatic-termination
     // reference direction for every channel's own check below.
     let eta_dir = geo.n1 / geo.n2;
-    let sin2_t_dir = (eta_dir * eta_dir * geo.cos_i.mul_add(-geo.cos_i, 1.0)).min(1.0);
+    let sin2_t_dir = snell_sin2_t(eta_dir, geo.cos_i).min(1.0);
     let cos_t_dir = (1.0 - sin2_t_dir).max(0.0).sqrt();
     let hero_refr_dir =
         (eta_dir * k_hat + f32::mul_add(eta_dir, geo.cos_i, -cos_t_dir) * normal).normalize();
@@ -342,7 +346,7 @@ pub(super) fn apply_uniaxial_internal_transmit_channels(
 
         let n_inc_k = geo.n1_ch[k];
         let n2k = geo.n2_ch[k];
-        let sin2_t_k = (n_inc_k / n2k).powi(2) * geo.cos_i.mul_add(-geo.cos_i, 1.0);
+        let sin2_t_k = snell_sin2_t(n_inc_k / n2k, geo.cos_i);
         if sin2_t_k > 1.0 {
             stokes[k] = stokes[k].scale(0.0);
             path_pdf[k] = 0.0;

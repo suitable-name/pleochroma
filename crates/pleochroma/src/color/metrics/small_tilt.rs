@@ -41,8 +41,12 @@ pub fn small_tilt_mean(values: &[f32; SMALL_TILT_POSE_COUNT]) -> f32 {
 /// and the yaw is the positive azimuth for a tilt of zero or more and the azimuth plus 180
 /// degrees for a negative one. The result is bit-identical to the pose the profile sweep
 /// evaluates for the same tilt.
+///
+/// The tilt is in `[-90, 90]` degrees (a larger magnitude is clamped, so the pitch never goes
+/// below the horizon); a NaN tilt stays a NaN pitch.
 #[must_use]
 pub fn small_tilt_camera(positive_azimuth_deg: f32, tilt_deg: f32) -> (f32, f32) {
+    let tilt_deg = tilt_deg.clamp(-90.0, 90.0);
     let yaw_deg = if tilt_deg < 0.0 {
         positive_azimuth_deg + 180.0
     } else {
@@ -107,6 +111,22 @@ mod tests {
                 assert_eq!(metrics.windowing_pct.to_bits(), windowing[entry].to_bits());
             }
         }
+    }
+
+    /// A tilt beyond 90 degrees is clamped to it (the pitch stops at the horizon), the yaw
+    /// still follows the sign, and a NaN tilt stays a NaN pitch.
+    #[test]
+    fn a_tilt_beyond_ninety_degrees_stops_at_the_horizon() {
+        assert_eq!(
+            small_tilt_camera(45.0, 120.0),
+            small_tilt_camera(45.0, 90.0)
+        );
+        assert_eq!(
+            small_tilt_camera(45.0, -120.0),
+            small_tilt_camera(45.0, -90.0)
+        );
+        assert_eq!(small_tilt_camera(45.0, 120.0).1.to_bits(), 0.0f32.to_bits());
+        assert!(small_tilt_camera(45.0, f32::NAN).1.is_nan());
     }
 
     /// The mean is the plain mean of the eight values.

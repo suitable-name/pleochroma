@@ -205,7 +205,7 @@ impl GemMaterial {
                 crystal_system: CrystalSystem::Orthorhombic,
                 optical_character: OpticalCharacter::BiaxialPositive,
                 dispersion: DispersionModel::Cauchy {
-                    a: 1.614_872,
+                    a: 1.614_874,
                     b: 0.004_273,
                     c: 0.0,
                 },

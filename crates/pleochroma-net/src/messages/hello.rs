@@ -210,6 +210,12 @@ pub struct Welcome {
     /// back, so a frame it sends uses `Raw` or this encoding's family (see
     /// `super::adaptive::encodings_after_welcome`).
     pub payload_encoding: PayloadEncoding,
+    /// Batch credits (protocol 47); a trailing field.
+    ///
+    /// The worker accepts up to that many outstanding items across all of the connection's
+    /// batches, whatever the batch count (see `super::batch`). A server that serves no batches
+    /// advertises `0`.
+    pub batch_credits: u16,
     /// `render` builds only: whether this worker accepts [`super::ZoningPayload`] messages.
     /// NOT part of the postcard layout (`serde(skip)`): it travels as a trailing marker
     /// ([`super::write_welcome_message`], [`super::split_welcome_tail`]) that a worker
@@ -226,7 +232,8 @@ impl Welcome {
     ///
     /// Every literal outside this crate goes through here so the `render`-only `zoning` field
     /// is set (to `false`) in whichever feature combination the crate was built with; a
-    /// caller that advertises zoning overwrites it afterwards.
+    /// caller that advertises zoning overwrites it afterwards, and a worker that grants batch
+    /// credits sets [`Self::batch_credits`] the same way (it starts at `0`).
     #[must_use]
     pub const fn new(
         build_hash: [u8; 8],
@@ -246,6 +253,7 @@ impl Welcome {
             tilt_curves,
             registration,
             payload_encoding,
+            batch_credits: 0,
             #[cfg(feature = "render")]
             zoning: false,
         }
@@ -341,6 +349,7 @@ mod tests {
                     tilt_curves: true,
                     registration,
                     payload_encoding: PayloadEncoding::DEFAULT_ZSTD,
+                    batch_credits: 12,
                     #[cfg(feature = "render")]
                     zoning: false,
                 };
@@ -360,6 +369,7 @@ mod tests {
             tilt_curves: false,
             registration: None,
             payload_encoding: PayloadEncoding::Raw,
+            batch_credits: 0,
             #[cfg(feature = "render")]
             zoning: false,
         };
@@ -380,10 +390,10 @@ mod tests {
     fn hello_and_welcome_bytes_are_the_pre_zoning_layout() {
         let mut hello = Hello::viewer(PROTOCOL_VERSION, [1, 2, 3, 4, 5, 6, 7, 8], [8; 8]);
         hello.accept_encodings = vec![PayloadEncoding::Raw];
-        let mut expected_hello = vec![0x2E, 1, 2, 3, 4, 5, 6, 7, 8];
+        let mut expected_hello = vec![0x2F, 1, 2, 3, 4, 5, 6, 7, 8];
         expected_hello.extend_from_slice(&[8; 8]);
         expected_hello.extend_from_slice(&[0x00, 0x00, 0x01, 0x00]);
-        assert_eq!(PROTOCOL_VERSION, 46, "the hand-written bytes assume v46");
+        assert_eq!(PROTOCOL_VERSION, 47, "the hand-written bytes assume v47");
         assert_eq!(postcard::to_allocvec(&hello).unwrap(), expected_hello);
 
         let welcome = Welcome {
@@ -395,14 +405,44 @@ mod tests {
             tilt_curves: false,
             registration: None,
             payload_encoding: PayloadEncoding::Raw,
+            batch_credits: 0,
             #[cfg(feature = "render")]
             zoning: false,
         };
-        let mut expected_welcome = vec![0x2E];
+        let mut expected_welcome = vec![0x2F];
         expected_welcome.extend_from_slice(&[9; 8]);
         expected_welcome.extend_from_slice(&[10; 8]);
-        expected_welcome.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00]);
+        // render None, library true, tilt_curves false, registration None, encoding Raw,
+        // then the trailing `batch_credits` (varint 0).
+        expected_welcome.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
         assert_eq!(postcard::to_allocvec(&welcome).unwrap(), expected_welcome);
+    }
+
+    /// `batch_credits` is the last postcard field: a nonzero value is a trailing varint, and
+    /// both `0` (no batches) and a granted value survive a round trip.
+    #[test]
+    fn welcome_v47_round_trips_batch_credits_zero_and_nonzero() {
+        for credits in [0_u16, 1, 12, 127, 128, u16::MAX] {
+            let welcome = Welcome::new(
+                [9; 8],
+                [10; 8],
+                Some(cpu_capability()),
+                true,
+                true,
+                None,
+                PayloadEncoding::Raw,
+            );
+            let welcome = Welcome {
+                batch_credits: credits,
+                ..welcome
+            };
+            assert_eq!(welcome.protocol_version, 47);
+            assert_eq!(round_trip(&welcome).batch_credits, credits);
+            assert_eq!(round_trip(&welcome), welcome);
+            let bytes = postcard::to_allocvec(&welcome).unwrap();
+            let tail = postcard::to_allocvec(&credits).unwrap();
+            assert!(bytes.ends_with(&tail), "credits {credits} trail the layout");
+        }
     }
 
     /// Pins the `Backend`/`PeerRole` discriminants: variants are only appended, so the

@@ -2,8 +2,9 @@
 //! embedded and parsed once.
 //!
 //! The schema is documented at the top of the data file. Parsing validates every entry against
-//! the built-in material it names, so a data error is a build-time failure caught by the unit
-//! tests, exactly like `data/chromophores.toml`.
+//! the built-in material it names, so a data error is a failure caught by the unit tests, exactly
+//! like `data/chromophores.toml`: it panics on the first use of the variant list
+//! (`file_entries`), and the tests parse every file, so a shipped build never reaches it.
 
 use std::{collections::BTreeSet, sync::OnceLock};
 
@@ -170,8 +171,9 @@ const DATA_FILES: [(&str, &str); 7] = [
 ///
 /// # Panics
 ///
-/// Panics if an embedded data file fails to parse or validate, or two files share a key (a
-/// build-time data error caught by the unit tests).
+/// Panics if an embedded data file fails to parse or validate, or two files share a key. A data
+/// error panics on the first use of the variant list; the unit tests parse every file, so a
+/// shipped build never reaches it.
 pub(super) fn file_entries() -> &'static [ColorVariant] {
     ENTRIES.get_or_init(|| {
         parse_all(&DATA_FILES).expect("canonical color variant data must parse and validate")

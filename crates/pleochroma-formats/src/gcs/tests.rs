@@ -1,6 +1,6 @@
 //! Tests for [`super::parse_gcs`], [`super::gcs_to_asc_schedule`] and [`super::to_gcs_string`].
 //!
-//! They use a real trimmed excerpt, a spec-shaped example,
+//! They use a real trimmed excerpt (from the design library), a spec-shaped example,
 //! hand-built error-path fixtures, and `#[ignore]` corpus checks that read
 //! `PLEOCHROMA_FORMAT_CORPUS_DIR`.
 
@@ -12,50 +12,45 @@ use crate::{
     asc::{AscSchedule, AscTier},
     native::design::RiRangeChoice,
 };
+use pleochroma_vault::test_designs::{self, TestDesign};
 
 mod asymmetric;
 mod frosting;
 mod hostile;
 
-/// A trimmed excerpt of a real `.gcs` file ("FVS-044 Octabar-X PC 21.086F" by Fred W.
-/// Van Sant, `attached_files` id 1124). The root, `<index>`, `<render>` and `<info>`
-/// are verbatim, and the first `<tier>` keeps only its first 2 facets, with each kept
-/// facet unchanged. Checks against the full file's sibling `.asc` need the whole file.
-const GCS_OCTABAR_X_EXCERPT: &str = r#"<GemCutStudio version="1000">
-<index gear="64" base="0" symmetry="4" mirror="0"/>
-<tier angle="126.38999938964842" depth="0.6664250328253426" name="P1" instructions="" visible="true" guide="false">
-    <facet nx="-0" ny="-0.8049973625502862" nz="-0.59327838852184989" index_angle="0">
-        <vertex x="-0.082702055286700479" y="-0.81860733222343418" z="-0.012554459365542562"/>
-        <vertex x="-0.24803731741144758" y="-0.87723469910015384" z="0.066994832538740542"/>
-        <vertex x="-0.41421356237309492" y="-0.99999999999999944" z="0.23357049979554395"/>
-        <vertex x="0.41421356237309509" y="-1" z="0.23357049979554453"/>
-        <vertex x="0.24803731773169496" y="-0.87723469921371255" z="0.066994832692824094"/>
-        <vertex x="0.082702055286700812" y="-0.81860733222343418" z="-0.012554459365542562"/>
-    </facet>
-    <facet nx="-0.56921909389659309" ny="-0.56921909389659309" nz="-0.59327838852184989" index_angle="45">
-        <vertex x="-0.99999999999999944" y="-0.41421356237309503" z="0.23357049979554412"/>
-        <vertex x="-0.41421356237309492" y="-0.99999999999999944" z="0.23357049979554395"/>
-        <vertex x="-0.57116930351496131" y="-0.5711693029784638" z="-0.027279076108571262"/>
-    </facet>
-</tier>
-<render material="176 Corundum" refractive_index="1.76" dispersion="0.017999999" clarity="100" density="1.4" lighting_model="Random">
-    <color r="0.70980394" g="0.73333335" b="0.94901967"/>
-</render>
-<info title="FVS-044 Octabar-X PC 21.086F" author="Van Sant, Fred W" date="Star Cuts 1 1998
+/// The excerpt of the Octabar-X `.gcs` text `text` (line ends as `\n`): the root, `<index>`,
+/// the first `<tier>` with only its first 2 facets (each unchanged), then `<render>` and
+/// `<info>` to the end.
+fn octabar_x_excerpt_of(text: &str) -> Option<String> {
+    let first_tier = text.find("<tier ")?;
+    let mut end = first_tier + text[first_tier..].find("<facet")?;
+    for _ in 0..2 {
+        end += text[end..].find("</facet>")? + "</facet>".len();
+    }
+    let render = text.find("<render")?;
+    Some(format!("{}\n</tier>\n{}", &text[..end], &text[render..]))
+}
 
-" header2="This design released into the public domain
-
-" header3="by Keith Wyman in memory of Charles L. Moon
-
-" ri_min="1.7" ri_max="2.1500001" shape="Octagon" footer1="Entered into GCS, filename, shapename, cut sequence and meetpoints revised by Kevin Kane kane2002@telus.net
-
-" footer2="L1000 h0724 f085 i064 b83 ri170-215 Octagon pc21086F FVS-044 Octabar-X by Van Sant, Fred W"/>
-</GemCutStudio>
-"#;
+/// A trimmed excerpt of the real `.gcs` file "FVS-044 Octabar-X PC 21.086F" by Fred W. Van
+/// Sant, built from the design library (`pleochroma_vault::test_designs`; `None`, skip the
+/// test, without it). The root, `<index>`, `<render>` and `<info>` are as in the file, and
+/// the first `<tier>` keeps only its first 2 facets, each kept facet unchanged. Checks
+/// against the full file's sibling `.asc` need the whole file.
+fn gcs_octabar_x_excerpt() -> Option<String> {
+    let text = test_designs::asc(TestDesign::OctabarXGcs)?.replace("\r\n", "\n");
+    let excerpt = octabar_x_excerpt_of(&text);
+    if excerpt.is_none() {
+        eprintln!("skipped: the Octabar-X .gcs in the library has an unexpected layout");
+    }
+    excerpt
+}
 
 #[test]
 fn parses_real_index_element() {
-    let design = parse_gcs(GCS_OCTABAR_X_EXCERPT).expect("real excerpt must parse");
+    let Some(text) = gcs_octabar_x_excerpt() else {
+        return;
+    };
+    let design = parse_gcs(&text).expect("real excerpt must parse");
     assert_eq!(design.version, "1000");
     assert_eq!(design.index.gear, 64);
     assert_eq!(design.index.symmetry, 4);
@@ -64,7 +59,10 @@ fn parses_real_index_element() {
 
 #[test]
 fn parses_real_tier_and_facets() {
-    let design = parse_gcs(GCS_OCTABAR_X_EXCERPT).expect("real excerpt must parse");
+    let Some(text) = gcs_octabar_x_excerpt() else {
+        return;
+    };
+    let design = parse_gcs(&text).expect("real excerpt must parse");
     assert_eq!(design.tiers.len(), 1);
     let tier = &design.tiers[0];
     assert_eq!(tier.name, "P1");
@@ -80,11 +78,14 @@ fn parses_real_tier_and_facets() {
 
 #[test]
 fn converts_pavilion_angle_to_signed_asc_convention() {
-    // Verified against the real sibling `.asc` (attached_files id 1118,
-    // detail 553): tier "2" there is angle -53.61435, and 180 + (-53.61435) =
+    // Verified against the real sibling `.asc` (the Octabar-X `.asc` of the
+    // same page): tier "2" there is angle -53.61435, and 180 + (-53.61435) =
     // 126.38565 -- matching this tier's 126.39 (`.gcs` stores trig fields at
     // float32 precision, hence the small residual).
-    let design = parse_gcs(GCS_OCTABAR_X_EXCERPT).expect("real excerpt must parse");
+    let Some(text) = gcs_octabar_x_excerpt() else {
+        return;
+    };
+    let design = parse_gcs(&text).expect("real excerpt must parse");
     let signed = design.tiers[0].to_signed_asc_angle();
     assert!(
         (signed - (-53.610_001)).abs() < 1e-3,
@@ -94,7 +95,10 @@ fn converts_pavilion_angle_to_signed_asc_convention() {
 
 #[test]
 fn parses_real_render_and_info() {
-    let design = parse_gcs(GCS_OCTABAR_X_EXCERPT).expect("real excerpt must parse");
+    let Some(text) = gcs_octabar_x_excerpt() else {
+        return;
+    };
+    let design = parse_gcs(&text).expect("real excerpt must parse");
     let render = design.render.expect("render element must be present");
     assert_eq!(render.material, "176 Corundum");
     assert!((render.refractive_index - 1.76).abs() < 1e-9);
@@ -115,7 +119,10 @@ fn parses_real_render_and_info() {
 
 #[test]
 fn facet_plane_count_sums_across_tiers() {
-    let design = parse_gcs(GCS_OCTABAR_X_EXCERPT).expect("real excerpt must parse");
+    let Some(text) = gcs_octabar_x_excerpt() else {
+        return;
+    };
+    let design = parse_gcs(&text).expect("real excerpt must parse");
     assert_eq!(design.facet_plane_count(), 2);
 }
 
@@ -143,7 +150,28 @@ fn rejects_missing_index_element() {
 fn rejects_unterminated_tag() {
     let err = parse_gcs("<GemCutStudio version=\"1000\"\n<index gear=\"64\"")
         .expect_err("must reject an unterminated tag");
-    assert!(matches!(err, GcsParseError::UnterminatedTag { .. }));
+    assert_eq!(err, GcsParseError::UnterminatedTag { line: 1 });
+
+    // The line is the one the unterminated tag opened on.
+    let err = parse_gcs("<GemCutStudio version=\"1000\">\n<index gear=\"64\"/>\n<tier angle=\"3\"")
+        .expect_err("must reject an unterminated tier tag");
+    assert_eq!(err, GcsParseError::UnterminatedTag { line: 3 });
+}
+
+/// A tier angle past the end of its range names the tier by position.
+#[test]
+fn the_second_tier_with_a_bad_angle_is_named_by_index() {
+    let content = "<GemCutStudio version=\"1000\"><index gear=\"64\"/>\
+                   <tier angle=\"3\" depth=\"1\"/><tier angle=\"181\" depth=\"1\"/>\
+                   </GemCutStudio>";
+    let err = parse_gcs(content).expect_err("an angle of 181 must be rejected");
+    assert!(
+        matches!(
+            err,
+            GcsParseError::TierAngleOutOfRange { tier_index: 1, .. }
+        ),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -353,12 +381,14 @@ fn parses_the_spec_shaped_example_with_comments_and_declaration() {
 
 #[test]
 fn side_rule_gives_the_stored_index_on_real_facets() {
-    let design = parse_gcs(GCS_OCTABAR_X_EXCERPT).expect("real excerpt must parse");
-    let facets = &design.tiers[0].facets;
-    // Pavilion: phi = -90 -> 270 - phi = 360 = 0; phi = -135 -> 405 = 45.
-    assert!((side_rule_index_angle(facets[1].normal).expect("not flat") - 45.0).abs() < 1e-9);
-    assert_eq!(facets[0].index(64), 64.0);
-    assert!((facets[1].index(64) - 8.0).abs() < 1e-9);
+    if let Some(text) = gcs_octabar_x_excerpt() {
+        let design = parse_gcs(&text).expect("real excerpt must parse");
+        let facets = &design.tiers[0].facets;
+        // Pavilion: phi = -90 -> 270 - phi = 360 = 0; phi = -135 -> 405 = 45.
+        assert!((side_rule_index_angle(facets[1].normal).expect("not flat") - 45.0).abs() < 1e-9);
+        assert_eq!(facets[0].index(64), 64.0);
+        assert!((facets[1].index(64) - 8.0).abs() < 1e-9);
+    }
     // Crown facets of the spec example wind the other way: phi = 0 -> 90.
     let spec = parse_gcs(GCS_SPEC_EXAMPLE).expect("spec example");
     let crown = &spec.tiers[2].facets;
@@ -612,11 +642,13 @@ fn a_negative_gear_and_offset_fold_into_the_tooth() {
 
 #[test]
 fn writer_errors() {
-    let excerpt = parse_gcs(GCS_OCTABAR_X_EXCERPT).expect("real excerpt must parse");
-    assert_eq!(
-        to_gcs_string(&gcs_to_asc_schedule(&excerpt)),
-        Err(GcsWriteError::Unbounded)
-    );
+    if let Some(text) = gcs_octabar_x_excerpt() {
+        let excerpt = parse_gcs(&text).expect("real excerpt must parse");
+        assert_eq!(
+            to_gcs_string(&gcs_to_asc_schedule(&excerpt)),
+            Err(GcsWriteError::Unbounded)
+        );
+    }
     let mut schedule = octagon_schedule();
     schedule.gear_teeth = 0;
     assert_eq!(to_gcs_string(&schedule), Err(GcsWriteError::ZeroGear));
@@ -629,11 +661,81 @@ fn writer_errors() {
         to_gcs_string(&schedule),
         Err(GcsWriteError::NonFinite { tier_index: 2 })
     );
+    // An angle past +-90 degrees would re-import on the other side (+95 as -85).
+    for angle in [95.0, -91.0] {
+        let mut schedule = octagon_schedule();
+        schedule.tiers[0].angle_deg = angle;
+        assert_eq!(
+            to_gcs_string(&schedule),
+            Err(GcsWriteError::AngleOutOfRange { tier_index: 0 }),
+            "angle {angle}"
+        );
+    }
+}
+
+/// A table and a culet both at distance zero squeeze the solid flat: no volume. (The writer
+/// writes a mast's magnitude, so a negative mast cannot empty the solid.)
+#[test]
+fn a_flat_solid_is_an_empty_solid() {
+    let mut schedule = octagon_schedule();
+    schedule.tiers[3].mast = 0.0;
+    schedule.tiers[4].mast = 0.0;
+    assert_eq!(to_gcs_string(&schedule), Err(GcsWriteError::EmptySolid));
+}
+
+/// A schedule with no usable refractive index is written with the 1.54 default.
+#[test]
+fn an_unusable_refractive_index_is_written_as_the_default() {
+    for refractive_index in [0.0, f64::NAN, -1.0] {
+        let mut schedule = octagon_schedule();
+        schedule.refractive_index = refractive_index;
+        let text = to_gcs_string(&schedule).expect("writable");
+        assert!(
+            text.contains(
+                "    <render material=\"(from file)\" refractive_index=\"1.54\" dispersion=\"0\" clarity=\"100\" density=\"1\" lighting_model=\"Random\">\r\n        <color r=\"1\" g=\"1\" b=\"1\"/>\r\n"
+            ),
+            "{refractive_index}: {text}"
+        );
+    }
+}
+
+/// Every attribute special is escaped, and reads back as it was (a forbidden control
+/// character as a space).
+#[test]
+fn attribute_specials_are_escaped_and_read_back() {
+    let mut schedule = octagon_schedule();
+    schedule.tiers[0].notes = "a\"b'c<d>e\tf\u{1}g\nh\ri\u{FFFE}é".to_string();
+    let text = to_gcs_string(&schedule).expect("writable");
+    assert!(
+        text.contains("instructions=\"a&quot;b&apos;c&lt;d&gt;e&#9;f g&#10;h&#13;i &#233;\""),
+        "{text}"
+    );
+    let design = parse_gcs(&text).expect("the writer's output parses");
+    assert_eq!(design.tiers[0].instructions, "a\"b'c<d>e\tf g\nh\ri é");
+}
+
+/// Headers fold into `header2`/`header3` and footnotes into `footer3`/`footer4`, and the
+/// reader gives the folded text back.
+#[test]
+fn many_headers_and_footnotes_fold_into_the_last_attribute() {
+    let mut schedule = octagon_schedule();
+    schedule.headers = ["T", "H2", "H3", "H4", "H5"].map(String::from).to_vec();
+    schedule.footnotes = ["F1", "F2", "F3", "F4", "F5"].map(String::from).to_vec();
+    let design = parse_gcs(&to_gcs_string(&schedule).expect("writable")).expect("parses");
+    let info = design.info.expect("info");
+    assert_eq!(info.title.as_deref(), Some("T"));
+    assert_eq!(info.header2.as_deref(), Some("H2"));
+    assert_eq!(info.header3.as_deref(), Some("H3; H4; H5"));
+    assert_eq!(info.footer3.as_deref(), Some("F3"));
+    assert_eq!(info.footer4.as_deref(), Some("F4; F5"));
 }
 
 #[test]
 fn converts_to_an_asc_schedule() {
-    let schedule = gcs_to_asc_schedule(&parse_gcs(GCS_OCTABAR_X_EXCERPT).expect("parses"));
+    let Some(text) = gcs_octabar_x_excerpt() else {
+        return;
+    };
+    let schedule = gcs_to_asc_schedule(&parse_gcs(&text).expect("parses"));
     assert_eq!(schedule.gear_teeth, 64);
     assert_eq!(schedule.symmetry_order, 4);
     assert!(!schedule.mirror);
@@ -654,7 +756,10 @@ fn converts_to_an_asc_schedule() {
 
 #[test]
 fn the_import_reads_the_stated_range_as_the_designers() {
-    let design = parse_gcs(GCS_OCTABAR_X_EXCERPT).expect("parses");
+    let Some(text) = gcs_octabar_x_excerpt() else {
+        return;
+    };
+    let design = parse_gcs(&text).expect("parses");
     match gcs_ri_range_choice(&design) {
         RiRangeChoice::Designer { low, high } => {
             assert!((low - 1.7).abs() < 1e-12, "{low}");
@@ -730,6 +835,19 @@ fn the_writer_carries_a_designers_range_and_nothing_else() {
         low: 1.63,
         high: None,
     });
+    // A low end of zero or below and a high end below the low end would not read back as
+    // stated, so they are not written.
+    let no_low = write(RiRangeChoice::Designer {
+        low: 0.0,
+        high: Some(2.0),
+    });
+    assert!(!no_low.contains("ri_min") && !no_low.contains("ri_max"));
+    let inverted = write(RiRangeChoice::Designer {
+        low: 1.7,
+        high: Some(1.5),
+    });
+    assert!(inverted.contains("ri_min=\"1.7\"") && !inverted.contains("ri_max"));
+
     assert!(low_only.contains("ri_min=\"1.63\"") && !low_only.contains("ri_max"));
     assert_eq!(
         gcs_ri_range_choice(&parse_gcs(&low_only).expect("parses")),

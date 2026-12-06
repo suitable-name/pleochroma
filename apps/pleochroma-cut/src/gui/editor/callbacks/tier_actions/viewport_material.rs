@@ -162,7 +162,7 @@ fn apply_stone_width(
     }
 }
 
-/// The Stone tab's callbacks that need the open design: "Back to design", the stone width, the
+/// The Stone tab's callbacks that need the open design: "Back to design", the girdle width, the
 /// effects commit and reset, and the one-shot migration. (The printed-proportions panel is
 /// [`setup_printed_proportions_callback`].)
 pub(in crate::gui::editor) fn setup_stone_tab_callbacks(
@@ -226,7 +226,7 @@ fn setup_back_to_design_callback(
         });
 }
 
-/// The one stone width: the Stone tab's field and the Preform tab's Girdle Diameter are the
+/// The one girdle width: the Stone tab's field and the Preform tab's Girdle Width are the
 /// same design value; the planner's adopt action sets it through `stone_width_changed`.
 fn setup_stone_width_callbacks(
     ui: &MainWindow,

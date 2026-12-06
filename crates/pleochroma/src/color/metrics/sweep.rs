@@ -311,7 +311,9 @@ fn window_poses(max_tilt_deg: u16) -> WindowPoses {
 ///
 /// Every entry is the very pose of entry `90 +- tilt` of
 /// [`evaluate_all_axes_profiles_finished_threaded`], so a value is the same number whichever
-/// function traced it; table-up is traced once and written to all four axes. At 30 degrees that
+/// function traced it, except entry 90 (table-up) of every axis but the first: table-up is
+/// traced once and written to all four axes, so those take axis 0's pole and differ from the
+/// whole profile's by grid quantisation (`TILT_ANGLES_DEG`, see `profile.rs`). At 30 degrees that
 /// is 244 entries from 241 poses. From 90 degrees up it is the whole profile. `max_threads` is
 /// as in the whole-profile function. `cancel` is read between small batches of poses (and
 /// before each batch of the whole profile); `None` is returned only when it was set.
@@ -687,6 +689,33 @@ mod tests {
                 )
                 .is_none()
             );
+        }
+    }
+
+    /// A flag set while the trace runs (a few milliseconds in, long before any of these traces
+    /// could finish) stops it too: the flag is read between batches in a window and at every
+    /// evaluation of a whole profile.
+    #[test]
+    fn a_flag_set_mid_trace_gives_none() {
+        let planes = StandardGemCuts::standard_round_brilliant();
+        let material = GemMaterial::diamond();
+        for range in [30u16, 90] {
+            let cancelled = AtomicBool::new(false);
+            let window = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    cancelled.store(true, Ordering::Relaxed);
+                });
+                evaluate_tilt_window_finished_threaded(
+                    FinishedStone::polished(StoneGeometry::planes_only(&planes)),
+                    &material,
+                    studio(),
+                    Some(1),
+                    range,
+                    &cancelled,
+                )
+            });
+            assert!(window.is_none(), "range {range}");
         }
     }
 }

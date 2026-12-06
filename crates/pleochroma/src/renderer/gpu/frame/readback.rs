@@ -41,7 +41,7 @@ pub struct GpuReduceParams {
     pub(crate) _pad1: u32,
 }
 
-/// One double-buffered slot's GPU-reduced per-pixel XYZ output -- `reduce_xyz_main`'s destination
+/// One ring slot's GPU-reduced per-pixel XYZ output -- `reduce_xyz_main`'s destination
 /// buffer (see `reduce_xyz.wgsl`'s header comment).
 ///
 /// Alternated in lockstep with [`TransportOutputs`]/[`StagingSlot`] by
@@ -72,9 +72,9 @@ impl PixelXyzOutput {
     }
 }
 
-/// One persistent staging buffer backing one of [`GpuFrameRenderer::staging`]'s two slots.
+/// One persistent staging buffer backing one of [`GpuFrameRenderer::staging`]'s ring slots.
 ///
-/// The slots are double-buffered; a buffer is reused across every chunk of every frame, and
+/// The slots form a ring of R buffers (two by default); a buffer is reused across every chunk of every frame, and
 /// reallocated only when a chunk needs more capacity than it currently has (see
 /// [`GpuFrameRenderer::ensure_staging_capacity`]), mirroring how [`TransportOutputs`] is
 /// grown-never-shrunk across frames rather than reallocated per chunk.
@@ -115,7 +115,7 @@ pub const fn staging_needs_growth(current_capacity: usize, required: usize) -> b
 /// Like `compute::copy_to_staging`, but copies into an ALREADY-ALLOCATED `staging`
 /// buffer instead of creating a fresh one every call.
 ///
-/// [`GpuFrameRenderer::dispatch_chunk`] reuses one of its two persistent [`StagingSlot`]s
+/// [`GpuFrameRenderer::dispatch_chunk`] reuses one of its R persistent [`StagingSlot`]s
 /// across every chunk of a frame rather than allocating a fresh buffer per chunk.
 /// `staging` must already be sized for at least `count` `T`s -- guaranteed by
 /// [`GpuFrameRenderer::ensure_staging_capacity`], called once per `accumulate` call before
@@ -157,7 +157,7 @@ impl GpuFrameRenderer {
         self.check_device_error()?;
         let reduce_params_buf = self.reduce_params_buffers[staging_slot]
             .as_ref()
-            .expect("ensure_reduce_params_buffers just populated both slots");
+            .expect("ensure_reduce_params_buffers just populated every slot");
         let reduce_params = GpuReduceParams {
             num_pixels: count_u32(pixels_this_chunk),
             num_samples,
@@ -217,11 +217,15 @@ impl GpuFrameRenderer {
     ) -> Result<(), super::GpuFrameError> {
         self.check_device_error()?;
         let drain_began = timing::Mark::now();
-        let staging_buffer = &self.staging[chunk.staging_slot]
+        let slot = chunk.staging_slot;
+        if self.xyz_scratch.len() <= slot {
+            self.xyz_scratch.resize_with(slot + 1, Vec::new);
+        }
+        let staging_buffer = &self.staging[slot]
             .as_ref()
             .expect("dispatch_chunk populated this staging slot")
             .buffer;
-        // Reads into self.xyz_scratch (reused across chunks, see its field doc). The staging
+        // Reads into this slot's xyz_scratch (reused across chunks, see its field doc). The staging
         // buffer, xyz_scratch and ctx.device are disjoint fields, so these borrows coexist
         // under `&mut self`. Only the chunk's live prefix is copied, not the staging capacity.
         let live_floats = chunk.pixels_this_chunk * FLOATS_PER_TUPLE;
@@ -230,7 +234,7 @@ impl GpuFrameRenderer {
             staging_buffer,
             chunk.copy_index.clone(),
             &chunk.rx,
-            &mut self.xyz_scratch,
+            &mut self.xyz_scratch[slot],
             live_floats,
         );
         if matches!(
@@ -243,6 +247,7 @@ impl GpuFrameRenderer {
             // timing that sized it and wait once more with a longer bound before giving up.
             self.ns_per_tuple_ema = None;
             self.measured_chunk_tuples = None;
+            self.timing_inherited = false;
             let waited = self.ctx.device.poll(wgpu::PollType::Wait {
                 submission_index: Some(chunk.copy_index.clone()),
                 timeout: Some(SLOW_CHUNK_WAIT),
@@ -253,7 +258,7 @@ impl GpuFrameRenderer {
                     staging_buffer,
                     chunk.copy_index.clone(),
                     &chunk.rx,
-                    &mut self.xyz_scratch,
+                    &mut self.xyz_scratch[slot],
                     live_floats,
                 );
             }
@@ -263,21 +268,24 @@ impl GpuFrameRenderer {
         })?;
 
         let tuples_measured = chunk.pixels_this_chunk * spp as usize;
-        if tuples_measured > 0 && chunk.workload_key == self.last_scene_key {
-            self.measured_chunk_tuples = Some(tuples_measured);
+        if tuples_measured > 0 {
             let elapsed_ns = chunk.submitted_at.elapsed().as_nanos() as f64;
             let measured_ns_per_tuple = elapsed_ns / tuples_measured as f64;
-            self.ns_per_tuple_ema =
-                Some(self.ns_per_tuple_ema.map_or(measured_ns_per_tuple, |prev| {
-                    super::CHUNK_TIMING_EMA_ALPHA.mul_add(measured_ns_per_tuple - prev, prev)
-                }));
+            // The timing belongs to the picture that produced the chunk, which may no longer be
+            // the one prepared last (see `Self::record_chunk_timing`).
+            self.record_chunk_timing(
+                chunk.workload_key,
+                chunk.timing_owner,
+                tuples_measured,
+                measured_ns_per_tuple,
+            );
         }
 
-        // self.xyz_scratch holds `reduce_xyz_main`'s per-pixel sums (see dispatch_chunk's
+        // This slot's xyz_scratch holds `reduce_xyz_main`'s per-pixel sums (see dispatch_chunk's
         // "Why a second dispatch"), so each pixel is added directly.
         let mut accumulate = timing::Mark::now();
         if let Some(accum) = accum {
-            let xyz = &self.xyz_scratch;
+            let xyz = &self.xyz_scratch[slot];
             for local_pixel in 0..chunk.pixels_this_chunk {
                 let base = local_pixel * 3;
                 accum[chunk.first_pixel + local_pixel] +=

@@ -180,7 +180,7 @@ export global PropsModel {
     in property <bool> material-cleavage-warn: false;
 
     // The Material Details page (page 4). Rust fills them when the page opens and when the
-    // material, the custom materials or the stone width change.
+    // material, the custom materials or the girdle width change.
     in property <string> details-title: "";
     in property <string> details-subtitle: "";
     in property <[string]> details-chips;
@@ -220,7 +220,7 @@ export global PropsModel {
     in-out property <string> material-query: "";
     // The refractive-index override; empty means the material's own.
     in-out property <string> ri-text: "";
-    // The stone width in millimetres; empty means not set.
+    // The girdle width in millimetres; empty means not set.
     in-out property <string> width-text: "";
     in property <string> width-note: "";
     // Inclusion haze as the slider position 0..1 (the coefficient is 2 * position^2).
@@ -239,6 +239,7 @@ export global PropsModel {
     in property <[string]> axis-presets;
     in property <string> axis-summary: "";
     in property <bool> axis-biaxial: false;
+    in property <string> axis-biaxial-text: "";
     in-out property <bool> axis-second-on: false;
     in-out property <float> axis-second: 0;
     in property <bool> axis-material-default: false;

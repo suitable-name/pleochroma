@@ -97,8 +97,10 @@ fn cplx_sqrt_forward_branch(a: Cplx) -> Cplx {
     out.re = r * cos(theta);
     out.im = r * sin(theta);
     if (out.re < 0.0) {
+        // Mirrors the CPU: `re < 0` is `cos(pi/2)` rounding noise next to the negative real
+        // axis; `im` takes its magnitude (the forward branch) on either side of the axis.
         out.re = -out.re;
-        out.im = -out.im;
+        out.im = abs(out.im);
     }
     if (abs(out.re) < 1e-9 && out.im < 0.0) {
         out.re = -out.re;

@@ -33,10 +33,10 @@ fn follow(design: &mut Design, follower: usize, text: &str) {
     }
 }
 
-fn imported_with_follower() -> Design {
-    let mut design = imported_rbc();
+fn imported_with_follower() -> Option<Design> {
+    let mut design = imported_rbc()?;
     follow(&mut design, FOLLOWER, "B - 0.9");
-    design
+    Some(design)
 }
 
 fn yield_only() -> OptimizeConfig {
@@ -71,7 +71,9 @@ fn candidate_of(changes: Vec<AngleChange>) -> OptimizeCandidate {
 
 #[test]
 fn a_tier_that_follows_a_relation_is_never_free() {
-    let mut design = rbc_445();
+    let Some(mut design) = rbc_445() else {
+        return;
+    };
     assert!(free_tier_indices(&design).contains(&FOLLOWER));
     follow(&mut design, FOLLOWER, "B - 0.9");
     let free = free_tier_indices(&design);
@@ -81,7 +83,9 @@ fn a_tier_that_follows_a_relation_is_never_free() {
 
 #[test]
 fn a_tier_that_follows_a_relation_is_not_an_anchored_variable_either() {
-    let design = imported_with_follower();
+    let Some(design) = imported_with_follower() else {
+        return;
+    };
     let options = anchored_options(&design);
     assert!(
         options.anchor_hinges.contains_key(&FOLLOWER),
@@ -96,7 +100,9 @@ fn a_tier_that_follows_a_relation_is_not_an_anchored_variable_either() {
 
 #[test]
 fn writing_the_angle_of_a_tier_moves_the_tiers_that_follow_it() {
-    let design = imported_with_follower();
+    let Some(design) = imported_with_follower() else {
+        return;
+    };
     let options = anchored_options(&design);
     let (space, _free) = space_for(&design, &options);
 
@@ -113,7 +119,9 @@ fn writing_the_angle_of_a_tier_moves_the_tiers_that_follow_it() {
 #[test]
 fn a_candidate_whose_relations_cannot_be_satisfied_is_dropped() {
     // 29 + 80 is not a facet angle at all.
-    let mut design = imported_rbc();
+    let Some(mut design) = imported_rbc() else {
+        return;
+    };
     design.ensure_tier_ids();
     let relation = design.parse_relation("B + 80").expect("the text reads");
     let id = design.tier_ids[FOLLOWER];
@@ -121,7 +129,9 @@ fn a_candidate_whose_relations_cannot_be_satisfied_is_dropped() {
     assert!(!settle_relations(&mut design));
 
     // 29 + 60.6 is a facet angle, but past the 89.5 degrees the search keeps clear of.
-    let mut near_vertical = imported_rbc();
+    let Some(mut near_vertical) = imported_rbc() else {
+        return;
+    };
     near_vertical.ensure_tier_ids();
     let relation = near_vertical
         .parse_relation("B + 60.6")
@@ -133,7 +143,9 @@ fn a_candidate_whose_relations_cannot_be_satisfied_is_dropped() {
 
 #[test]
 fn a_design_without_relations_is_settled_untouched() {
-    let mut design = imported_rbc();
+    let Some(mut design) = imported_rbc() else {
+        return;
+    };
     let before = design.clone();
     assert!(settle_relations(&mut design));
     assert_eq!(design, before);
@@ -152,7 +164,9 @@ fn a_design_without_relations_is_settled_untouched() {
 /// state must list "C"'s depth.
 #[test]
 fn every_candidate_keeps_the_relation_and_never_lists_the_followers_angle() {
-    let design = imported_with_follower();
+    let Some(design) = imported_with_follower() else {
+        return;
+    };
     let MeetConstraint::ScaleReference(pinned_follower_mast) = design.tiers[FOLLOWER].constraint
     else {
         panic!("the imported follower is pinned");
@@ -268,7 +282,9 @@ fn every_candidate_keeps_the_relation_and_never_lists_the_followers_angle() {
 /// With several tiers free, the follower is still never a variable and never listed.
 #[test]
 fn a_run_with_many_free_tiers_never_changes_the_follower_directly() {
-    let design = imported_with_follower();
+    let Some(design) = imported_with_follower() else {
+        return;
+    };
     let mut options = anchored_options(&design);
     for index in free_tier_indices_with(&design, &options) {
         let angle = design.tiers[index].angle_deg;
@@ -295,7 +311,9 @@ fn a_run_with_many_free_tiers_never_changes_the_follower_directly() {
 
 #[test]
 fn uncertified_angle_changes_cannot_move_a_follower() {
-    let original = imported_with_follower();
+    let Some(original) = imported_with_follower() else {
+        return;
+    };
     let mut design = original.clone();
     let mut history = History::new();
     let found = candidate_of(vec![AngleChange {
@@ -311,7 +329,9 @@ fn uncertified_angle_changes_cannot_move_a_follower() {
 
 #[test]
 fn uncertified_angle_changes_cannot_bypass_the_network() {
-    let original = imported_rbc();
+    let Some(original) = imported_rbc() else {
+        return;
+    };
     let mut design = original.clone();
     let mut history = History::new();
     let found = candidate_of(vec![AngleChange {

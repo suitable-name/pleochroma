@@ -105,12 +105,24 @@ fn mean_and_se(v: &[f64]) -> (f64, f64) {
     (mean, (var / n).sqrt())
 }
 
+/// The population variance of `v` and its standard error `sqrt((m4 - var^2) / n)`, from the fourth
+/// central moment (the same estimate as `exit_splitting_tests::moments`; a heavy-tailed radiance
+/// makes it the only honest scale for "did the variance change").
+fn variance_and_se(v: &[f64]) -> (f64, f64) {
+    let n = v.len() as f64;
+    let mean = v.iter().sum::<f64>() / n;
+    let m2 = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
+    let m4 = v.iter().map(|x| (x - mean).powi(4)).sum::<f64>() / n;
+    (m2, (m2.mul_add(-m2, m4) / n).max(0.0).sqrt())
+}
+
 /// One XYZ component of `samples`, widened to `f64`.
 fn component(samples: &[Vec3], axis: usize) -> Vec<f64> {
     samples.iter().map(|xyz| f64::from(xyz[axis])).collect()
 }
 
-/// Collected against branching, on the same rays: the XYZ means must agree within one percent plus
+/// Collected against branching, on the same rays: the Y variance must not grow beyond three standard
+/// errors, and the XYZ means must agree within one percent plus
 /// three and a half standard errors of their difference (the tolerance of the exit-splitting test:
 /// both estimators ride a companion on the hero's path while its direction is within
 /// `DIRECTION_MATCH_COS_TOL`, and they lean on that approximation differently).
@@ -176,6 +188,22 @@ fn exit_collection_keeps_the_mean_within_a_percent() {
                          percent plus 3.5 standard errors ({se:.1e})"
                     );
                 }
+                // Collection must not add luminance noise: the Y variance of the collected arm
+                // exceeds the branching arm's by no more than three standard errors of the
+                // difference of the two (independent) variance estimates.
+                let (var_b, se_var_b) = variance_and_se(&component(&branching, 1));
+                let (var_c, se_var_c) = variance_and_se(&component(&collected, 1));
+                let se_var = se_var_b.hypot(se_var_c);
+                println!(
+                    "exit collection -- {name}, {max_bounces} bounces, ray {ray_idx}: Y variance \
+                     branching {var_b:.4e}, collected {var_c:.4e} (se {se_var:.1e})"
+                );
+                assert!(
+                    var_c - var_b <= 3.0 * se_var,
+                    "{name}, {max_bounces} bounces, ray {ray_idx}: collection raised the Y \
+                     variance from {var_b:.4e} to {var_c:.4e}, more than three standard errors \
+                     ({se_var:.1e}) of the difference"
+                );
             }
         }
     }

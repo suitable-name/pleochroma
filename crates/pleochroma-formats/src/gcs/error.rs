@@ -129,6 +129,8 @@ pub enum GcsParseError {
     UnterminatedElement {
         /// The element name (`"tier"`, `"facet"`, or `"render"`).
         name: &'static str,
+        /// 1-based line the element's opening tag started on.
+        line: usize,
     },
 }
 
@@ -200,8 +202,8 @@ impl fmt::Display for GcsParseError {
                 f,
                 "'<color>' attribute {attr:?} value {value:?} is not a finite number within 1e6"
             ),
-            Self::UnterminatedElement { name } => {
-                write!(f, "'<{name}>' was opened but never closed")
+            Self::UnterminatedElement { name, line } => {
+                write!(f, "line {line}: '<{name}>' was opened but never closed")
             }
         }
     }

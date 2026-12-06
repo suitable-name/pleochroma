@@ -3,10 +3,11 @@
 // Left: a small table with the table-up figures (and Contrast) of the "before" and the "after"
 // stone, the change between them and a word for it (better / worse / same), coloured
 // with the theme's success and danger tokens. Right: a few plain sentences about what
-// changed, and the "Tilt average" button, which adds three rows with the means over four
-// axes, tilted up to the Preferences range each way (±90° by default), under the caption
-// "Tilt average to ±90°" (a few seconds on a
-// worker thread, with a Cancel while it runs).
+// changed. The tilt average (three rows with the means over four axes, tilted up to the
+// Preferences range each way, ±90° by default, under the caption "Tilt average to ±90°") and the
+// pattern rating (three rows and the pair of maps) start by themselves as soon as the strip is
+// shown, a few seconds each on worker threads. The tilt run has a Cancel while it runs; the
+// "Tilt Average" and "Rate the Pattern" buttons start a run again after a Cancel or a failure.
 //
 // Everything comes from the `CompareModel` global of the window it is placed in; Rust
 // fills it (`gui::editor::compare::metrics`). The strip sizes itself from its rows, and
@@ -89,8 +90,8 @@ component ZoneKey inherits HorizontalLayout {
 }
 
 // The "Rate the Pattern" row: stands in place of the three pattern rows while a side has no pattern
-// figures. The button measures both sides on demand (about 66 units) and never runs by itself; while
-// it runs it is disabled and reads "Rating…".
+// figures. The rating (about 66 units) starts by itself with the comparison, and while it runs the
+// button is disabled and reads "Rating…"; after a failure the button starts it again.
 component RateRow inherits Rectangle {
     height: 26px;
     background: Theme.accent-cyan.with-alpha(0.14);
@@ -112,7 +113,7 @@ component RateRow inherits Rectangle {
                 width: 108px;
                 height: 22px;
                 text: CompareModel.pattern_state == 2 ? "Rating…" : "Rate the Pattern";
-                hint: "Measure the viewer's reflection, the static area and the light mix of both stones, rocked up to 6° under the grading tray. It takes a few seconds on a background thread and never starts by itself.";
+                hint: "Measure the viewer's reflection, the static area and the light mix of both stones, rocked up to 6° under the grading tray. It starts by itself with every comparison and takes a few seconds on a background thread; press it to try again after a failure.";
                 fill: Theme.surface-control;
                 hover_fill: Theme.surface-control-hover;
                 enabled: CompareModel.pattern_state == 1;
@@ -305,7 +306,7 @@ component MetricSummary inherits VerticalLayout {
             width: 120px;
             height: 24px;
             text: "Tilt Average";
-            hint: "Measure both stones over four tilt axes, tilted up " + TiltWindows.displayed_plain + " each way. It takes a few seconds on a background thread and adds three rows to the table.";
+            hint: "Measure both stones over four tilt axes, tilted up " + TiltWindows.displayed_plain + " each way, and add three rows to the table. It starts by itself with every comparison; press it to measure again after a Cancel or a failure.";
             fill: Theme.surface-control;
             hover_fill: Theme.surface-control-hover;
             enabled: CompareModel.tilt_available;

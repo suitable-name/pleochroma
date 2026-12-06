@@ -1016,9 +1016,12 @@ mod tests {
             "the thinnest end of the line: {line}"
         );
         assert!(line < band, "line {line}, band {band}");
-        let cams = built_from(&testing::asc("cams.asc", testing::CAMS_ASC));
-        let level = number(&cams, GIRDLE_LINE_KEY).expect("Cam's Portuguese has a girdle line");
-        assert!((2.85..2.95).contains(&level), "{level}");
+        // Cam's Portuguese comes from the design library; without it this part is skipped.
+        if let Some(text) = testing::cams_asc() {
+            let cams = built_from(&testing::asc("cams.asc", &text));
+            let level = number(&cams, GIRDLE_LINE_KEY).expect("Cam's Portuguese has a girdle line");
+            assert!((2.85..2.95).contains(&level), "{level}");
+        }
     }
 
     #[test]

@@ -131,6 +131,65 @@ fn building_a_tile_twice_gives_byte_identical_buffers() {
     assert_eq!(first.as_words(), second.as_words());
 }
 
+/// The word buffers of every tile of `builder`, built by `threads` workers that each take every
+/// `threads`-th tile.
+#[expect(
+    clippy::needless_collect,
+    reason = "every worker must be spawned before the first join, so the handles are collected first"
+)]
+fn all_tile_words(builder: &TileBuilder<'_, '_>, threads: u32) -> Vec<Vec<u32>> {
+    let count = builder.tile_count();
+    let parts: Vec<Vec<(u32, Vec<u32>)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..threads)
+            .map(|first| {
+                scope.spawn(move || {
+                    (first..count)
+                        .step_by(threads as usize)
+                        .map(|index| (index, builder.build_tile(index).as_words().to_vec()))
+                        .collect()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    let mut words = vec![Vec::new(); count as usize];
+    for (index, tile) in parts.into_iter().flatten() {
+        words[index as usize] = tile;
+    }
+    words
+}
+
+#[test]
+fn the_tile_buffers_do_not_depend_on_the_thread_count() {
+    let rig = Rig::cube_from_above(glass());
+    let scene = rig.scene(SIZE, 8);
+    let prepared = PreparedMaterial::new(&rig.material);
+    let settings = BuildSettings {
+        tile: 4,
+        k_max: 8,
+        ..BuildSettings::default()
+    };
+    let builder = TileBuilder::new(&scene, &prepared, &rig.soa, settings);
+    assert_eq!(builder.tile_count(), 9);
+    let single = all_tile_words(&builder, 1);
+    let four = all_tile_words(&builder, 4);
+    assert_eq!(single.len(), 9);
+    assert!(
+        single.iter().any(|words| {
+            TileCache::from_words(words.clone()).is_ok_and(|tile| tile.header().record_count > 0)
+        }),
+        "the cube's tiles hold records"
+    );
+    assert_eq!(single, four);
+}
+
 #[test]
 fn a_tile_past_the_last_one_is_empty() {
     let rig = Rig::cube_from_above(glass());

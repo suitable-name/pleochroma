@@ -267,7 +267,7 @@ nothing to stop at, and the verdict says so, for example:
 > 3 tiers have no meet point: P2 (0.12 mm off), P3 (0.26 mm off) and T (0.83 mm off). A cutter has to set their depth by measurement.
 
 The figure in brackets is how far the tier's facets pass from the nearest
-corner. A design without a girdle diameter gives it as a share of the
+corner. A design without a girdle width gives it as a share of the
 stone's size instead: "(1.2 % of the stone's size off)". On the sheet
 those rows give only their depth ("Cut to depth ..."). This is common after Optimize,
 which sets each depth for the best optics and not for a corner. **Snap to
@@ -321,7 +321,7 @@ do it:
 
 > The girdle is not level: it is 0.26 to 0.40 mm thick. P3 and C3 cut into it.
 
-A design without a girdle diameter gives the thickness as a share of the
+A design without a girdle width gives the thickness as a share of the
 stone's width. There is no Fix: move the named tiers' depth or angle until
 they stop at the girdle line, or keep the design as it is if the setting
 will hide the difference.

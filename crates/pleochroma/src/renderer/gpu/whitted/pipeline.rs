@@ -46,7 +46,7 @@ impl WhittedGpuRenderer {
     /// acquired or the shader fails validation.
     #[cfg_attr(
         target_arch = "wasm32",
-        allow(
+        expect(
             clippy::future_not_send,
             reason = "wgpu's web backend futures are inherently !Send (browser-side Rc \
                       handles); wasm32-unknown-unknown has no second thread regardless"
@@ -67,16 +67,16 @@ impl WhittedGpuRenderer {
     /// storage buffers or the shader fails validation.
     #[cfg_attr(
         target_arch = "wasm32",
-        allow(
+        expect(
             clippy::future_not_send,
             reason = "wgpu's web backend futures are inherently !Send (browser-side Rc \
                       handles); wasm32-unknown-unknown has no second thread regardless"
         )
     )]
     pub async fn from_context_async(ctx: GpuContext) -> Result<Self, WhittedGpuError> {
-        if ctx.device.limits().max_storage_buffers_per_shader_stage < super::STORAGE_BUFFERS {
+        if !super::limits_admit(&ctx.device.limits()) {
             return Err(WhittedGpuError::Declined(
-                "Ray-Traced needs four storage buffers".into(),
+                "Ray-Traced needs four storage and seven total buffer bindings".into(),
             ));
         }
         diag::set_prepare(Engine::RayTraced, PrepareStep::BuildingShaders, 0, 1);

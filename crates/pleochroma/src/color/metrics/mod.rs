@@ -214,9 +214,9 @@ pub use evaluate::{
 };
 pub use finished::FinishedStone;
 pub use pattern::{
-    CellState, PATTERN_MODEL_VERSION, PatternCell, PatternPose, PatternRequest, PatternStack,
-    REGION_CENTER, REGION_MID, REGION_OFF_STONE, REGION_RIM, evaluate_pattern_stack_finished,
-    pattern_cell_point, pattern_grid_half_extent,
+    CellState, MAX_PATTERN_GRID, PATTERN_MODEL_VERSION, PatternCell, PatternPose, PatternRequest,
+    PatternStack, REGION_CENTER, REGION_MID, REGION_OFF_STONE, REGION_RIM,
+    evaluate_pattern_stack_finished, pattern_cell_point, pattern_grid_half_extent,
 };
 pub use pattern_figures::{PatternFigures, RegionFigures, dark_pocket_pct, pattern_figures};
 pub use pattern_tone::{REGION_LIGHTNESS_GRID, evaluate_region_lightness_finished};

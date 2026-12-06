@@ -4,18 +4,15 @@
 use glam::Vec3;
 
 use super::{
-    AdaptiveRun, AdaptiveSettings, ConvergenceMap, LiveTiles, NoiseMetric, Pass,
+    AdaptiveRun, AdaptiveSettings, ConvergenceMap, LiveTiles, NoiseMetric,
     metric::{
         live_tile_noises, live_tile_noises_with_offset, pixel_error, pixel_error_with_offset,
         tile_measure, tile_measure_with_offset,
     },
     tests_metric::unit,
+    tests_support::{HEIGHT, WIDTH, clean_left_noisy_right, trace_pass},
 };
 
-/// Frame of three 16-pixel tiles in a row.
-const WIDTH: u32 = 48;
-/// Frame height.
-const HEIGHT: u32 = 16;
 /// Pixels of the frame.
 const PIXELS: usize = (WIDTH * HEIGHT) as usize;
 /// Samples per pixel of the metric tests.
@@ -37,15 +34,6 @@ const fn settings() -> AdaptiveSettings {
     }
 }
 
-/// Samples that are exactly 0.5 in the left two tiles and wild noise in the right one.
-fn clean_left_noisy_right(x: u32, y: u32, sample: u32) -> Vec3 {
-    if x < 32 {
-        Vec3::splat(0.5)
-    } else {
-        Vec3::splat(unit(y * WIDTH + x, sample) * 4.0)
-    }
-}
-
 /// Noise in every tile.
 fn noisy_everywhere(x: u32, y: u32, sample: u32) -> Vec3 {
     Vec3::new(
@@ -53,30 +41,6 @@ fn noisy_everywhere(x: u32, y: u32, sample: u32) -> Vec3 {
         unit(y * WIDTH + x, sample + 1000),
         unit(y * WIDTH + x, sample + 2000),
     )
-}
-
-/// Traces `pass` with `value(x, y, sample)` into the buffers, as the pass contract says.
-fn trace_pass(
-    pass: &Pass,
-    value: &dyn Fn(u32, u32, u32) -> Vec3,
-    sum: &mut [Vec3],
-    half_b: &mut [Vec3],
-) {
-    for &tile in pass.live.indices() {
-        let (x0, y0, x1, y1) = pass.live.tile_rect(tile);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let pixel = (y * WIDTH + x) as usize;
-                for sample in pass.first_sample..pass.first_sample + pass.spp {
-                    let v = value(x, y, sample);
-                    sum[pixel] += v;
-                    if !sample.is_multiple_of(2) {
-                        half_b[pixel] += v;
-                    }
-                }
-            }
-        }
-    }
 }
 
 /// `SAMPLES` noisy samples of every pixel of the frame: `(sum, half_b)`.
@@ -279,7 +243,7 @@ fn drive(
     let mut sum = vec![Vec3::ZERO; PIXELS];
     let mut half_b = vec![Vec3::ZERO; PIXELS];
     while let Some(pass) = run.next_pass() {
-        trace_pass(&pass, value, &mut sum, &mut half_b);
+        trace_pass(&pass, WIDTH, value, &mut sum, &mut half_b);
         finish(&mut run, &sum, &half_b);
     }
     (run, sum, half_b)
@@ -332,7 +296,7 @@ fn a_restricted_run_only_ever_sees_its_tiles_live() {
     let (mut sum, mut half_b) = (vec![Vec3::ZERO; PIXELS], vec![Vec3::ZERO; PIXELS]);
     while let Some(pass) = run.next_pass() {
         seen.push(pass.live.indices().to_vec());
-        trace_pass(&pass, &clean_left_noisy_right, &mut sum, &mut half_b);
+        trace_pass(&pass, WIDTH, &clean_left_noisy_right, &mut sum, &mut half_b);
         run.finish_pass(&sum, &half_b, 1.0);
     }
     assert_ne!(seen.len(), 0);

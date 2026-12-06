@@ -29,6 +29,8 @@ use glam::Vec3;
 mod interval;
 mod pack;
 
+#[cfg(test)]
+pub(crate) use interval::{PARALLEL_EPS, TANGENT_EPS};
 use interval::{ball_interval, frustum_interval, wedge_interval};
 pub use pack::{
     GPU_MAX_TOOL_PRIMITIVES, TOOL_RECORD_VECS, pack_planes_and_tools, pack_tool_record,
@@ -255,14 +257,12 @@ impl Pieces {
     }
 
     fn push(&mut self, p: Piece) {
-        debug_assert!(
+        assert!(
             self.len < MAX_PIECES,
             "tool decomposes into too many pieces"
         );
-        if self.len < MAX_PIECES {
-            self.items[self.len] = p;
-            self.len += 1;
-        }
+        self.items[self.len] = p;
+        self.len += 1;
     }
 
     fn as_slice(&self) -> &[Piece] {
@@ -306,7 +306,7 @@ impl Piece {
         clippy::manual_midpoint,
         reason = "pinned reference arithmetic: plain f32 `0.5 * (a + b)` (`f32::midpoint` widens through f64)"
     )]
-    #[allow(
+    #[expect(
         clippy::suboptimal_flops,
         reason = "pinned reference arithmetic: unfused products (`mul_add` rounds once and moves the last bit)"
     )]
@@ -459,7 +459,12 @@ impl ToolPrimitive {
     #[must_use]
     pub fn with_sweep(mut self, sweep: ToolSweep, half_stroke: f32, dir: Vec3) -> Self {
         self.sweep_kind = sweep as u32;
-        self.profile[2] = half_stroke;
+        // No sweep, no stroke: a leftover stroke lane would only loosen the GPU bounds.
+        self.profile[2] = if sweep == ToolSweep::None {
+            0.0
+        } else {
+            half_stroke
+        };
         self.sweep_dir = if sweep == ToolSweep::AcrossAxis {
             [dir.x, dir.y, dir.z, 0.0]
         } else {
@@ -486,7 +491,7 @@ impl ToolPrimitive {
     /// `w` lanes zero, kinds known, and radius lanes consistent for the kind (a
     /// lane the kind does not read is zero or equals the radius it stands for; a
     /// bicone's rim reaches the mean of its end radii, so the pieces are a convex
-    /// union).
+    /// union). The stroke lane is ignored under [`ToolSweep::None`].
     ///
     /// # Errors
     ///
@@ -571,6 +576,7 @@ impl ToolPrimitive {
             r_hi,
         };
         match kind {
+            // Ball never reaches here: `pieces()` handles it before calling `segments()`.
             ToolKind::Ball | ToolKind::Cylinder => (
                 [seg(-hl, hl, rim, rim), seg(0.0, 0.0, 0.0, 0.0)],
                 1,
@@ -684,6 +690,11 @@ impl ToolPrimitive {
     }
 
     /// Analytic inside test, used by tests and debug assertions.
+    ///
+    /// # Preconditions
+    ///
+    /// Assumes [`Self::validate`] is `Ok`. An unknown kind or sweep gives `false`; other
+    /// invalid lanes give unspecified, possibly NaN, results.
     #[must_use]
     pub fn contains(&self, p: Vec3) -> bool {
         self.pieces()
@@ -709,7 +720,12 @@ impl ToolPrimitive {
     ///
     /// For a union the owner of the surface point is the piece whose surface it
     /// is closest to; at a seam between pieces that is a tie and the first
-    /// piece wins, deterministically.
+    /// piece wins, deterministically. An unknown kind or sweep gives `Vec3::Z`.
+    ///
+    /// # Preconditions
+    ///
+    /// Assumes [`Self::validate`] is `Ok`; other invalid lanes give unspecified, possibly
+    /// NaN, results.
     #[must_use]
     pub fn outward_normal(&self, p: Vec3) -> Vec3 {
         let Some(ps) = self.pieces() else {
@@ -729,6 +745,11 @@ impl ToolPrimitive {
     ///
     /// `[min c, max d]` over the convex pieces; valid because the union of the
     /// pieces is convex (a Minkowski sum of a convex tool with a segment).
+    ///
+    /// # Preconditions
+    ///
+    /// Assumes [`Self::validate`] is `Ok`. An unknown kind or sweep gives `None`; other
+    /// invalid lanes give unspecified, possibly NaN, results.
     #[must_use]
     pub fn ray_interval(&self, ray: Ray) -> Option<(f32, f32)> {
         let ps = self.pieces()?;

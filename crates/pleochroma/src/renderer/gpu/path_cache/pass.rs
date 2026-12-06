@@ -695,7 +695,7 @@ impl GpuFrameRenderer {
                 } else {
                     FIRED_CAPACITY_MAX
                 };
-                chunk_pixels = chunk_pixels.min((entries / state.spp as usize).max(1));
+                chunk_pixels = fire_limited_pixels(chunk_pixels, entries, state.spp);
             }
             let pixels_this_chunk = chunk_pixels.min(count - first);
             let started = Instant::now();
@@ -711,7 +711,7 @@ impl GpuFrameRenderer {
             self.finish_cached_chunk(submitted, job, progress, (first, pixels_this_chunk), sums)?;
             // A chunk cut short by the end of the slab says nothing about the next slab's size.
             if pixels_this_chunk == chunk_pixels {
-                self.record_chunk_timing(started, pixels_this_chunk * state.spp as usize);
+                self.record_live_chunk_timing(started, pixels_this_chunk * state.spp as usize);
             }
             first += pixels_this_chunk;
             chunk_index += 1;
@@ -1089,11 +1089,7 @@ impl GpuFrameRenderer {
         if fired_count == 0 {
             return Ok(());
         }
-        if fired_count > *capacity {
-            return Err(GpuFrameError::LivePassUnavailable(format!(
-                "{fired_count} fired samples overflow a list of {capacity}"
-            )));
-        }
+        checked_fired_count(fired_count, *capacity)?;
         let (staging, index) = compute::copy_to_staging::<u32>(
             device,
             queue,
@@ -1109,6 +1105,26 @@ impl GpuFrameRenderer {
     }
 }
 
+/// The pixels of a chunk that may fire: `chunk_pixels`, cut so the chunk's `spp` samples per
+/// pixel fit `entries` fired-list entries; at least one pixel.
+fn fire_limited_pixels(chunk_pixels: usize, entries: usize, spp: u32) -> usize {
+    chunk_pixels.min((entries / spp as usize).max(1))
+}
+
+/// The fired count the shader reported, when the list of `capacity` entries holds it.
+///
+/// # Errors
+///
+/// [`GpuFrameError::LivePassUnavailable`] when `count` exceeds `capacity`.
+fn checked_fired_count(count: usize, capacity: usize) -> Result<usize, GpuFrameError> {
+    if count > capacity {
+        return Err(GpuFrameError::LivePassUnavailable(format!(
+            "{count} fired samples overflow a list of {capacity}"
+        )));
+    }
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use naga::{
@@ -1117,8 +1133,8 @@ mod tests {
     };
 
     use super::{
-        BIND_FIRED, BIND_PARAMS, BIND_PIXELS, BIND_TILE_OFFSETS, BIND_WORDS, GpuPhaseBParams,
-        completion_source_for,
+        BIND_FIRED, BIND_PARAMS, BIND_PIXELS, BIND_TILE_OFFSETS, BIND_WORDS, GpuFrameError,
+        GpuPhaseBParams, checked_fired_count, completion_source_for, fire_limited_pixels,
     };
     use crate::{
         optics::tables::OPTICS_TABLES_BINDING,
@@ -1213,5 +1229,27 @@ mod tests {
     #[test]
     fn the_pass_parameters_are_32_bytes() {
         assert_eq!(size_of::<GpuPhaseBParams>(), 32);
+    }
+
+    #[test]
+    fn a_chunk_is_cut_to_the_pixels_whose_samples_fit_the_fired_list() {
+        // Fewer entries than samples of one pixel: still one pixel.
+        assert_eq!(fire_limited_pixels(1000, 3, 8), 1);
+        assert_eq!(fire_limited_pixels(1000, 0, 8), 1);
+        // Floor division: 100 entries hold 12 pixels of 8 samples.
+        assert_eq!(fire_limited_pixels(1000, 100, 8), 12);
+        // A list larger than the chunk needs does not clamp it.
+        assert_eq!(fire_limited_pixels(50, 1_000_000, 8), 50);
+        assert_eq!(fire_limited_pixels(12, 100, 8), 12);
+    }
+
+    #[test]
+    fn a_fired_count_over_the_capacity_is_refused() {
+        assert!(matches!(checked_fired_count(0, 16), Ok(0)));
+        assert!(matches!(checked_fired_count(16, 16), Ok(16)));
+        assert!(matches!(
+            checked_fired_count(17, 16),
+            Err(GpuFrameError::LivePassUnavailable(_))
+        ));
     }
 }

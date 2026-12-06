@@ -37,7 +37,22 @@
 //!   thickness/table width straddles the target, then bisecting to a tolerance of
 //!   `1e-4` of the girdle diameter. [`TargetResolveError::CannotBracket`] when the
 //!   search exhausts its budget without finding two measurable points that straddle
-//!   the target (e.g. a target wider than the preform itself allows).
+//!   the target (e.g. a target wider than the preform itself allows), and
+//!   [`TargetResolveError::GirdleOutOfReach`] for the case the next section explains.
+//!
+//! # A girdle thickness on a crown or pavilion tier
+//!
+//! The search moves only the tier that carries the target. A crown or pavilion facet can
+//! only cut the girdle thinner: it never makes the girdle thicker than the other tiers leave
+//! it. When another tier with a fixed scale value also reaches the girdle (the crown facets
+//! between this tier's, say), the girdle there stays as that tier leaves it, so a thicker
+//! girdle is out of reach. When every trial measured a thinner girdle than the target, the
+//! error says so, names the thickest girdle measured and points at the girdle tier, which
+//! moves the girdle in or out and so changes its thickness everywhere.
+//!
+//! A seed that leaves the tier clear of the stone (the editor's placeholder puts a crown tier
+//! far above the crown) measures the same figure at its nudge: the search then moves the
+//! tier in, the only way it can reach the girdle.
 //!
 //! # Several targets on one design
 //!
@@ -172,7 +187,7 @@ use pleochroma::geometry::{
         measure_solid,
     },
 };
-use std::collections::BTreeMap;
+use std::{cell::Cell, collections::BTreeMap};
 
 /// One authoring-level target a cutter states in real units, resolved to a
 /// [`MeetConstraint::ScaleReference`] before solving -- see the module docs.
@@ -188,7 +203,8 @@ pub enum TierTarget {
     /// a girdle line. Ordinarily authored on the tier
     /// `pleochroma::geometry::meet_solver::classify_blocks` would call the
     /// girdle (angle at or near 90 degrees), but this resolves the same way
-    /// regardless of which tier carries it.
+    /// regardless of which tier carries it (a crown or pavilion tier can only thin the
+    /// girdle, see the module docs).
     GirdleThicknessMm(f64),
     /// "This design's table should be `_` mm wide" -- bisects the target
     /// tier's own mast until the table facet's own measured width (derived
@@ -253,6 +269,15 @@ pub enum TargetResolveError {
     /// stopped measuring as a closed solid partway through the search --
     /// nothing this crate should loop forever chasing.
     CannotBracket { tier_index: usize },
+    /// A girdle thickness on a crown or pavilion tier that is thicker than every trial of the
+    /// tier measured: such a tier only makes the girdle thinner than the other tiers leave it
+    /// (see the module docs). `wanted` is the target and `closest` the thickest girdle a
+    /// trial measured, both written as the status strip shows them (`"3%"`, `"0.21 mm"`).
+    GirdleOutOfReach {
+        tier_index: usize,
+        wanted: String,
+        closest: String,
+    },
     /// A [`TierTarget::DepthMm`] turn solved, but the design did not
     /// measure as a real closed solid (or measured a non-positive width), so
     /// there is no `width_axis` to derive a scale from.
@@ -284,12 +309,25 @@ impl std::fmt::Display for TargetResolveError {
         match self {
             Self::MissingGirdleDiameter => write!(
                 f,
-                "a millimeter target needs a girdle diameter -- set one in Design settings"
+                "a millimeter target needs a girdle width -- set Girdle Width (mm) on the \
+                 Preform tab"
             ),
             Self::CannotBracket { tier_index } => write!(
                 f,
                 "tier {}'s target could not be bracketed -- widen or remove it",
                 tier_index + 1
+            ),
+            Self::GirdleOutOfReach {
+                tier_index,
+                wanted,
+                closest,
+            } => write!(
+                f,
+                "tier {tier}'s girdle thickness of {wanted} is out of reach: moving tier {tier} \
+                 gives {closest} at most. A crown or pavilion tier only makes the girdle \
+                 thinner -- put the thickness on the girdle tier, or let the tiers that reach \
+                 the girdle meet tier {tier}",
+                tier = tier_index + 1
             ),
             Self::CannotMeasure { tier_index } => write!(
                 f,
@@ -608,6 +646,126 @@ fn take_turn(
     Ok((mast, true))
 }
 
+/// A nudge that moves the figure by no more than this share of the stone size counts as
+/// flat ([`bisect_tier_mast`]): the tier does not reach what is measured.
+const FLAT_SHARE: f64 = 1e-10;
+
+/// `value` or `kept`, whichever lies nearer `target`; `value` when nothing is kept yet.
+fn nearer(kept: Option<f64>, value: f64, target: f64) -> f64 {
+    kept.filter(|kept_value| (kept_value - target).abs() <= (value - target).abs())
+        .unwrap_or(value)
+}
+
+/// `value` with at most two decimals and no trailing zeros: `3`, `1.4`, `0.21`.
+fn short_number(value: f64) -> String {
+    let text = format!("{value:.2}");
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// The error of a target whose expansion found no sign flip ([`bisect_tier_mast`]).
+///
+/// A girdle thickness on a crown or pavilion tier above `closest`, the measured figure nearest
+/// `target_mm` (both in millimeters through `girdle_mm`), is
+/// [`TargetResolveError::GirdleOutOfReach`], its figures written as the target was typed: a
+/// share of the width in percent, a length in millimeters. Anything else, and a search that
+/// measured nothing, is [`TargetResolveError::CannotBracket`]: a figure on the near side of
+/// the trials may still lie in a narrow stretch of masts the expansion stepped over.
+fn out_of_reach(
+    design: &Design,
+    turn: PendingTarget,
+    figure: Figure,
+    closest: Option<f64>,
+    target_mm: f64,
+    girdle_mm: f64,
+) -> TargetResolveError {
+    let tier_index = turn.tier_index;
+    let on_crown_or_pavilion = classify_blocks(&design.meet_tier_inputs())
+        .get(tier_index)
+        .is_some_and(|block| block != &Block::Girdle);
+    let Some(closest) = closest.filter(|thickest| {
+        figure == Figure::GirdleThickness && on_crown_or_pavilion && target_mm > *thickest
+    }) else {
+        return TargetResolveError::CannotBracket { tier_index };
+    };
+    let share = !turn.target.is_millimeters();
+    let written = |mm: f64| {
+        if share {
+            format!("{}%", short_number(mm / girdle_mm * 100.0))
+        } else {
+            format!("{} mm", short_number(mm))
+        }
+    };
+    TargetResolveError::GirdleOutOfReach {
+        tier_index,
+        wanted: written(target_mm),
+        closest: written(closest),
+    }
+}
+
+/// One trial of [`bisect_tier_mast`]: the figure in millimeters with the tier at a mast,
+/// `None` when the trial does not measure.
+type Measure<'a> = dyn Fn(f64) -> Result<Option<f64>, TargetResolveError> + 'a;
+
+/// An anchor point known to measure, with its figure: `seed` itself, else walked toward zero
+/// from it by halving (a table seeded above the crown's apex, say). `None` when sixteen
+/// halvings still do not measure.
+fn measured_anchor(
+    measure: &Measure<'_>,
+    seed: f64,
+) -> Result<Option<(f64, f64)>, TargetResolveError> {
+    let mut anchor = seed;
+    let mut anchor_val = measure(anchor)?;
+    let mut shrink_tries = 0;
+    while anchor_val.is_none() && shrink_tries < 16 {
+        anchor *= 0.5;
+        anchor_val = measure(anchor)?;
+        shrink_tries += 1;
+    }
+    Ok(anchor_val.map(|value| (anchor, value)))
+}
+
+/// Which way [`bisect_tier_mast`]'s expansion moves the mast, and the nudge that told it.
+struct Nudge {
+    /// Whether the expansion grows the mast.
+    grow_mast: bool,
+    /// The nudge's own step of mast.
+    epsilon: f64,
+    /// The figure at `anchor + epsilon`, `None` when it did not measure.
+    nudged: Option<f64>,
+}
+
+/// The direction of the expansion from `anchor`, whose figure `anchor_val` is `anchor_diff`
+/// from the target: see "Direction is measured, never assumed" on [`bisect_tier_mast`].
+///
+/// A small (0.1%) nudge measures whether the figure grows as the mast grows, small enough
+/// not to overshoot a narrow measurable window itself. A nudge that does not measure tries
+/// the opposite tiny nudge before giving up and defaulting to growing the mast. A flat
+/// nudge ([`FLAT_SHARE`] of `girdle_mm`) moves the tier in.
+fn expansion_direction(
+    measure: &Measure<'_>,
+    anchor: f64,
+    anchor_val: f64,
+    anchor_diff: f64,
+    girdle_mm: f64,
+) -> Result<Nudge, TargetResolveError> {
+    let epsilon = (anchor * 1e-3).max(1e-9);
+    let nudged = measure(anchor + epsilon)?;
+    let increases = match nudged {
+        Some(v) => v > anchor_val,
+        None => measure((anchor - epsilon).max(1e-9))?.is_none_or(|v| v < anchor_val),
+    };
+    // The figure has to grow (`anchor_diff < 0.0`) or shrink (`anchor_diff > 0.0`); with
+    // whether it grows as the mast grows, that is the way to move the mast. A flat nudge
+    // says the tier does not reach the figure: only moving it in can.
+    let flat = nudged
+        .is_some_and(|value| (value - anchor_val).abs() <= FLAT_SHARE * girdle_mm.abs().max(1e-6));
+    Ok(Nudge {
+        grow_mast: !flat && increases == (anchor_diff < 0.0),
+        epsilon,
+        nudged,
+    })
+}
+
 /// Brackets tier `tier_index`'s own mast around `seed_mast`: the tier's seed on its first
 /// turn ([`target_seed_mast`], never `0.0`: a girdle or table facet at mast `0.0` sits on the
 /// stone's axis and does not measure as a closed solid, so no target could be bracketed
@@ -621,6 +779,11 @@ fn take_turn(
 /// (does the figure increase with mast?), combined with which side of `target_mm` the
 /// seed's own figure sits on.
 ///
+/// A nudge that leaves the figure where it was ([`FLAT_SHARE`]) means the tier does not
+/// reach what is measured: a crown facet seeded above the crown, say. Moving it further out
+/// changes nothing, so the search moves it in (a smaller mast), whichever side of the
+/// target the figure sits on.
+///
 /// # Algorithm
 ///
 /// A seed whose figure is already within `1e-4 * girdle_mm` of `target_mm` is returned
@@ -631,7 +794,9 @@ fn take_turn(
 /// between the two bracket ends -- at
 /// most 20 expansion steps plus 24 bisection steps. A trial mast that fails to measure
 /// (solve failure, non-closed solid, or a solid without this figure) is walked back halfway
-/// toward the last point that did measure. Only exhausting the search budget reports
+/// toward the last point that did measure. Only exhausting the search budget reports an
+/// error: [`TargetResolveError::GirdleOutOfReach`] for a girdle thickness on a crown or
+/// pavilion tier that every trial measured thinner ([`out_of_reach`]), else
 /// [`TargetResolveError::CannotBracket`].
 ///
 /// [`Start::Seed`] doubles the mast each expansion step and stops at the tolerance.
@@ -653,8 +818,16 @@ fn bisect_tier_mast(
         ..
     } = turn;
     let bracket_err = || TargetResolveError::CannotBracket { tier_index };
-    let measure =
-        |mast: f64| measured_value_mm(design, tier_index, mast, girdle_mm, figure, control);
+    // The measured figure nearest the target so far: what an out-of-reach target reports.
+    let closest: Cell<Option<f64>> = Cell::new(None);
+    let measure = |mast: f64| -> Result<Option<f64>, TargetResolveError> {
+        let value = measured_value_mm(design, tier_index, mast, girdle_mm, figure, control)?;
+        if let Some(value) = value {
+            closest.set(Some(nearer(closest.get(), value, target_mm)));
+        }
+        Ok(value)
+    };
+    let unreached = || out_of_reach(design, turn, figure, closest.get(), target_mm, girdle_mm);
     let tolerance = 1e-4 * girdle_mm.abs().max(1e-6);
     // What a search that has to move the tier stops at.
     let aim = match start {
@@ -668,38 +841,16 @@ fn bisect_tier_mast(
         1.0
     };
 
-    // An anchor point known to measure, walked toward zero from `seed` (halving) when
-    // `seed` itself does not -- e.g. a table seeded above the crown's apex.
-    let mut anchor = seed;
-    let mut anchor_val = measure(anchor)?;
-    let mut shrink_tries = 0;
-    while anchor_val.is_none() && shrink_tries < 16 {
-        anchor *= 0.5;
-        anchor_val = measure(anchor)?;
-        shrink_tries += 1;
-    }
-    let anchor_val = anchor_val.ok_or_else(bracket_err)?;
+    let (anchor, anchor_val) = measured_anchor(&measure, seed)?.ok_or_else(bracket_err)?;
     let anchor_diff = anchor_val - target_mm;
     if anchor_diff.abs() <= tolerance {
         return Ok(anchor);
     }
-
-    // Which mast direction moves the measured figure toward `target_mm` --
-    // measured with a small (0.1%) nudge rather than assumed, and small enough
-    // not to overshoot a narrow measurable window itself (see "Direction is
-    // measured" above). `increases`: `true` if the figure grows as mast grows
-    // near `anchor`. `None` (the nudge itself did not measure) tries the
-    // opposite tiny nudge before giving up and defaulting to growing the mast.
-    let epsilon = (anchor * 1e-3).max(1e-9);
-    let nudged = measure(anchor + epsilon)?;
-    let increases = match nudged {
-        Some(v) => v > anchor_val,
-        None => measure((anchor - epsilon).max(1e-9))?.is_none_or(|v| v < anchor_val),
-    };
-    // We need the figure to grow (`anchor_diff < 0.0`) or shrink
-    // (`anchor_diff > 0.0`) to reach `target_mm`; combined with whether it
-    // grows or shrinks as mast grows, that tells us which way to move mast.
-    let grow_mast = increases == (anchor_diff < 0.0);
+    let Nudge {
+        grow_mast,
+        epsilon,
+        nudged,
+    } = expansion_direction(&measure, anchor, anchor_val, anchor_diff, girdle_mm)?;
 
     // Expand in that direction until the SIGN of `measured - target_mm` flips. `reach` is
     // the ratio of the next step: `2.0` throughout from a seed, and from the slope's own
@@ -728,7 +879,7 @@ fn bisect_tier_mast(
             retries += 1;
         }
         let Some(v) = value else {
-            return Err(bracket_err());
+            return Err(unreached());
         };
         last_good = next;
         probe = next;
@@ -742,7 +893,7 @@ fn bisect_tier_mast(
         }
     }
     let Some((bound_mast, bound_diff)) = bound else {
-        return Err(bracket_err());
+        return Err(unreached());
     };
 
     // `below`/`above` name which SIDE of `target_mm` each bracket end sits on

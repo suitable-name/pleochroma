@@ -2,11 +2,10 @@
 //! records label paths the way the analytical map's predicates do.
 
 use super::super::{
-    super::{
-        camera::Ray, environment::LightingPreset, intersect::build_plane_soa, sampling::hash_u32,
-    },
-    PathEvents, PathTermination, trace_spectral_ray_attributed_soa_geom,
-    trace_spectral_ray_with_finish_soa_geom,
+    super::{camera::Ray, environment::LightingPreset, intersect::build_plane_soa},
+    PathEvents, PathTermination,
+    test_support::{bits, ray_for, seeded},
+    trace_spectral_ray_attributed_soa_geom, trace_spectral_ray_with_finish_soa_geom,
 };
 use crate::{
     color::metrics::{
@@ -18,24 +17,8 @@ use crate::{
 };
 use glam::Vec3;
 
-/// A uniform `[-0.5, 0.5)` draw for sample `i` and `salt`.
-fn centred(i: u32, salt: u32) -> f32 {
-    (hash_u32(i ^ salt) as f32) / 4_294_967_295.0 - 0.5
-}
-
-/// An oblique camera ray from above that mostly meets the stone, varied per `i`.
-fn ray_for(i: u32) -> Ray {
-    Ray {
-        origin: Vec3::new(centred(i, 0x1111) * 1.4, 2.5, centred(i, 0x2222) * 1.4),
-        dir: Vec3::new(centred(i, 0x3333) * 0.8, -1.0, centred(i, 0x4444) * 0.8).normalize(),
-    }
-}
-
-/// The seed and hero draw of sample `i`, the way the existing transport tests make them.
-fn seed_and_hero(i: u32) -> (u32, f32) {
-    let seed = 9000 + i;
-    (seed, (hash_u32(seed) as f32) / 4_294_967_295.0)
-}
+/// First seed of this file's sample sequence.
+const SEED_BASE: u32 = 9000;
 
 /// Traces sample `i` of `ray` plainly and attributed, returning both results.
 fn both(
@@ -49,7 +32,7 @@ fn both(
     let plane_soa = build_plane_soa(&planes);
     let geom = StoneGeometry::planes_only(&planes);
     let fluorescence = Fluorescence::none();
-    let (seed, hero) = seed_and_hero(i);
+    let (seed, hero) = seeded(SEED_BASE, i);
     let plain = trace_spectral_ray_with_finish_soa_geom(
         ray,
         geom,
@@ -77,10 +60,6 @@ fn both(
         None,
     );
     (plain, attributed, events)
-}
-
-fn bits(v: Vec3) -> [u32; 3] {
-    v.to_array().map(f32::to_bits)
 }
 
 /// The recorder only observes: 10 000 rays over three materials give the same bits with and
@@ -233,8 +212,8 @@ fn russian_roulette_and_scatter_are_reasons() {
 
 /// How often the spectral hero path's windowed label agrees with the analytical map's d-line
 /// verdict on the identical camera rays (isotropic diamond, polished). The stochastic Fresnel
-/// branch and the hero wavelength cause disagreement. The target is 99 %; this test prints the
-/// measured rate instead of asserting it.
+/// branch and the hero wavelength cause disagreement. It prints the measured rate; no target is
+/// enforced.
 #[test]
 #[ignore = "pinned at Gate A: prints the measured agreement rate"]
 fn windowed_matches_the_analytical_predicate_on_identical_rays() {

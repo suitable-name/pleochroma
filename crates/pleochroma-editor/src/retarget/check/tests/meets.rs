@@ -5,28 +5,7 @@
 use super::*;
 use crate::retarget::{keep_meets::meets_kept, plan::build_plan_from, validity::analyze};
 use pleochroma_cut_core::{CutMeet, ResolvedMaterial, templates::TEMPLATES};
-
-/// PC 45.140, Cam's Portuguese, by Greg Ninedorf (2014), assigned to the public domain by its
-/// own header ("This design works for R.I. 1.76 - 2.16"): a true meet-point design.
-const CAMS_PORTUGUESE: &str = "\
-GemCad 5.0_2017
-g 96 0.0
-y 12 y
-I 2.16
-H PC 45.140  Cam's Portuguese
-H by Greg Ninedorf, 2014
-H Copyright assigned to the public domain.
-a -90.00000 1.07325 96 n 1 88 80 72 64 56 48 40 32 24 16 8 G Set the size and shape
-a -61.71792 0.79638 96 n 2 88 80 72 64 56 48 40 32 24 16 8 G Set the girdle line
-a -51.97569 0.68189 92 n 3 84 76 68 60 52 44 36 28 20 12 4 G Meet the girdle line
-a -47.01841 0.65290 96 n 4 88 80 72 64 56 48 40 32 24 16 8 G Meet 2
-a -42.00000 0.64937 92 n 5 84 76 68 60 52 44 36 28 20 12 4 G Meet 3
-a 32.00000 0.88823 96 n a 8 16 24 32 40 48 56 64 72 80 88 G Set the girdle width
-a 28.00000 0.85428 4 n b 12 20 28 36 44 52 60 68 76 84 92 G Meet the girdle
-a 23.00000 0.83175 96 n c 8 16 24 32 40 48 56 64 72 80 88 G Meet a
-a 0.00000 0.68812 96 n t G Meet b
-F This design works for R.I. 1.76 - 2.16
-";
+use pleochroma_vault::test_designs::{self, TestDesign};
 
 /// A material given by its refractive index alone.
 fn index_material(n_d: f64) -> MaterialSelection {
@@ -86,9 +65,16 @@ fn retargeted(design: &Design, n_from: f64, target: &ResolvedMaterial) -> Design
 
 /// Cam's Portuguese retargeted from 1.76 to 2.16 and back: after each step every tier that met
 /// a point of the stone cut so far (tiers 3, 4, 5, b, c and t) still meets one.
+///
+/// PC 45.140, by Greg Ninedorf (2014), a true meet-point design ("This design works for R.I.
+/// 1.76 - 2.16"), read from the design library ([`pleochroma_vault::test_designs`]); the test
+/// is skipped without it.
 #[test]
 fn a_retarget_there_and_back_keeps_cams_portuguese_meeting() {
-    let mut design = crate::loading::design_from_asc_text("cams.asc", CAMS_PORTUGUESE, None)
+    let Some(text) = test_designs::asc(TestDesign::CamsPortuguese) else {
+        return;
+    };
+    let mut design = crate::loading::design_from_asc_text("cams.asc", &text, None)
         .expect("the fixture parses")
         .design;
     design.material = index_material(1.76);

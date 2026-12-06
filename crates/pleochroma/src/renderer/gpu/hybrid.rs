@@ -69,6 +69,18 @@ impl HybridSplit {
         self.gpu_samples.saturating_add(self.cpu_samples)
     }
 
+    /// The split a render runs: `cpu_samples` cut so the sample indices never pass `u32::MAX`.
+    ///
+    /// Equal to `self` unless a hand-built split's two parts overflow `u32`; then the CPU range
+    /// `[gpu_samples, gpu_samples + cpu_samples)` is shortened to end at `u32::MAX`.
+    #[must_use]
+    pub const fn effective(self) -> Self {
+        Self {
+            gpu_samples: self.gpu_samples,
+            cpu_samples: self.total_spp() - self.gpu_samples,
+        }
+    }
+
     /// A split that sends every sample to the CPU -- what [`render_hybrid`] falls back
     /// to for a material whose `gpu_supported()` is `false`, and a reasonable default
     /// when no GPU adapter exists at all.
@@ -274,7 +286,7 @@ pub fn render_hybrid_in(
     let split = if forced_cpu_only {
         HybridSplit::cpu_only(requested_split.total_spp())
     } else {
-        requested_split
+        requested_split.effective()
     };
 
     let HybridScratch { gpu, cpu } = scratch;
@@ -499,5 +511,25 @@ mod tests {
         };
         assert_eq!(split.total_spp(), u32::MAX);
         assert_eq!(HybridSplit::cpu_only(7).total_spp(), 7);
+    }
+
+    #[test]
+    fn the_effective_split_never_runs_past_the_last_sample_index() {
+        let overflow = HybridSplit {
+            gpu_samples: u32::MAX - 1,
+            cpu_samples: 5,
+        };
+        assert_eq!(
+            overflow.effective(),
+            HybridSplit {
+                gpu_samples: u32::MAX - 1,
+                cpu_samples: 1,
+            }
+        );
+        let fine = HybridSplit {
+            gpu_samples: 3,
+            cpu_samples: 5,
+        };
+        assert_eq!(fine.effective(), fine);
     }
 }

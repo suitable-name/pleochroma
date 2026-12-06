@@ -35,7 +35,7 @@ impl WhittedGpuRenderer {
     /// NaN or infinite.
     #[cfg_attr(
         target_arch = "wasm32",
-        allow(
+        expect(
             clippy::future_not_send,
             reason = "wgpu's web backend futures are inherently !Send (browser-side Rc \
                       handles); wasm32-unknown-unknown has no second thread regardless"
@@ -109,11 +109,7 @@ impl WhittedGpuRenderer {
                     "Ray-Traced GPU returned an incomplete frame".into(),
                 ));
             }
-            if result.iter().any(|p| !p.is_finite()) {
-                return Err(WhittedGpuError::NonFinite(
-                    "Ray-Traced GPU returned non-finite output".into(),
-                ));
-            }
+            super::check_finite(&floats)?;
             Ok(result)
         }
     }

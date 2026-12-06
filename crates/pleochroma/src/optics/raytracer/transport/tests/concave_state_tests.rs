@@ -6,7 +6,8 @@
 //! wrong one for the rest of the stretch. The loop takes the state from the intersection
 //! (`intersect_stone_soa_side`), and `inner::debug_assert_inside_gem_matches_geometry` checks it
 //! against the geometry in debug builds. The stone in the test below has a ball dimple on the
-//! table and a cylinder tunnel through the crown; about one path in 10^5 hits the rim.
+//! table and a cylinder tunnel through the crown; paths reach the rim rarely (estimated at about
+//! one in 10^5, not counted here).
 
 use crate::{
     geometry::{cuts::StandardGemCuts, plane::GpuFacetPlane, tool::ToolPrimitive},

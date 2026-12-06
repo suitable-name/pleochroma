@@ -176,6 +176,8 @@ struct SlabPlan {
     planned_tiles: u32,
     /// Per slab, once known: whether any of its positions is above the residual floor.
     has_residual: Vec<Option<bool>>,
+    /// The first tile the frame refused to build (its byte budget is spent), once planning met it.
+    unbuildable_from: Option<u32>,
 }
 
 /// Whether any position of `tile` has a residual the completion would trace.
@@ -333,8 +335,19 @@ impl<'f, 's, 'a> GpuPathCache<'f, 's, 'a> {
         self.slabs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The first tile that cannot be built because the frame's byte budget is spent, once a
+    /// [`Self::slab`] call met it; `None` before that.
+    ///
+    /// From this tile on no slab exists, so a pass sends the live pixels of these tiles to the
+    /// path tracer.
+    #[must_use]
+    pub fn unbuildable_from(&self) -> Option<u32> {
+        self.lock_plan().unbuildable_from
+    }
+
     /// Slab `index` of the plan, planning (and so building the tiles of) every slab up to it.
-    /// `None` past the last tile.
+    /// `None` past the last tile, and from the first tile the frame cannot build
+    /// ([`Self::unbuildable_from`]).
     #[must_use]
     pub fn slab(&self, index: usize) -> Option<SlabSpan> {
         let total = u32::try_from(self.frame.tile_count()).unwrap_or(u32::MAX);
@@ -344,12 +357,17 @@ impl<'f, 's, 'a> GpuPathCache<'f, 's, 'a> {
                 return None;
             }
             let first = plan.planned_tiles;
-            let sizes = (first..total).map(|tile| {
-                self.frame.tile(tile).map_or(0, |cache| {
-                    u64::try_from(cache.byte_len()).unwrap_or(u64::MAX)
-                })
+            // A tile the frame refuses ends the span: it cannot be shaded by the cache at all.
+            let sizes = (first..total).map_while(|tile| {
+                self.frame
+                    .tile(tile)
+                    .map(|cache| u64::try_from(cache.byte_len()).unwrap_or(u64::MAX))
             });
             let span = plan_span(first, sizes, self.slab_budget_bytes);
+            if span.tile_count == 0 {
+                plan.unbuildable_from = Some(first);
+                return None;
+            }
             plan.planned_tiles = span.end_tile();
             plan.spans.push(span);
         }

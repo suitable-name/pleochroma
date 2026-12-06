@@ -210,20 +210,15 @@ fn ori_wrapped_cauchy(cos_phi: f32, rho_in: f32) -> f32 {
     return (1.0 - rho * rho) / (2.0 * PI * (1.0 + rho * rho - 2.0 * rho * cos_phi));
 }
 
-// needle::azimuth_origin: the unit vector the azimuth is measured from, and whether it is
-// defined by `w_i` (false when `w_i` is along the axis).
-struct OriAzimuth {
-    u: vec3<f32>,
-    defined: bool,
-}
-
-fn ori_azimuth_origin(w_i: vec3<f32>, t: vec3<f32>) -> OriAzimuth {
+// needle::azimuth_origin: the unit vector the azimuth is measured from (an arbitrary
+// perpendicular when `w_i` is along the axis; the pdf uses that same vector).
+fn ori_azimuth_origin(w_i: vec3<f32>, t: vec3<f32>) -> vec3<f32> {
     let perp = w_i - t * dot(w_i, t);
     let len = length(perp);
     if (len < 1e-6) {
-        return OriAzimuth(ori_perp_basis(t).t, false);
+        return ori_perp_basis(t).t;
     }
-    return OriAzimuth(perp / len, true);
+    return perp / len;
 }
 
 // needle::needle_sample.
@@ -238,12 +233,12 @@ fn ori_needle_sample(w_i: vec3<f32>, t: vec3<f32>, beta: f32, rho_in: f32, u1: f
     let rho = clamp(rho_in, 0.0, ORI_MAX_RHO);
     let a = (1.0 - rho) / (1.0 + rho);
     let phi = 2.0 * atan(a * tan(PI * (clamp(u2, 1e-6, 1.0 - 1e-6) - 0.5)));
-    let az = ori_azimuth_origin(w_i, t);
-    let v2 = cross(t, az.u);
+    let az_u = ori_azimuth_origin(w_i, t);
+    let v2 = cross(t, az_u);
     let sin_phi = sin(phi);
     let cos_phi = cos(phi);
     let radial = sqrt(max(1.0 - s * s, 0.0));
-    return normalize_or_zero(t * s + (az.u * cos_phi + v2 * sin_phi) * radial);
+    return normalize_or_zero(t * s + (az_u * cos_phi + v2 * sin_phi) * radial);
 }
 
 // needle::needle_pdf.
@@ -254,11 +249,11 @@ fn ori_needle_pdf(w_i: vec3<f32>, t: vec3<f32>, beta: f32, rho: f32, w_o: vec3<f
     let xi = clamp(dot(w_i, t), -1.0, 1.0);
     let s = clamp(dot(w_o, t), -1.0, 1.0);
     var azimuth: f32 = 0.5 / PI;
-    let az = ori_azimuth_origin(w_i, t);
+    let az_u = ori_azimuth_origin(w_i, t);
     let perp = w_o - t * dot(w_o, t);
     let len = length(perp);
-    if (az.defined && len >= 1e-6) {
-        azimuth = ori_wrapped_cauchy(dot(perp, az.u) / len, rho);
+    if (len >= 1e-6) {
+        azimuth = ori_wrapped_cauchy(dot(perp, az_u) / len, rho);
     }
     return ori_needle_s_density(xi, s, beta) * azimuth;
 }

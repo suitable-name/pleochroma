@@ -23,7 +23,7 @@ use super::{
     recipe::{ColorRecipe, ResolveError},
     resolve::{
         MAX_PEAK_PER_MM, MAX_STRENGTH, Treated, apply_treatments, clamped_amounts,
-        effective_concentration, energy_params, merged_pair,
+        effective_concentration, energy_params, merged_pair, pol_weight, removal_factor,
     },
 };
 use crate::{
@@ -206,9 +206,10 @@ pub fn uv_glow(
         }
         photon_yield += yield_c;
         let mut flux = Vec3::ZERO;
+        let density = e.emission_density_fn();
         for i in 0..=400 {
             let l = 380.0 + i as f32;
-            let f = e.emission_density(l);
+            let f = density(l);
             flux += f * Vec3::from(cie_1931_cmf(l));
         }
         xyz += yield_c * flux;
@@ -386,21 +387,11 @@ fn excitation_bands(
         let (Some(fwhm), Some(peak_coeff)) = (band.fwhm_cm1, band.peak_coeff) else {
             continue;
         };
-        let mut factor = 1.0;
-        for (bands_nm, f) in removals.into_iter().flatten() {
-            if bands_nm.is_empty() || bands_nm.iter().any(|c| (c - band.centre_nm).abs() < 1.0) {
-                factor *= f;
-            }
-        }
+        let factor = removal_factor(band, removals);
         let peak_cm =
             peak_coeff.mul_add(c_eff, band.quadratic_coeff.unwrap_or(0.0) * c_eff * c_eff);
         let coeff_mm = (peak_cm * strength * factor / 10.0).min(MAX_PEAK_PER_MM);
-        let weight = |keys: &[&str], default: f64| -> f64 {
-            keys.iter()
-                .find_map(|k| band.pol.get(*k).copied())
-                .unwrap_or(default)
-                .max(0.0)
-        };
+        let weight = |keys: &[&str], default: f64| pol_weight(band, keys, default);
         let w = match host.optical.as_str() {
             "biaxial" => (weight(&["a"], 0.0) + weight(&["b"], 0.0) + weight(&["g"], 0.0)) / 3.0,
             // `2.0 * x` is exact in binary floating point, so the fused form rounds identically.

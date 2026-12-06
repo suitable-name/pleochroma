@@ -350,8 +350,8 @@ impl Edit {
                 format!("Set preform offset to {y_offset:.2}")
             }
             Self::SetGirdleDiameterMm { girdle_diameter_mm } => girdle_diameter_mm.map_or_else(
-                || "Clear girdle diameter".to_string(),
-                |mm| format!("Set girdle diameter to {mm:.2} mm"),
+                || "Clear girdle width".to_string(),
+                |mm| format!("Set girdle width to {mm:.2} mm"),
             ),
             Self::SetMaterial { material } => describe_set_material(material, design),
             Self::SetRenderEffects { .. } => "Change stone render effects".to_string(),

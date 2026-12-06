@@ -28,7 +28,8 @@ use crate::support::{
 use pleochroma_cut::{
     EditorModel, OpticalModel, OptimizeModel, PathsBadge, PathsBaseTile, PathsCard, PathsChip,
     PathsFigureGroup, PathsFigureRow, PathsModel, PathsPictures, PathsRegionBar, PathsRegionSplit,
-    PathsSheetRow, PathsTriedRow, PathsWeaknessRow, PreferencesModel, SolidPreviewModel,
+    PathsSheetRow, PathsStepRow, PathsTriedRow, PathsWeaknessRow, PreferencesModel,
+    SolidPreviewModel,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::time::Duration;
@@ -144,10 +145,11 @@ fn fill_result(model: &PathsModel<'_>) {
         rocked_axis: 0,
         rocked_tilt_deg: -10,
     });
-    model.set_cards(rows(vec![
-        card(0, "Culet facets", false),
-        card(1, "Pavilion split, 2 teeth", true),
-    ]));
+    let stepped = PathsCard {
+        steps: 3,
+        ..card(1, "Pavilion split, 2 teeth", true)
+    };
+    model.set_cards(rows(vec![card(0, "Culet facets", false), stepped]));
     model.set_card_pictures(rows(vec![PathsPictures::default(); 2]));
     model.set_summary("2 paths · Standard run · figures under the grading tray".into());
     model.set_tried_line("11 move types, 214 designs tried.".into());
@@ -222,6 +224,21 @@ fn fill_detail(model: &PathsModel<'_>) {
         to: "38.00° 0 16 32 48 64".into(),
         meets: "Meet P1, P2".into(),
     }]));
+    model.set_detail_steps(rows(vec![
+        step_row(1, "Culet facets", "Center reflection 6 % −21", false),
+        step_row(2, "Smaller table", "Brilliance 84.1 −0.8", false),
+        step_row(3, "Pavilion angles", "Rated tilt 71.0 +2.1", true),
+    ]));
+}
+
+/// One step of the detail page's Steps section, with one chip.
+fn step_row(number: i32, phrase: &str, chip_text: &str, last: bool) -> PathsStepRow {
+    PathsStepRow {
+        number,
+        phrase: phrase.into(),
+        chips: rows(vec![chip(chip_text, 0)]),
+        last,
+    }
 }
 
 /// The detail page of the last path: "Previous Path" works and "Next Path" does not.

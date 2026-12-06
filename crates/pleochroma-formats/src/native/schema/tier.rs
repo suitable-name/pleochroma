@@ -69,7 +69,7 @@ pub struct TierTable {
     /// one. Mirrors `pleochroma_cut_core::design::TierFrosting::Tier`. A polished tier
     /// writes no key. No version bump: an older build keeps the key in [`Self::unknown`]
     /// and writes it back unchanged.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "super::is_false")]
     pub frosted: bool,
     /// Index-wheel positions of the frosted facets when only some are frosted. Mirrors
     /// `pleochroma_cut_core::design::TierFrosting::Facets`. Empty when the tier is polished
@@ -91,11 +91,12 @@ pub struct TierTable {
     /// Angle); absent follows the faceting machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_lap_deg: Option<f64>,
-    /// The anisotropy ratio (at least 1) of a `"Custom"` finish.
+    /// The anisotropy ratio (at least 1) of a `"Custom"` finish. A value below 1 is read as 1
+    /// by `pleochroma-cut-core`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_aniso: Option<f64>,
     /// Whether the fan of scratch directions is collapsed to the machine's nominal angle.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "super::is_false")]
     pub surface_no_sweep: bool,
     /// The GGX roughness of a ground finish, and of a frosted tier; absent is the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,7 +108,8 @@ pub struct TierTable {
     /// tier and its index-wheel position. Mirrors `Design::tier_meet_picks`. Empty when
     /// the tier has no pick, and then not written. A file with any pick is version 5
     /// (see `DESIGN_VERSION_MEET_PICKS`), so an older build refuses it instead of solving
-    /// the tier by the shallowest rule.
+    /// the tier by the shallowest rule. A pick naming an unknown `tier_id` is not refused
+    /// here; `pleochroma-cut-core` loads it as no pick with a load note.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub meet_pick: Vec<MeetPickFacetTable>,
     /// Carries unknown keys through a save, as [`PreformTable::unknown`] does.
@@ -123,6 +125,21 @@ pub struct MeetPickFacetTable {
     pub tier: u64,
     /// The index-wheel position of the facet within that tier.
     pub at: f64,
+    /// Keys this build does not claim, written back as read.
+    #[serde(flatten, default)]
+    pub unknown: toml::Table,
+}
+
+impl MeetPickFacetTable {
+    /// A facet of a picked corner with no unknown keys.
+    #[must_use]
+    pub fn new(tier: u64, at: f64) -> Self {
+        Self {
+            tier,
+            at,
+            unknown: toml::Table::new(),
+        }
+    }
 }
 
 /// One entry of [`TierTable::surface_facets`]: one facet's own surface.
@@ -147,11 +164,14 @@ pub struct SurfaceFacetTable {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aniso: Option<f64>,
     /// See [`TierTable::surface_no_sweep`].
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "super::is_false")]
     pub no_sweep: bool,
     /// See [`TierTable::ground_alpha`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ground_alpha: Option<f64>,
+    /// Keys this build does not claim, written back as read.
+    #[serde(flatten, default)]
+    pub unknown: toml::Table,
 }
 
 /// The surface columns of a [`TierTable`] as one value, for [`TierTable::with_surface`].
@@ -209,9 +229,10 @@ pub struct ConcaveTierTable {
     pub motion: String,
     /// A stable per-tier identity, the concave counterpart of [`TierTable::tier_id`]. The
     /// cutting-mode marks of a concave step hang on it, so it survives a save and a reopen,
-    /// unlike the list position. Drawn from the same counter as the flat ids, so a value
-    /// never repeats within a file. Absent loads as `None` (the loader then assigns a fresh
-    /// id). No version bump is needed: an older build keeps the key in [`Self::unknown`].
+    /// unlike the list position. Drawn from the same counter as the flat ids, so a file this
+    /// build writes never repeats one; the reader does not refuse a repeat or a collision
+    /// with a flat id: `pleochroma-cut-core` assigns a fresh id. Absent loads as `None` (the
+    /// loader then assigns a fresh id). No version bump is needed: an older build keeps the key in [`Self::unknown`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concave_tier_id: Option<u64>,
     /// Carries unknown keys through a save, as [`PreformTable::unknown`] does.

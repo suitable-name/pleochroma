@@ -192,15 +192,15 @@ fn get_date_string(date_override: Option<String>) -> String {
     })
 }
 
-fn write_meta_json(
-    path: &Path,
+/// The text of a capture's `meta.json`.
+fn meta_json(
     adapter_info: &wgpu::AdapterInfo,
     date: &str,
     pipeline: &str,
     stage_ends: &str,
     shader_hash: u64,
     scenes: &[SceneBundle],
-) -> std::io::Result<()> {
+) -> String {
     let mut scene_json_entries = Vec::new();
     for s in scenes {
         scene_json_entries.push(format!(
@@ -218,7 +218,7 @@ fn write_meta_json(
         ));
     }
 
-    let json = format!(
+    format!(
         "{{\n  \"adapter\": {{\n    \"name\": \"{}\",\n    \"vendor\": {},\n    \"device\": {},\n    \"device_type\": \"{:?}\",\n    \"backend\": \"{:?}\",\n    \"driver\": \"{}\",\n    \"driver_info\": \"{}\"\n  }},\n  \"date\": \"{}\",\n  \"build_id\": \"{}\",\n  \"pipeline\": \"{}\",\n  \"stage_ends\": \"{}\",\n  \"shader_src_fnv1a64\": \"0x{:016x}\",\n  \"scenes\": [\n{}\n  ]\n}}\n",
         json_escape(&adapter_info.name),
         adapter_info.vendor,
@@ -233,9 +233,29 @@ fn write_meta_json(
         json_escape(stage_ends),
         shader_hash,
         scene_json_entries.join(",\n")
-    );
+    )
+}
 
-    std::fs::write(path, json)
+fn write_meta_json(
+    path: &Path,
+    adapter_info: &wgpu::AdapterInfo,
+    date: &str,
+    pipeline: &str,
+    stage_ends: &str,
+    shader_hash: u64,
+    scenes: &[SceneBundle],
+) -> std::io::Result<()> {
+    std::fs::write(
+        path,
+        meta_json(
+            adapter_info,
+            date,
+            pipeline,
+            stage_ends,
+            shader_hash,
+            scenes,
+        ),
+    )
 }
 
 /// The pipeline a capture runs.
@@ -291,7 +311,9 @@ fn build_megakernel_renderer(adapter_info: &wgpu::AdapterInfo, staged: bool) -> 
         // An empty stage list: one megakernel dispatch, not the default staged split.
         r.set_stage_ends(Some(Vec::new()));
     }
-    if !r.adapter_label().contains(adapter_info.name.as_str()) {
+    // The renderer's label is "name (Backend)"; a plain `contains` of the name would accept
+    // "RTX 4090 Ti" for "RTX 4090".
+    if r.adapter_label() != format!("{} ({:?})", adapter_info.name, adapter_info.backend) {
         eprintln!(
             "gpu_golden_capture: WARNING: the megakernel renderer uses adapter '{}' but meta.json will record '{}'; the capture is mislabelled. Re-run with a single GPU visible.",
             r.adapter_label(),
@@ -704,6 +726,58 @@ fn main() {
             waivers,
         } => {
             run_compare(&path_a, &path_b, waivers);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_files_reads_two_identical_files_as_exact() {
+        let dir = std::env::temp_dir().join("gpu_golden_capture_compare_files_test");
+        std::fs::create_dir_all(&dir).expect("the temp directory can be created");
+        let path_a = dir.join("scene_a.f32");
+        let path_b = dir.join("scene_b.f32");
+        let pixels = (scenes::DEFAULT_WIDTH * scenes::DEFAULT_HEIGHT) as usize;
+        let buffer: Vec<Vec3> = (0..pixels).map(|i| Vec3::new(i as f32, 1.0, 0.5)).collect();
+        write_f32_buffer(&path_a, &buffer).expect("file a is written");
+        write_f32_buffer(&path_b, &buffer).expect("file b is written");
+
+        let results = compare_files(&path_a, &path_b);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].verdict, Verdict::Exact);
+        assert_eq!(results[0].scene_name, "scene_a");
+    }
+
+    #[test]
+    fn meta_json_round_trips_through_parse_meta() {
+        let mut info = wgpu::AdapterInfo::new(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Vulkan);
+        info.name = "Test GPU".to_string();
+        info.vendor = 0x10de;
+        info.device = 0x2684;
+        info.driver = "test-driver".to_string();
+        info.driver_info = "1.2.3".to_string();
+        let scenes: Vec<SceneBundle> = all_scenes().into_iter().take(2).collect();
+
+        let text = meta_json(&info, "2026-12-04", "staged", "8,16", 0xabc, &scenes);
+        let parsed = meta::parse_meta(&text);
+
+        assert!(parsed.adapter.starts_with("Test GPU "));
+        assert_eq!(parsed.pipeline, "staged");
+        assert_eq!(parsed.stage_ends, "8,16");
+        assert_eq!(parsed.shader_hash, "0x0000000000000abc");
+        assert_eq!(parsed.scenes.len(), scenes.len());
+        for (meta_scene, scene) in parsed.scenes.iter().zip(&scenes) {
+            assert_eq!(meta_scene.name, scene.name);
+            assert_eq!(meta_scene.material, scene.material.name);
+            assert_eq!(meta_scene.width, scene.width.to_string());
+            assert_eq!(meta_scene.height, scene.height.to_string());
+            assert_eq!(meta_scene.spp, scene.spp.to_string());
+            assert_eq!(meta_scene.estimator, scene.estimator.cli_word());
         }
     }
 }

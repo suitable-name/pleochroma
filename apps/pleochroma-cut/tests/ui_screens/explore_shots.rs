@@ -23,7 +23,8 @@ use crate::{
 use pleochroma_cut::{
     EditorModel, OpticalModel, OptimizeModel, PathsBadge, PathsBaseTile, PathsCard, PathsChip,
     PathsFigureGroup, PathsFigureRow, PathsModel, PathsPictures, PathsRegionBar, PathsRegionSplit,
-    PathsSheetRow, PathsTriedRow, PathsWeaknessRow, PathsWindow, PreferencesModel, ViewportModel,
+    PathsSheetRow, PathsStepRow, PathsTriedRow, PathsWeaknessRow, PathsWindow, PreferencesModel,
+    ViewportModel,
 };
 use slint::{ComponentHandle, LogicalPosition, Model, ModelRc, VecModel, platform::WindowEvent};
 use uiprobe::screenshot::Shot;
@@ -119,6 +120,16 @@ fn card(
     }
 }
 
+/// One step of the detail page's Steps section.
+fn step(phrase: &str, number: i32, chips: Vec<PathsChip>, last: bool) -> PathsStepRow {
+    PathsStepRow {
+        number,
+        phrase: phrase.into(),
+        chips: rows(chips),
+        last,
+    }
+}
+
 /// One row of a figures group.
 fn figure(label: &str, base: &str, path: &str, change: &str, tone: i32) -> PathsFigureRow {
     PathsFigureRow {
@@ -185,7 +196,7 @@ fn fill_result(model: &PathsModel<'_>) {
         rocked_axis: 0,
         rocked_tilt_deg: -10,
     });
-    let cards = vec![
+    let mut cards = vec![
         card(
             0,
             "Culet facets",
@@ -227,6 +238,7 @@ fn fill_result(model: &PathsModel<'_>) {
             ],
         ),
     ];
+    cards[0].steps = 3;
     model.set_card_pictures(rows(vec![PathsPictures::default(); cards.len()]));
     model.set_cards(rows(cards));
     model.set_summary("3 paths · Standard run · figures under the grading tray".into());
@@ -307,6 +319,26 @@ fn fill_detail(model: &PathsModel<'_>) {
         to: "38.00° 0 16 32 48 64".into(),
         meets: "Meet P1, P2".into(),
     }]));
+    model.set_detail_steps(rows(vec![
+        step(
+            "Culet facets",
+            1,
+            vec![chip("Center reflection 6 % −21", 1, -1)],
+            false,
+        ),
+        step(
+            "Smaller table",
+            2,
+            vec![chip("Brilliance 84.1 −0.8", 0, 0)],
+            false,
+        ),
+        step(
+            "Pavilion angles",
+            3,
+            vec![chip("Rated tilt, to ±30° 71.6 +0.4", 0, 1)],
+            true,
+        ),
+    ]));
     model.set_map_path_label("Culet facets".into());
 }
 

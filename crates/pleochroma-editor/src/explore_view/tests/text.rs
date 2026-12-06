@@ -1,6 +1,6 @@
 //! The sentences: exact strings of the blueprint, one test per family and per result text.
 
-use super::{brilliant, culet_params, path_of, result_of};
+use super::{brilliant, culet_params, path_of, result_of, steps_path};
 use crate::explore_view::text::{
     gallery_summary, held_back_families, held_back_sentence, move_description, path_sentence,
     path_title, refusal_sentence, result_notice, stage_text, tried_line, tried_rows,
@@ -286,6 +286,8 @@ fn the_stage_texts_are_the_blueprints() {
                 family,
                 done,
                 total,
+                step: 1,
+                steps: 1,
             },
             false,
         )
@@ -310,6 +312,8 @@ fn the_stage_texts_are_the_blueprints() {
             family: None,
             done: 5,
             total: 24,
+            step: 1,
+            steps: 1,
         },
         true,
     );
@@ -317,6 +321,127 @@ fn the_stage_texts_are_the_blueprints() {
     assert_eq!(
         gallery_summary(8, "Standard", false),
         "8 paths \u{b7} Standard run \u{b7} figures under the grading tray"
+    );
+}
+
+#[test]
+fn a_run_of_several_steps_prefixes_every_stage_but_choosing() {
+    let at = |stage, family, done, total, step, steps| {
+        stage_text(
+            &ExploreProgress {
+                stage,
+                family,
+                done,
+                total,
+                step,
+                steps,
+            },
+            false,
+        )
+    };
+    assert_eq!(
+        at(ExploreStage::Sensing, None, 0, 1, 1, 3),
+        "Step 1 of 3: Looking at your design"
+    );
+    assert_eq!(
+        at(ExploreStage::Trying, None, 86, 576, 2, 3),
+        "Step 2 of 3: Trying moves: 86 of 576"
+    );
+    assert_eq!(
+        at(ExploreStage::Refining, Some(MoveFamily::Culet), 7, 24, 3, 5),
+        "Step 3 of 5: Refining 7 of 24: Culet facets"
+    );
+    assert_eq!(
+        at(ExploreStage::Refining, None, 2, 6, 2, 3),
+        "Step 2 of 3: Refining 2 of 6"
+    );
+    assert_eq!(
+        at(ExploreStage::Scoring, None, 5, 24, 3, 3),
+        "Step 3 of 3: Scoring 5 of 24"
+    );
+    assert_eq!(
+        at(ExploreStage::Choosing, None, 0, 1, 3, 3),
+        "Choosing paths"
+    );
+    let server = stage_text(
+        &ExploreProgress {
+            stage: ExploreStage::Scoring,
+            family: None,
+            done: 5,
+            total: 24,
+            step: 2,
+            steps: 3,
+        },
+        true,
+    );
+    assert_eq!(server, "Step 2 of 3: Scoring on Render Server: 5 of 24");
+    // One step stays as it was, whatever the step field says.
+    assert_eq!(
+        at(ExploreStage::Trying, None, 86, 240, 1, 1),
+        "Trying moves: 86 of 240"
+    );
+}
+
+#[test]
+fn a_path_of_several_steps_names_its_steps_in_the_sentence() {
+    let mut path = steps_path();
+    path.base_figures.pattern.center.static_pct = 50.0;
+    path.figures.pattern.center.static_pct = 20.0;
+    path.costs = vec![Cost {
+        figure: GuardedFigure::TableUpBrilliance,
+        worsening: 1.0,
+        cost: 0.2,
+    }];
+    assert_eq!(
+        path_sentence(&path, Region::Center),
+        "3 steps: culet facets, smaller table, deeper pavilion: the center now flashes when the stone is rocked; brilliance \u{2212}1 point."
+    );
+    // The Explore Further prefix is not one of this run's steps.
+    path.chain.insert(0, params(MoveFamily::Crown));
+    assert!(
+        path_sentence(&path, Region::Center)
+            .starts_with("3 steps: culet facets, smaller table, deeper pavilion: ")
+    );
+    // Two steps count two.
+    path.steps.remove(0);
+    assert!(path_sentence(&path, Region::Center).starts_with("2 steps: smaller table, deeper "));
+    // One step keeps the description of the move.
+    path.steps.remove(0);
+    assert!(path_sentence(&path, Region::Center).starts_with("Deepens the pavilion by 6 %: "));
+}
+
+#[test]
+fn designs_met_before_join_the_counts_before_the_worse_ones() {
+    let mut culet = tried(MoveFamily::Culet, 100);
+    culet
+        .gate_failures
+        .insert(GateFailureKind::MoreFloatingTiers, 31);
+    culet.too_sensitive = 9;
+    culet.same_as_earlier = 4;
+    let mut table = tried(MoveFamily::Table, 114);
+    table.same_as_earlier = 6;
+    let rows = tried_rows(&pleochroma_cut_core::explore::TriedSummary {
+        families: vec![culet.clone(), table.clone()],
+    });
+    // 100 - 31 - 9 - 4 = 56 worse, none shown.
+    assert_eq!(
+        rows[0].text,
+        "100 designs tried: 31 could not be cut to meet points, 9 too sensitive to cutting error, 4 same as an earlier design, 56 worse than your design, 0 shown"
+    );
+    assert_eq!(
+        rows[1].text,
+        "114 designs tried: 6 same as an earlier design, 108 worse than your design, 0 shown"
+    );
+    let result = result_of(
+        (1..=8)
+            .map(|id| path_of(id, culet_params(), WeaknessKind::Static))
+            .collect(),
+        vec![culet, table],
+    );
+    // 214 designs - 31 - 9 - 10 same - 8 shown = 156 worse.
+    assert_eq!(
+        tried_line(&result),
+        "2 move types, 214 designs tried: 31 could not be cut to meet points, 9 too sensitive to cutting error, 10 same as an earlier design, 156 worse than your design, 8 shown."
     );
 }
 

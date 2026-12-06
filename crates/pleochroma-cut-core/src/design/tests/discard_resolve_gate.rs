@@ -23,8 +23,8 @@ const EXPECTED_FAIL_WORST_ERR: &[(&str, f64)] = &[
 
 /// The discard-and-rederive property on five real `.asc` fixtures.
 ///
-/// The fixtures are embedded in [`super::fixtures::real_fixtures`], so no external file is
-/// needed. They have 2, 8, 9, 12 and 20 tiers.
+/// Four are embedded in [`super::fixtures::real_fixtures`]; RBC-445 comes from the design
+/// library and is left out when the library lacks it. They have 2, 8, 9, 12 and 20 tiers.
 ///
 /// Each design's recorded masts are discarded and `Design::solve` rederives them. Every
 /// meet-derived tier's relative error against its recorded mast must be within a
@@ -39,7 +39,9 @@ const EXPECTED_FAIL_WORST_ERR: &[(&str, f64)] = &[
 #[test]
 fn discard_and_resolve_gate_on_real_fixtures() {
     let mut passed = 0;
-    for (name, text, expect_pass) in real_fixtures::ALL {
+    let fixtures = real_fixtures::all();
+    for (name, text, expect_pass) in &fixtures {
+        let (name, expect_pass) = (*name, *expect_pass);
         let worst_err = worst_meet_derived_rel_err(name, text);
         // Octahedron's crown and pavilion each bootstrap as their own anchor, so the
         // solver derives nothing. `None` is a vacuous pass, not a real one.
@@ -93,9 +95,9 @@ fn discard_and_resolve_gate_on_real_fixtures() {
     println!(
         "\ndiscard-and-resolve gate: {passed}/{} real fixtures pass at {} tolerance ({:.0}%) \
          -- corpus-wide (full 2,881 designs): 10.8%",
-        real_fixtures::ALL.len(),
+        fixtures.len(),
         real_fixtures::TOLERANCE,
-        100.0 * passed as f64 / real_fixtures::ALL.len() as f64
+        100.0 * passed as f64 / fixtures.len() as f64
     );
 }
 
@@ -107,11 +109,8 @@ fn discard_and_resolve_gate_on_real_fixtures() {
 /// hence the `1e-9` bound instead of the gate's 10%.
 #[test]
 fn importing_pins_every_tier_and_resolving_reproduces_the_original_masts_exactly() {
-    for (name, text) in real_fixtures::ALL
-        .iter()
-        .map(|&(name, text, _)| (name, text))
-    {
-        let schedule = pleochroma_formats::asc::parse_asc(text)
+    for (name, text, _) in real_fixtures::all() {
+        let schedule = pleochroma_formats::asc::parse_asc(&text)
             .unwrap_or_else(|e| panic!("{name}: must parse: {e}"));
         let design = Design::from_asc_schedule(PreformSpec::block(1.0, 1.0, 1.0), &schedule);
         assert!(

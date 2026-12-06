@@ -23,8 +23,8 @@ use super::{
     base::BaseAnalysis,
     moves::{Move, builtin_moves},
     types::{
-        ExploreBudget, ExploreOptions, MoveFamily, NotTried, TILT_RATING_WIDE_DEG, Weakness,
-        WeaknessKind,
+        ExploreBudget, ExploreOptions, MAX_STEPS, MoveFamily, NotTried, TILT_RATING_WIDE_DEG,
+        Weakness, WeaknessKind,
     },
 };
 use pleochroma::geometry::meet_solver::Block;
@@ -143,16 +143,26 @@ pub struct PlanCounts {
     pub families_tried: usize,
     /// The seeds that may be emitted, at most.
     pub seeds: usize,
-    /// The gate checks that may be spent: one per seed and one per refined candidate.
+    /// The gate checks that may be spent in step 1: one per seed, one per probe result and one per
+    /// finished refinement.
     pub gate_checks: usize,
     /// The screening scores that may be spent.
     pub screenings: usize,
     /// The finalists that may be scored in full, at most.
     pub finalists: usize,
-    /// The finalists that may be refined, at most.
+    /// The seeds that may get a probe refinement in step 1, at most; 0 without refinement.
+    pub probes: usize,
+    /// The kept seeds that may be refined to the end in step 1, at most.
     pub refinements: usize,
-    /// The refinement evaluations that may be spent, at most.
+    /// The refinement evaluations of step 1 that may be spent, at most: the probes and the rest of
+    /// each kept seed.
     pub evaluations: usize,
+    /// The structural moves one path may hold, 1 to [`MAX_STEPS`].
+    pub steps: usize,
+    /// The designs that may be expanded after step 1: the carry entries below `steps - 1`.
+    pub later_designs: usize,
+    /// The seeds that may be built for those designs, at most: an upper bound.
+    pub later_seeds: usize,
 }
 
 /// Which families a run tries, for which weakness, with how many seeds each (blueprint 3.6, 4.5).
@@ -245,8 +255,9 @@ impl ExplorePlan {
         } else {
             budget.seeds_per_family
         };
+        // Each probe result and each finished refinement is gated once, so both are reserved.
         let reserve = if budget.refine_evaluations > 0 {
-            tried.len() * budget.keep_per_family.max(1)
+            tried.len() * (budget.probe_per_family + budget.keep_per_family.max(1))
         } else {
             0
         };
@@ -288,8 +299,10 @@ impl ExplorePlan {
         tried.into_iter().map(|entry| entry.family).collect()
     }
 
-    /// The units of optics a run of this plan may spend, base sensing included, when the tilt is
+    /// The units of optics step 1 of this plan may spend, base sensing included, when the tilt is
     /// rated over `tilt_rating_range_deg` (blueprint 4.5).
+    ///
+    /// The later steps are not in it: [`ExploreBudget::estimated_units`] prices the whole run.
     #[must_use]
     pub fn estimated_units(&self, tilt_rating_range_deg: u16) -> u32 {
         let wide = tilt_rating_range_deg >= TILT_RATING_WIDE_DEG;
@@ -466,17 +479,116 @@ fn plan_counts(families: &[FamilyPlan], budget: &ExploreBudget) -> PlanCounts {
     let finalists = (tried * budget.keep_per_family.max(1))
         .min(screenings)
         .min(count_for(budget.final_scoring_units, FINAL_SCORE_UNITS));
+    let refining = budget.refine_evaluations > 0;
+    let probes = if refining {
+        (tried * budget.probe_per_family).min(screenings)
+    } else {
+        0
+    };
+    let probe_solves = probes.saturating_mul(budget.probe_evaluations);
+    let finish_evaluations = budget
+        .refine_evaluations
+        .saturating_sub(budget.probe_evaluations);
     let solves = usize::try_from(budget.refinement_solves).unwrap_or(usize::MAX);
-    let refinements = solves
-        .checked_div(budget.refine_evaluations)
-        .map_or(0, |affordable| finalists.min(affordable));
+    let refinements = if refining {
+        solves
+            .saturating_sub(probe_solves)
+            .checked_div(finish_evaluations)
+            .map_or(finalists, |affordable| finalists.min(affordable))
+    } else {
+        0
+    };
+    let steps = budget.steps.clamp(1, MAX_STEPS);
+    let later_designs: usize = budget.carry.iter().take(steps - 1).sum();
     PlanCounts {
         families_tried: tried,
         seeds,
-        gate_checks: seeds + refinements,
+        gate_checks: seeds + probes + refinements,
         screenings,
         finalists,
+        probes,
         refinements,
-        evaluations: refinements * budget.refine_evaluations,
+        evaluations: probe_solves + refinements * finish_evaluations,
+        steps,
+        later_designs,
+        later_seeds: later_designs
+            .saturating_mul(MoveFamily::ALL.len())
+            .saturating_mul(budget.later_seeds_per_family),
+    }
+}
+
+impl ExploreBudget {
+    /// The units of optics a run of this budget may spend over every step, base sensing included,
+    /// when the tilt is rated over `tilt_rating_range_deg`.
+    ///
+    /// Step 1 is the base sense and its screening, one screening per seed of every family, the
+    /// refinement solves (`probe_per_family` probes of `probe_evaluations` and the rest of each
+    /// kept seed) and two screenings per kept seed for the cutting-error test. Each design carried
+    /// on costs one screening, its seeds in all twelve families, its probes, the rest of its kept
+    /// children, their cutting-error test and one full score; the final stage scores
+    /// `final_scoring_units` over the price of one full score.
+    ///
+    /// The stored `total_units` of the presets are this value rounded to the nearest 1,000.
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the sum is clamped to u32::MAX before the cast"
+    )]
+    pub const fn estimated_units(&self, tilt_rating_range_deg: u16) -> u32 {
+        let (sense, full_each) = if tilt_rating_range_deg >= TILT_RATING_WIDE_DEG {
+            (BASE_SENSE_UNITS_WIDE, FINAL_SCORE_UNITS_WIDE)
+        } else {
+            (BASE_SENSE_UNITS, FINAL_SCORE_UNITS)
+        };
+        let screen = SCREEN_UNITS as u64;
+        let full_each = full_each as u64;
+        let families = self.families as u64;
+        let kept = families.saturating_mul(self.keep_per_family as u64);
+        let finish = self
+            .refine_evaluations
+            .saturating_sub(self.probe_evaluations) as u64;
+        let probe_solves = families
+            .saturating_mul(self.probe_per_family as u64)
+            .saturating_mul(self.probe_evaluations as u64);
+        let solves = probe_solves.saturating_add(kept.saturating_mul(finish));
+        let seeds = families.saturating_mul(self.seeds_per_family as u64);
+        let first = (sense as u64)
+            .saturating_add(screen)
+            .saturating_add(seeds.saturating_mul(screen))
+            .saturating_add(solves.saturating_mul(REFINE_EVALUATION_UNITS as u64))
+            .saturating_add(kept.saturating_mul(2).saturating_mul(screen));
+        let later_keep = self.later_keep_per_design as u64;
+        let later_solves = (self.later_probe_per_design as u64)
+            .saturating_mul(self.probe_evaluations as u64)
+            .saturating_add(later_keep.saturating_mul(finish));
+        let each_later = screen
+            .saturating_add(
+                (MoveFamily::ALL.len() as u64)
+                    .saturating_mul(self.later_seeds_per_family as u64)
+                    .saturating_mul(screen),
+            )
+            .saturating_add(later_solves.saturating_mul(REFINE_EVALUATION_UNITS as u64))
+            .saturating_add(later_keep.saturating_mul(2).saturating_mul(screen));
+        let steps = if self.steps > MAX_STEPS {
+            MAX_STEPS
+        } else {
+            self.steps
+        };
+        let mut designs: u64 = 0;
+        let mut at = 0;
+        while at + 1 < steps {
+            designs = designs.saturating_add(self.carry[at] as u64);
+            at += 1;
+        }
+        let finalists = (self.final_scoring_units / FINAL_SCORE_UNITS) as u64;
+        let total = first
+            .saturating_add(designs.saturating_mul(each_later))
+            .saturating_add(designs.saturating_mul(full_each))
+            .saturating_add(finalists.saturating_mul(full_each));
+        if total > u32::MAX as u64 {
+            u32::MAX
+        } else {
+            total as u32
+        }
     }
 }

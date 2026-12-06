@@ -53,8 +53,7 @@ pub struct SolidMetrics {
 ///
 /// Printed figures are compared with the **axis** width convention: `W` is the
 /// smaller of the two axis-aligned horizontal extents. It matches printed
-/// diagrams better than rotating calipers on every figure, with a median
-/// deviation of about 0.1 %.
+/// diagrams better than rotating calipers on every figure.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExternalProportions {
     /// Printed `Vol/W^3`.

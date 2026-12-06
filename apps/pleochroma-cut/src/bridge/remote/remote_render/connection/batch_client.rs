@@ -144,6 +144,9 @@ pub struct BatchClient {
     seen_event: bool,
     /// Whether the server's `WELCOME` advertised the zoning capability.
     zoning: bool,
+    /// The server's `WELCOME` `batch_credits`: outstanding items it accepts across this
+    /// connection's batches; `0` means it takes no batches.
+    credits: u16,
 }
 
 impl BatchClient {
@@ -156,6 +159,7 @@ impl BatchClient {
     pub fn connect(worker: &WorkerSettings) -> Result<Self, RemoteError> {
         let (stream, welcome) = connect_and_handshake(worker)?;
         let zoning = welcome.zoning;
+        let credits = welcome.batch_credits;
         let capability = welcome.render.ok_or(RemoteError::NoRenderCapacity)?;
         Ok(Self {
             stream,
@@ -165,7 +169,15 @@ impl BatchClient {
             last_event: Instant::now(),
             seen_event: false,
             zoning,
+            credits,
         })
+    }
+
+    /// The outstanding items the server accepts across this connection's batches, from its
+    /// `WELCOME`. `0` means it takes no batches.
+    #[must_use]
+    pub const fn batch_credits(&self) -> u16 {
+        self.credits
     }
 
     /// Whether the server accepts zoned materials. A batch item whose

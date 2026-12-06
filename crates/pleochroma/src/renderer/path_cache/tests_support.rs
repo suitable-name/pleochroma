@@ -6,11 +6,26 @@ use crate::{
     geometry::{GpuFacetPlane, cuts::StandardGemCuts},
     optics::{
         materials::GemMaterial,
-        raytracer::{BACKDROP_GREY, Camera, LightingPreset, build_plane_soa},
+        raytracer::{BACKDROP_GREY, Camera, LightingPreset, Ray, build_plane_soa},
     },
     renderer::frame_scene::FrameScene,
     simd::PlanesSoA32,
 };
+
+/// Pixels per side of the standard test frame.
+pub(super) const SIZE: u32 = 16;
+
+/// Bounce cap of the standard test frame.
+pub(super) const MAX_BOUNCES: u32 = 12;
+
+/// Pixels of the 16 x 16 brilliant frame whose centre ray meets the stone.
+pub(super) const STONE_PIXELS: [(u32, u32); 6] = [(8, 8), (5, 9), (10, 6), (7, 5), (9, 10), (6, 7)];
+
+/// The ray through the centre of pixel `(x, y)` of the test frame.
+pub(super) fn centre_ray(rig: &Rig, (x, y): (u32, u32)) -> Ray {
+    rig.camera
+        .generate_ray(x as f32, y as f32, SIZE as f32, SIZE as f32, 0.0, 0.0)
+}
 
 /// A stone, its intersection arena, its material and a camera.
 pub(super) struct Rig {

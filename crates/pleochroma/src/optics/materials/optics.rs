@@ -58,6 +58,10 @@ impl GemMaterial {
     /// field's doc comment for which built-ins carry a curve, and for the GPU port
     /// (`extraordinary_dispersion_evaluate`, called from
     /// `shaders/transport_bounce/08a_index_setup.wgsl`), which mirrors this exactly.
+    ///
+    /// The constant-offset sum is not floored, unlike the curves; the WGSL sites
+    /// (`ew_surface.wgsl`, `08a_index_setup.wgsl`, `09_finalize_and_ray_gen.wgsl`) mirror it
+    /// unfloored. [`Self::validate`] refuses a sum below 1.
     #[must_use]
     pub fn extraordinary_index_at(&self, lambda_nm: f32, n_o: f32) -> f32 {
         self.uniaxial_extraordinary_dispersion

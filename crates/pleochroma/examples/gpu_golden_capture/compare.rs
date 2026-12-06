@@ -483,6 +483,44 @@ mod tests {
         assert_eq!(r.stat_over_3_sigma, 64);
     }
 
+    /// A deterministic value in `[0, 1)` for `index` (two rounds of a 64-bit LCG, top 24 bits).
+    fn lcg_unit(index: u64) -> f32 {
+        let once = index
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let twice = once
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (twice >> 40) as f32 / 16_777_216.0
+    }
+
+    #[test]
+    fn noise_like_difference_lands_in_review() {
+        // A noisy image (spread 0.1) and a copy that differs by small zero-mean noise: far beyond
+        // the TOL tolerance of about 1e-5 on nearly every pixel, yet about 0.02 of the screen's
+        // scale, so no pixel exceeds 3 sigma, no cluster forms and the mean z stays near zero.
+        let (width, height) = (32_u32, 32_u32);
+        let pixels = (width * height) as usize;
+        let channel = |pixel: usize, c: usize| (pixel * 3 + c) as u64;
+        let a: Vec<Vec3> = (0..pixels)
+            .map(|i| {
+                let px = |c: usize| 0.1_f32.mul_add(lcg_unit(channel(i, c)), 1.0);
+                Vec3::new(px(0), px(1), px(2))
+            })
+            .collect();
+        let b: Vec<Vec3> = a
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let wobble = |c: usize| 1e-3 * (lcg_unit(channel(i, c) + 4096 * 3) - 0.5);
+                *v + Vec3::new(wobble(0), wobble(1), wobble(2))
+            })
+            .collect();
+        let r = compare_buffers("t", &a, &b, width, height, 2);
+        assert_eq!(r.verdict, Verdict::Review, "got {:?}", r.verdict);
+        assert!(!r.verdict.is_pass());
+    }
+
     #[test]
     fn nan_in_either_buffer_is_fail() {
         let a = flat(16, 1.0);

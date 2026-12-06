@@ -33,10 +33,6 @@ struct Gate {
 
 impl Gate {
     /// A free gate.
-    #[allow(
-        clippy::mutex_atomic,
-        reason = "the flag is waited on with the condition variable"
-    )]
     const fn new() -> Self {
         Self {
             busy: Mutex::new(false),
@@ -283,6 +279,18 @@ mod tests {
         assert!(gate.busy_for(Duration::from_millis(20)));
         drop(turn);
         assert!(!gate.busy_for(Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn a_turn_held_by_a_panicking_thread_is_released() {
+        let gate = leaked_gate();
+        let holder = std::thread::spawn(move || {
+            let _turn = gate.enter();
+            panic!("the holder panics while it holds the turn");
+        });
+        assert!(holder.join().is_err(), "the holder thread must panic");
+        assert!(!busy(gate), "unwinding did not give the turn back");
+        drop(gate.enter());
     }
 
     #[test]

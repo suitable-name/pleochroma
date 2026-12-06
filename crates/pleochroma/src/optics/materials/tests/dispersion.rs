@@ -7,6 +7,28 @@ use crate::optics::{
     materials::{GemMaterial, OpticalCharacter},
 };
 
+/// Ruby shares Sapphire's host curves, and Ametrine its Citrine's optics, field for field.
+#[test]
+fn shared_curve_entries_equal_their_source() {
+    let by = |name: &str| GemMaterial::by_name(name).expect("built-in");
+    let (sapphire, ruby) = (by("Sapphire"), by("Ruby"));
+    assert_eq!(ruby.dispersion, sapphire.dispersion);
+    assert_eq!(
+        ruby.uniaxial_extraordinary_dispersion,
+        sapphire.uniaxial_extraordinary_dispersion
+    );
+    let (citrine, ametrine) = (by("Citrine"), by("Ametrine"));
+    assert_eq!(ametrine.dispersion, citrine.dispersion);
+    assert_eq!(
+        ametrine.birefringence_delta.to_bits(),
+        citrine.birefringence_delta.to_bits()
+    );
+    assert_eq!(
+        ametrine.uniaxial_extraordinary_dispersion,
+        citrine.uniaxial_extraordinary_dispersion
+    );
+}
+
 /// Verifies every built-in material's computed Abbe number
 /// `V_d = (n_d - 1) / (n_F - n_C)` against a trusted-source reference value, so a
 /// future mistyped coefficient (Sellmeier or Cauchy) gets caught instead of

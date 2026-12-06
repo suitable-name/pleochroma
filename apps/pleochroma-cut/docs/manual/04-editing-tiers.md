@@ -420,7 +420,7 @@ table's toolbar says the same when any tier is detached.
 The inspector's **Preform** tab holds three groups, none of them tied to
 any one selected tier — they describe the whole design. The Simple interface
 keeps the shape, Half-Width, Length / Width, Depth, the proportions and the
-Girdle Diameter; it hides the Girdle Y-Offset, the Specific Gravity Override,
+Girdle Width; it hides the Girdle Y-Offset, the Specific Gravity Override,
 the line naming where the effective RI came from and the Specific Gravity the
 estimate used. They keep their values, and a line reads "Some advanced
 settings are in use. Switch to Advanced to see them." when the Y-Offset or the
@@ -444,7 +444,7 @@ override holds one.
   have to enclose the same stone. The sliders move in steps of 0.05 (0.01 with
   **Shift**) and take the same keys as the angle slider (see "The Angle Slider
   and the Typical Menu"). The Y-Offset slider works only once a **Girdle
-  Diameter (mm)** is set in the Yield group, because its range is in
+  Width (mm)** is set in the Yield group, because its range is in
   millimeters; until then it is dimmed and says so. A slider only fills its
   field in and marks the tab "not applied yet" (the **Apply Preform** button is
   highlighted and shows an asterisk); nothing changes in the design until you
@@ -485,8 +485,12 @@ override holds one.
   prompt to look closer, not a verdict on the design's worth. No chip is
   shown at all when there is nothing to judge yet (the design does not
   currently solve/close).
-- **Yield** — the effective-RI readout and its source, Girdle Diameter
-  (mm; the same value as the Stone tab's Stone width, so editing either changes both), a Specific Gravity Override for the carat estimate (blank uses the
+
+  The figures here are read-only. A line under them says where the girdle
+  thickness is set: on the Tier tab, with **Girdle** in a tier's **Meets**
+  row (see "Setting the Girdle Size").
+- **Yield** — the effective-RI readout and its source, Girdle Width
+  (mm; the same value as the Stone tab's Girdle width, so editing either changes both), a Specific Gravity Override for the carat estimate (blank uses the
   specific gravity of the material set in the Stone tab — Chapter 6; both
   fields take a number or a small calculation, such as `6.5+0.25`, and have no
   slider because they are measured or looked up, not tuned). The fields say
@@ -760,6 +764,25 @@ about the vertical axis before the solid, the tracer and the diagram build
 from it — a positive offset rotates counter-clockwise about the vertical
 axis.
 
+## Setting the Girdle Size
+
+"Girdle size" can mean two things, and each is set in its own place:
+
+- **How thick the girdle is.** Select the girdle tier (the tier at 90°) in
+  the tier table, open the **Tier** tab, and pick **Girdle** in the **Meets**
+  row. Type the thickness in the value field, then choose **mm** or **%** on
+  the switch beside it: millimeters, or a share of the stone's width (2 % on a
+  7 mm stone is 0.14 mm). Solve, and the program moves that tier until the
+  whole girdle is as thick as you typed. The Preform tab's **Girdle
+  thickness** line and its **G/W** figure show the result. A millimeter value
+  needs the stone's diameter (below); a percentage does not. The details are
+  in "Targets: Cut to Depth, Girdle Thickness, Table Width" below.
+- **How wide the stone is** (its girdle width). Type it in millimeters in
+  **Girdle Width (mm)** in the Preform tab's Yield group, or in **Girdle
+  width** on the Stone tab; they are the same value. It sets the stone's
+  real size for the carat estimate, the color depth and every millimeter
+  figure. It does not change the stone's shape.
+
 ## Targets: Cut to Depth, Girdle Thickness, Table Width
 
 A tier can carry an authoring-level **target** instead of a raw scale
@@ -781,10 +804,13 @@ Point, which carries no number, is described with the Meets list above):
   readout shows. On a girdle that is not level it is the thinnest point of
   the line. The V-shaped scallops that break facets cut into the girdle
   facets between those corners do not count. A design with no girdle line
-  is measured over the girdle facets' full height, as before. You do not
-  have to author this on the actual girdle tier — it resolves the same way
-  regardless of which tier carries it, though ordinarily you would put it
-  there.
+  is measured over the girdle facets' full height, as before. Put it on the
+  girdle tier: moving the girdle in or out changes its thickness all round.
+  On a crown or pavilion tier the search moves only that tier, and a crown or
+  pavilion facet can only make the girdle thinner than the other tiers leave
+  it. When another tier with an exact scale value also reaches the girdle
+  (the crown facets between this tier's, say), a thicker girdle is out of
+  reach (see below).
 - **Table Width** — searches (bisects) this tier's own mast until the
   table facet's own measured width matches the figure you typed
   (millimeters or a share of the stone's width).
@@ -795,14 +821,14 @@ labels **Millimeters** and **Percent of the Stone Width**) sits beside the
 value field; the field holds the number only, and its accessible label reads
 **Value in Millimeters** or **Value in Percent of the Stone Width**. When you
 pick Girdle or Table for a tier that had another choice, the switch starts on
-**%** if the design has no stone size (no Girdle Diameter) and on **mm**
+**%** if the design has no stone size (no Girdle Width) and on **mm**
 otherwise. A share and the millimeter value that equals it give the same
 stone: 2 % on a 7 mm stone is 0.14 mm. A share needs no stone size, while a
 millimeter value does. Cut to Depth stays in millimeters.
 
-A millimeter target needs a **Girdle Diameter (mm)** set on the Preform tab's
+A millimeter target needs a **Girdle Width (mm)** set on the Preform tab's
 Yield group (Chapter 6) — that is the one figure the mm-per-unit conversion is
-built from. A share (and Center Point) needs no Girdle Diameter. The
+built from. A share (and Center Point) needs no Girdle Width. The
 girdle-thickness and table-width searches also cost more than an ordinary
 edit, in millimeters or as a share: each is up to 24 solves (a bisection
 search) rather than one, so expect Solve to take noticeably longer on a
@@ -818,13 +844,14 @@ meet/scale-reference tier, exactly as if the target had never been set.
 
 ### When a Target Cannot Be Resolved
 
-Two things can stop a target from resolving into a real mast; both surface
-as the status strip's (and the Solve toast's) problem text, the same way a
-missing anchor does:
+Three things can stop a target from resolving into a real mast; each
+surfaces as the status strip's (and the Solve toast's) problem text, the same
+way a missing anchor does:
 
-- **No girdle diameter set.** *"cut-to-depth needs a girdle diameter — set
-  one in Design settings."* This is raised only for a millimeter target.
-  Remedy: set **Girdle Diameter (mm)** on the Preform tab's Yield group,
+- **No girdle width set.** *"a millimeter target needs a girdle width — set
+  Girdle Width (mm) on the Preform tab."* This is raised only for a
+  millimeter target.
+  Remedy: set **Girdle Width (mm)** on the Preform tab's Yield group,
   then Solve again, or state a girdle thickness or table width in percent,
   which needs no stone size.
 - **The bisection search could not bracket the target.** *"tier N's target
@@ -833,6 +860,14 @@ missing anchor does:
   example, a table width wider than the preform itself allows). Remedy:
   type a more plausible figure, or clear the target and author an ordinary
   **Exact Scale Value** instead.
+- **A girdle thickness a crown or pavilion tier cannot reach.** *"tier N's
+  girdle thickness of 3% is out of reach: moving tier N gives 1.4% at most."*
+  Every position of the tier left the girdle thinner than you asked for: the
+  other tiers that reach the girdle hold it there, and this tier can only cut
+  it thinner. The figure after "gives" is the thickest girdle the search
+  measured. Remedy: put the girdle thickness on the girdle tier instead, let
+  the other tiers that reach the girdle meet this tier (**Vertex** or
+  **Facets**) so they move with it, or type a thinner girdle.
 
 ## Relations Between Tiers
 
@@ -941,7 +976,7 @@ tier's current angle as a plain number.
 
 The same small calculations work in the other number fields of the Tiers tab:
 the Exact Scale Value, the Cheater Offset, the Preform Half-Width, Length /
-Width, Depth and Y-offset, the Girdle Diameter and Specific Gravity Override
+Width, Depth and Y-offset, the Girdle Width and Specific Gravity Override
 of the Yield group, the gear reference angle and the Symmetry Order (which
 must work out to a whole number), the multi-select **Offset** box, and the
 position box of **+ Add** and the teeth box of **Rotate** in the Tier tab.

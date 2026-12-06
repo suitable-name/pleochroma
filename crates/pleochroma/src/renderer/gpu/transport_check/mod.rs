@@ -1,10 +1,9 @@
 //! Per-function ULP checks for the small pieces `shaders/spectral_transport.wgsl`'s
 //! megakernel inlines -- driven by `shaders/transport_functions.wgsl`.
 //!
-//! Every case bank is compared against the REAL CPU function it was translated from, except
-//! `p6_exit_splitting`, whose CPU originals are not reachable from the renderer tree and which
-//! compares against a transcription built on the real polarization primitives (its own module
-//! doc says which functions and why). The real functions are the four
+//! Every case bank is compared against the REAL CPU function it was translated from. The real
+//! functions are `optics::raytracer::refraction::{compute_channel_transmission,
+//! compute_uniaxial_exit_transmission, context::narrow_compat}` (`p6_exit_splitting`), the four
 //! `optics::polarization::MuellerMatrix` constructors plus `StokesVector::apply_matrix`,
 //! `optics::raytracer::signed_frame_rotation_psi`, `optics::raytracer::tir_phase_delta`,
 //! `optics::dispersion::DispersionModel::evaluate`, `optics::raytracer::spectral_absorption`,
@@ -12,11 +11,12 @@
 //! BirefringenceParams::extraordinary_eigen_polarization}` and the
 //! `AbsorptionTensor3::quadratic_form` midpoint of the isotropic absorption.
 //!
-//! Not covered here: a standalone `r_s`/`r_p`/`t_s`/`t_p` check from physics. Those
-//! Fresnel-amplitude formulas are inlined at four call sites in `optics::raytracer` rather
-//! than factored into one function, so a standalone check would re-derive the formula
-//! instead of calling the CPU code. `estimator_check`'s furnace anchor and the Tier 3 image
-//! comparison exercise them through the real CPU function, with coarser localization.
+//! Not covered here: the `r_s`/`r_p`/`t_s`/`t_p` Fresnel amplitudes. They are one function on
+//! the CPU (`FresnelAmplitudes::closed_form`, with the table-served `fresnel_amplitudes`), and
+//! `optics::tables::gpu_tests` compares the GPU `ot_amplitudes` lookup against both at relative
+//! 1e-5: served cases, declined cases and a disabled buffer (the closed-form fallback).
+//! `estimator_check`'s furnace anchor and the Tier 3 image comparison exercise them too, with
+//! coarser localization.
 //!
 //! Split into one file per case-bank family; see each submodule's own doc comment for
 //! what it owns. This file keeps only what every submodule shares: the generated shader

@@ -32,6 +32,7 @@ use pleochroma::{
     },
     simd::PlanesSoA32,
 };
+use pleochroma_vault::test_designs;
 use std::time::Instant;
 
 /// Scales `base` by `scale`, rounding to the nearest integer and never going below
@@ -258,8 +259,9 @@ pub fn train_tracer(scale: f32) -> f32 {
     checksum
 }
 
-/// Lighting-model coverage: every [`LightingPreset::ALL`] entry, covering all four
-/// `LightingModel`s, plus one synthetic HDR map through [`EnvironmentSource::HdrMap`].
+/// Lighting-model coverage: every [`LightingPreset::ALL`] entry, covering all six
+/// `LightingModel`s (Studio, `IsoHemisphere`, `LightTent`, `DaylightDome`, `Aset` and
+/// `DaylightSun`), plus one synthetic HDR map through [`EnvironmentSource::HdrMap`].
 ///
 /// These are the two branches of the tracer's ray-miss lookup. An HDR map and the Daylight + Sun
 /// rig turn next-event estimation on, so those frames run the branching fallback inside the
@@ -416,14 +418,9 @@ pub fn train_adaptive(scale: f32) -> f32 {
     image.pixels.iter().map(|v| v.x + v.y + v.z).sum::<f32>() * 1e-6
 }
 
-const SCHEDULES: [&str; 3] = [
-    "GemCad 5.0\ng 96 0.0\ny 6 y\nI 1.72\nH Train A\n\
-     a -41.000000 0.64991234 92 n 1 84 76 68 60 52 44 36 28 20 12 4\n\
-     a -90.000000 1.07325092 92 n 2 84 76 68 60 52 44 36 28 20 12 4\n\
-     a 29.730000 0.65249790 4 n A 12 20 28 36 44 52 60 68 76 84 92\n\
-     a 25.000000 0.59508784 96 n B 16 32 48 64 80\n\
-     a 10.000000 0.48799664 96 n C 16 32 48 64 80\n\
-     a 0.000000 0.44000000 n T\n",
+/// The made-up training schedules "Train B" and "Train C"; "Train A" (published) comes from
+/// the design library, see [`schedules`].
+const SCHEDULES: [&str; 2] = [
     "GemCad 5.0\ng 96 0.0\ny 8 y\nI 1.54\nH Train B\n\
      a -43.000000 0.70000000 96 n P1 12 24 36 48 60 72 84\n\
      a -41.000000 0.68000000 6 n P2 18 30 42 54 66 78 90\n\
@@ -442,32 +439,54 @@ const SCHEDULES: [&str; 3] = [
      a 0.000000 0.42000000 n T\n",
 ];
 
-/// Real `.asc` designs trained alongside [`SCHEDULES`]: the CrackOtto-Step cost-probe fixture
-/// (205 facet-plane instances, the heaviest design here) and the four designs that
-/// `tests/optics_geometry_tests/asc_designs.rs` also uses. All five are `include_str!`'d from
-/// `tests/fixtures/asc/` inside this crate.
-const REAL_DESIGNS: [(&str, &str); 5] = [
+/// The owner's own designs, compiled in: the training set when the design library has none of
+/// [`LIBRARY_DESIGNS`] (release builds on GitHub's machines have no library).
+const OWN_DESIGNS: [(&str, &str); 2] = [
     (
-        "CrackOtto-Step",
-        include_str!("../../tests/fixtures/asc/crackotto_step.asc"),
+        "Pentalume Sapphire",
+        include_str!("../../../pleochroma-cut-core/src/design/girdle_level/pentalume.asc"),
     ),
     (
-        "Round Trichecker-12",
-        include_str!("../../tests/fixtures/asc/trichecker12.asc"),
-    ),
-    (
-        "For Fun",
-        include_str!("../../tests/fixtures/asc/forfun.asc"),
-    ),
-    (
-        "Large Texas Star",
-        include_str!("../../tests/fixtures/asc/texasstar.asc"),
-    ),
-    (
-        "Shah Replica (no names)",
-        include_str!("../../tests/fixtures/asc/shah.asc"),
+        "Iris Sapphire",
+        include_str!("../../../pleochroma-cut-core/src/design/girdle_level/iris.asc"),
     ),
 ];
+
+/// Published designs trained alongside [`SCHEDULES`], read from the design library
+/// (`pleochroma_vault::test_designs`): the CrackOtto-Step cost probe (205 facet-plane
+/// instances, the heaviest design here) and the four designs that
+/// `tests/optics_geometry_tests/asc_designs.rs` also uses.
+const LIBRARY_DESIGNS: [(&str, test_designs::TestDesign); 5] = [
+    ("CrackOtto-Step", test_designs::TestDesign::CrackOttoStep),
+    (
+        "Round Trichecker-12",
+        test_designs::TestDesign::RoundTrichecker12,
+    ),
+    ("For Fun", test_designs::TestDesign::ForFun),
+    ("Large Texas Star", test_designs::TestDesign::LargeTexasStar),
+    (
+        "Shah Replica (no names)",
+        test_designs::TestDesign::ShahReplica,
+    ),
+];
+
+/// The real designs to train on, and a line naming the set: the library designs that are
+/// present, or the owner's own designs when the library has none of them.
+fn real_designs() -> (&'static str, Vec<(&'static str, String)>) {
+    let from_library: Vec<(&'static str, String)> = LIBRARY_DESIGNS
+        .iter()
+        .filter_map(|&(name, design)| test_designs::asc(design).map(|text| (name, text)))
+        .collect();
+    if from_library.is_empty() {
+        let own = OWN_DESIGNS
+            .iter()
+            .map(|&(name, text)| (name, text.to_owned()))
+            .collect();
+        ("the owner's own designs (no library designs found)", own)
+    } else {
+        ("designs from the design library", from_library)
+    }
+}
 
 /// Printed-proportion targets measured from the schedule's own recorded masts,
 /// so the verified repair search has genuine figures to score against.
@@ -499,7 +518,7 @@ pub fn train_solver(scale: f32) -> f64 {
     let main_iters = scaled(60, scale, 4);
     let verified_iters = scaled(3, scale, 1);
     let mut checksum = 0.0f64;
-    for (i, text) in SCHEDULES.iter().enumerate() {
+    for (i, text) in schedules().iter().enumerate() {
         let schedule = pleochroma_formats::asc::parse_asc(text).expect("training schedule parses");
         let mut tiers = meet_solver::meet_tier_inputs_from_asc(&schedule);
         // Anchor the first three tiers on their recorded masts, as the validation harness's
@@ -530,7 +549,9 @@ pub fn train_solver(scale: f32) -> f64 {
     // Real designs get a few plain solves each, not `main_iters`: one plain CrackOtto-Step
     // solve takes well over a second. Then one verified solve and the CAD-preview pass.
     let real_iters = scaled(2, scale, 1);
-    for (name, text) in REAL_DESIGNS {
+    let (set_name, real_designs) = real_designs();
+    println!("  solver: real-design training set: {set_name}");
+    for (name, text) in &real_designs {
         let schedule =
             pleochroma_formats::asc::parse_asc(text).expect("real training schedule parses");
         let mut tiers = meet_solver::meet_tier_inputs_from_asc(&schedule);
@@ -609,7 +630,7 @@ fn measure_solved_preview(
 /// this training run should surface loudly rather than silently skip.
 pub fn train_brep() -> f64 {
     let mut checksum = 0.0f64;
-    for (i, text) in SCHEDULES.iter().enumerate() {
+    for (i, text) in schedules().iter().enumerate() {
         let t0 = Instant::now();
         let schedule = pleochroma_formats::asc::parse_asc(text).expect("training schedule parses");
 
@@ -742,4 +763,34 @@ pub fn train_gpu(scale: f32) -> f32 {
         t0.elapsed()
     );
     accum.iter().map(|v| v.x + v.y + v.z).sum::<f32>() * 1e-6
+}
+
+/// The training schedules: "Train A" (when the design library has it, see [`train_a`]) followed
+/// by the made-up [`SCHEDULES`].
+fn schedules() -> Vec<String> {
+    train_a()
+        .into_iter()
+        .chain(SCHEDULES.iter().copied().map(String::from))
+        .collect()
+}
+
+/// The "Train A" design: the five tiers of PC 45.149 Round Trichecker-12 (Fred W. Van Sant,
+/// facetdiagrams.org), read from the design library, under its own header and with a table
+/// tier added. `None` without the library (see `pleochroma_vault::test_designs`).
+fn train_a() -> Option<String> {
+    use pleochroma_vault::test_designs::{self, TestDesign};
+    let text = test_designs::asc(TestDesign::RoundTrichecker12)?;
+    let tiers = test_designs::pick_lines(
+        &text,
+        &[
+            "a -41.000000",
+            "a -90.000000",
+            "a 29.730000",
+            "a 25.000000",
+            "a 10.000000",
+        ],
+    )?;
+    Some(format!(
+        "GemCad 5.0\ng 96 0.0\ny 6 y\nI 1.72\nH Train A\n{tiers}a 0.000000 0.44000000 n T\n"
+    ))
 }

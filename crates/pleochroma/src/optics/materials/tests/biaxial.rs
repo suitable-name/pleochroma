@@ -9,6 +9,14 @@ use crate::optics::{
 };
 use glam::Vec3;
 
+/// Every built-in, biaxial ones included, passes `validate`: the offsets and axes are consistent.
+#[test]
+fn every_built_in_passes_validate() {
+    for material in GemMaterial::all_materials() {
+        assert_eq!(material.validate(), Ok(()), "{}", material.name);
+    }
+}
+
 /// The nine biaxial built-ins listed below expose a biaxial indicatrix. Every other material
 /// (isotropic or uniaxial) resolves to `None` and stays on the uniaxial code path.
 #[test]

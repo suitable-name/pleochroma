@@ -4,7 +4,8 @@
 //! sentences (2.4), the one sentence of a path (5.5), the result texts of 4.4, the stage texts of
 //! 4.6, the refusals of the manual commands (3.2) and the fixed lines of the screens. The texts are
 //! the blueprint's own; where the blueprint gives a template and the data a number, the number is
-//! put in. US spelling ("color") throughout.
+//! put in. US spelling ("color") throughout. A path of several steps names its steps in its sentence,
+//! and the stage text of a deep run says which step it is in.
 
 use super::figures::{Direction, FigureSpec, target_figure};
 use crate::live_deltas::signed;
@@ -747,6 +748,9 @@ fn worse_sentence(kind: WeaknessKind, base: &PathFigures, path: &PathFigures) ->
 /// `<What changes>: <main effect>; <largest cost or "nothing else changes much">.` For example
 /// "Adds 10 culet facets at 38.5°: the center now flashes when the stone is rocked; brilliance
 /// −1 point."
+///
+/// A path of several steps names its steps instead: "3 steps: culet facets, smaller table,
+/// deeper pavilion: <effect>; <cost>."
 #[must_use]
 pub fn path_sentence(path: &Path, region: Region) -> String {
     let effect = effect_sentence(path.addresses, region, &path.base_figures, &path.figures);
@@ -754,7 +758,17 @@ pub fn path_sentence(path: &Path, region: Region) -> String {
         || NOTHING_ELSE_TEXT.to_owned(),
         |cost| cost_phrase(cost, &path.base_figures, &path.figures),
     );
-    format!("{}: {effect}; {cost}.", move_description(&path.params))
+    let what = if path.steps.len() > 1 {
+        let phrases: Vec<String> = path
+            .steps
+            .iter()
+            .map(|step| move_phrase(&step.params))
+            .collect();
+        format!("{} steps: {}", path.steps.len(), phrases.join(", "))
+    } else {
+        move_description(&path.params)
+    };
+    format!("{what}: {effect}; {cost}.")
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -789,15 +803,19 @@ pub fn result_notice(result: &ExploreResult) -> Option<String> {
     ))
 }
 
-/// "31 could not be cut to meet points, 9 too sensitive to cutting error, 166 worse than your
-/// design, 8 shown", leaving out a part that is zero (the shown part is always there).
-fn counts_text(cut: usize, sensitive: usize, worse: usize, shown: usize) -> String {
+/// "31 could not be cut to meet points, 9 too sensitive to cutting error, 4 same as an earlier
+/// design, 166 worse than your design, 8 shown", leaving out a part that is zero (the shown part is
+/// always there).
+fn counts_text(cut: usize, sensitive: usize, same: usize, worse: usize, shown: usize) -> String {
     let mut parts = Vec::new();
     if cut > 0 {
         parts.push(format!("{cut} could not be cut to meet points"));
     }
     if sensitive > 0 {
         parts.push(format!("{sensitive} too sensitive to cutting error"));
+    }
+    if same > 0 {
+        parts.push(format!("{same} same as an earlier design"));
     }
     if worse > 0 {
         parts.push(format!("{worse} worse than your design"));
@@ -815,7 +833,8 @@ fn plural(count: usize, one: &str, many: &str) -> String {
 ///
 /// "11 move types, 214 designs tried: 31 could not be cut to meet points, 9 too sensitive to cutting
 /// error, 166 worse than your design, 8 shown." The designs worse than the base are what is left
-/// of the designs tried after the others are counted, so the parts sum to the whole.
+/// of the designs tried after the others are counted, so the parts sum to the whole. A run of
+/// several steps adds "N same as an earlier design" for stones it met twice.
 #[must_use]
 pub fn tried_line(result: &ExploreResult) -> String {
     let designs = result.tried.designs_tried();
@@ -825,13 +844,14 @@ pub fn tried_line(result: &ExploreResult) -> String {
     let families = &result.tried.families;
     let cut: usize = families.iter().map(FamilyTried::gate_failure_count).sum();
     let sensitive: usize = families.iter().map(|tried| tried.too_sensitive).sum();
+    let same: usize = families.iter().map(|tried| tried.same_as_earlier).sum();
     let shown = result.paths.len();
-    let worse = designs.saturating_sub(cut + sensitive + shown);
+    let worse = designs.saturating_sub(cut + sensitive + same + shown);
     format!(
         "{}, {} tried: {}.",
         plural(result.tried.families_tried(), "move type", "move types"),
         plural(designs, "design", "designs"),
-        counts_text(cut, sensitive, worse, shown)
+        counts_text(cut, sensitive, same, worse, shown)
     )
 }
 
@@ -883,9 +903,10 @@ pub fn tried_rows(tried: &TriedSummary) -> Vec<TriedRowView> {
                 };
             }
             let cut = family.gate_failure_count();
+            let same = family.same_as_earlier;
             let worse = family
                 .seeds
-                .saturating_sub(cut + family.too_sensitive + family.shown);
+                .saturating_sub(cut + family.too_sensitive + same + family.shown);
             TriedRowView {
                 family: title,
                 tried: true,
@@ -895,7 +916,7 @@ pub fn tried_rows(tried: &TriedSummary) -> Vec<TriedRowView> {
                     format!(
                         "{} tried: {}",
                         plural(family.seeds, "design", "designs"),
-                        counts_text(cut, family.too_sensitive, worse, family.shown)
+                        counts_text(cut, family.too_sensitive, same, worse, family.shown)
                     )
                 },
             }
@@ -986,9 +1007,20 @@ pub fn counter_text(position: usize, total: usize) -> String {
 ///
 /// "Looking at your design", "Trying moves: 86 of 240", "Refining 7 of 24: Culet facets", "Scoring
 /// 5 of 24" (or "Scoring on Render Server: 5 of 24"), "Choosing paths". The totals are the run's
-/// own. `scoring_on_server` is whether the final scoring runs on the render server.
+/// own. `scoring_on_server` is whether the final scoring runs on the render server. A run of more
+/// than one step puts "Step 2 of 3: " before every stage but "Choosing paths".
 #[must_use]
 pub fn stage_text(progress: &ExploreProgress, scoring_on_server: bool) -> String {
+    let text = stage_words(progress, scoring_on_server);
+    if progress.steps > 1 && progress.stage != ExploreStage::Choosing {
+        format!("Step {} of {}: {text}", progress.step, progress.steps)
+    } else {
+        text
+    }
+}
+
+/// The stage text without the step prefix.
+fn stage_words(progress: &ExploreProgress, scoring_on_server: bool) -> String {
     let (done, total) = (progress.done, progress.total);
     match progress.stage {
         ExploreStage::Sensing => "Looking at your design".to_owned(),

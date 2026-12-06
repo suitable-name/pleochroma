@@ -21,7 +21,7 @@ const REQUESTED_STORAGE_BYTES: u64 = 1 << 30;
 /// four storage and seven total buffer bindings, or device creation fails.
 #[cfg_attr(
     target_arch = "wasm32",
-    allow(
+    expect(
         clippy::future_not_send,
         reason = "wgpu's web backend futures are inherently !Send (browser-side Rc \
                   handles); wasm32-unknown-unknown has no second thread regardless"
@@ -38,9 +38,7 @@ pub(in crate::renderer::gpu) async fn acquire() -> Result<GpuContext, GpuAcquire
     note_call_done(engine, "Instance::new", began);
     let adapter = request_adapter_logged(&instance, engine).await?;
     let available = adapter.limits();
-    if available.max_storage_buffers_per_shader_stage < 4
-        || available.max_buffers_and_acceleration_structures_per_shader_stage < 7
-    {
+    if !super::limits_admit(&available) {
         return Err(start_failed(
             engine,
             "limits",
@@ -60,8 +58,8 @@ pub(in crate::renderer::gpu) async fn acquire() -> Result<GpuContext, GpuAcquire
         .max_storage_buffer_binding_size
         .clamp(baseline.max_storage_buffer_binding_size, max_buffer_size);
     let limits = wgpu::Limits {
-        max_storage_buffers_per_shader_stage: 4,
-        max_buffers_and_acceleration_structures_per_shader_stage: 7,
+        max_storage_buffers_per_shader_stage: super::STORAGE_BUFFERS,
+        max_buffers_and_acceleration_structures_per_shader_stage: super::TOTAL_BINDINGS,
         max_buffer_size,
         max_storage_buffer_binding_size,
         ..baseline

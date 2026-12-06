@@ -8,10 +8,13 @@ use crate::optics::raytracer::environment::TrayMirror;
 /// Optional megakernel storage binding, outside all existing binding ranges.
 pub const TRAY_SHADOW_BINDING: u32 = 190;
 
+/// Number of header words before the texels (`TS_HEADER_WORDS` in `tray_shadow.wgsl`).
+pub const TRAY_SHADOW_HEADER_WORDS: usize = 16;
+
 /// Packs a 16-word header followed by texel-major, band-fastest spectral ratios.
 #[must_use]
 pub fn pack_gpu_words(map: &TrayShadowMap) -> Vec<f32> {
-    let mut words = vec![0.0; 16];
+    let mut words = vec![0.0; TRAY_SHADOW_HEADER_WORDS];
     words[..10].copy_from_slice(&[
         1.0,
         1.0,
@@ -31,7 +34,7 @@ pub fn pack_gpu_words(map: &TrayShadowMap) -> Vec<f32> {
 /// Disabled header for a variant with no active map.
 #[must_use]
 pub fn pack_disabled_gpu_words() -> Vec<f32> {
-    vec![0.0; 16]
+    vec![0.0; TRAY_SHADOW_HEADER_WORDS]
 }
 
 /// Header word holding the Tray Reflection's on flag (1.0 on, 0.0 off).
@@ -136,8 +139,10 @@ mod tests {
             assert_eq!(words[word].to_bits(), value.to_bits(), "header word {word}");
         }
         assert_eq!(words[3].to_bits(), (TRAY_SHADOW_BANDS as f32).to_bits());
-        assert!(TRAY_SHADOW_WGSL.contains("const TS_BANDS: u32 = 20u;"));
-        assert!(TRAY_SHADOW_WGSL.contains("const TS_HEADER_WORDS: u32 = 16u;"));
+        assert!(TRAY_SHADOW_WGSL.contains(&format!("const TS_BANDS: u32 = {TRAY_SHADOW_BANDS}u;")));
+        assert!(TRAY_SHADOW_WGSL.contains(&format!(
+            "const TS_HEADER_WORDS: u32 = {TRAY_SHADOW_HEADER_WORDS}u;"
+        )));
     }
 
     #[test]

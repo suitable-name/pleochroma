@@ -632,7 +632,7 @@ mod tests {
         assert!((banded_min - min).abs() < 1e-6);
         let headroom = max / fit_distance_for_view(radius, 1.0);
         assert!(
-            (far - fit * headroom).abs() < 1e-4,
+            fit.mul_add(-headroom, far).abs() < 1e-4,
             "{far} vs {fit} * {headroom}"
         );
     }

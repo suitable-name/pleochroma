@@ -264,9 +264,12 @@ impl WhittedGpuRenderer {
         let (environment, texel_dims) = self.environment_buffer(prep, storage_limit)?;
         let mut packed = pack_planes_and_tools(scene.planes, tools);
         if packed.is_empty() {
-            packed
-                .to_mut()
-                .push(crate::geometry::GpuFacetPlane::new(glam::Vec3::ZERO, 0.0));
+            // Padding for the empty buffer: all zero, not a plane (`GpuFacetPlane::new` refuses a
+            // zero normal).
+            packed.to_mut().push(crate::geometry::GpuFacetPlane {
+                normal: [0.0; 3],
+                d: 0.0,
+            });
         }
         // Keep raster indexing integer-exact even beyond f32's exact integer range.
         let dims = [texel_dims[0], texel_dims[1], scene.width, scene.height];

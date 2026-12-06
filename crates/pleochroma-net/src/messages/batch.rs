@@ -11,16 +11,30 @@
 //! <- BATCH_ITEM_PROGRESS { request_id, item_id, samples_done }   -- per item, as it is traced
 //! <- PROGRESS            { request_id, samples_done }            -- heartbeat, at least every 2 s
 //! <- BATCH_ITEM_DONE     { request_id, item_id, samples_done, payload_len } + raw PNG bytes
+//!                                                                -- per item, AS EACH FINISHES
 //! <- BATCH_ITEM_FAILED   { request_id, item_id, reason }         -- that item only
 //! <- BATCH_DONE          { request_id, cancelled }               -- exactly once, last
 //! ```
 //!
-//! # Persistent connection, two batches in flight
+//! Since protocol 47 a worker sends `BATCH_ITEM_DONE` (or `BATCH_ITEM_FAILED`) for an item
+//! the moment it finishes, in completion order, which need not be the item order; it never
+//! holds finished items back until the whole batch is done. `BATCH_DONE` is still the last
+//! message of its request.
+//!
+//! # Persistent connection and admission
 //!
 //! A client keeps ONE connection for a whole run and sends the NEXT `BatchRenderRequest`
-//! while the current one is still tracing, so the worker always has queued work. A worker
-//! accepts at most [`MAX_BATCHES_IN_FLIGHT`] unfinished batches per connection; a third is
-//! refused with `VALIDATION_FAILED`. Batches run in the order they arrive.
+//! while the current one is still tracing, so the worker always has queued work. What a
+//! worker accepts is set by [`Welcome::batch_credits`](super::Welcome::batch_credits): it
+//! accepts up to that many OUTSTANDING ITEMS (items sent and not yet answered by
+//! `BATCH_ITEM_DONE` or `BATCH_ITEM_FAILED`) across all of the connection's batches, whatever
+//! the batch count. A request carries 1 to [`MAX_BATCH_ITEMS`] items and is refused with
+//! `VALIDATION_FAILED` when `outstanding + items` exceeds the credits. Each answered item
+//! returns one credit, so a client tops the worker up as `BATCH_ITEM_DONE` events arrive. A
+//! server that grants `0` credits takes no batches.
+//!
+//! [`admits_items`] is that rule as one pure function; the worker calls it on every
+//! request.
 //!
 //! # Replies
 //!
@@ -28,6 +42,7 @@
 //! (never both), except on cancellation: a `CANCEL` carrying the batch's `request_id`
 //! stops the items not yet finished, which are simply never answered, and the batch ends
 //! with `BATCH_DONE { cancelled: true }`. Items answered before the cancel stay valid.
+//! A cancelled batch's unanswered items return their credits with its `BATCH_DONE`.
 //! A batch the worker cannot serve at all is refused with `StreamEvent::Error` (no
 //! `BATCH_DONE`), like any other refused request.
 //!
@@ -46,8 +61,18 @@ use serde::{Deserialize, Serialize};
 /// `VALIDATION_FAILED`; the viewer's setting is clamped to this.
 pub const MAX_BATCH_ITEMS: usize = 32;
 
-/// The most unfinished batches a worker holds per connection (one tracing, one queued).
-pub const MAX_BATCHES_IN_FLIGHT: usize = 2;
+/// Whether a request of `items` items fits a connection's credits
+/// ([`Welcome::batch_credits`](super::Welcome::batch_credits)) with `outstanding` items
+/// unanswered across its batches.
+///
+/// Accepts when `items` is 1 to [`MAX_BATCH_ITEMS`] and `outstanding + items` is at most
+/// `credits`; the exact limit is accepted, one more is refused. `credits == 0` admits nothing:
+/// such a server takes no batches.
+#[must_use]
+pub fn admits_items(outstanding: u32, items: u32, credits: u16) -> bool {
+    usize::try_from(items).is_ok_and(|n| (1..=MAX_BATCH_ITEMS).contains(&n))
+        && outstanding.saturating_add(items) <= u32::from(credits)
+}
 
 /// What a [`BatchRenderRequest`] wants back for each item. Variant order is
 /// wire-load-bearing; append only.
@@ -154,6 +179,29 @@ mod tests {
         let mut item = request(1).items.remove(0);
         item.width += 1;
         assert!(!item.output_matches_scene());
+    }
+
+    #[test]
+    fn credits_admit_exactly_the_limit_and_refuse_one_more() {
+        // 12 credits, 4 outstanding: 8 more items fit exactly, 9 do not.
+        assert!(admits_items(4, 8, 12));
+        assert!(!admits_items(4, 9, 12));
+        // Empty and oversize requests are refused whatever the credits.
+        assert!(!admits_items(0, 0, 12));
+        assert!(!admits_items(0, 33, u16::MAX));
+        assert!(admits_items(0, 32, 32));
+        assert!(!admits_items(1, 32, 32));
+        assert!(admits_items(0, 1, 1));
+        assert!(!admits_items(1, 1, 1));
+        // A saturated outstanding count never wraps into an accepting value.
+        assert!(!admits_items(u32::MAX, 1, u16::MAX));
+    }
+
+    #[test]
+    fn zero_credits_admit_no_batch() {
+        assert!(!admits_items(0, 1, 0));
+        let cap = u32::try_from(MAX_BATCH_ITEMS).expect("the batch cap is small");
+        assert!(!admits_items(0, cap, 0));
     }
 
     #[test]

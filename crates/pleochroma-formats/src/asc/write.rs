@@ -1,7 +1,7 @@
 //! [`to_asc_string`]: serializes an [`AscSchedule`] back to `.asc` text, and
 //! [`mark_reconstructed`]: marks a schedule as derived rather than authored.
 
-use super::{schedule::AscSchedule, tier::AscTier};
+use super::{error::AscParseError, schedule::AscSchedule, tier::AscTier};
 use std::{
     borrow::Cow,
     collections::HashSet,
@@ -59,6 +59,23 @@ pub enum AscWriteError {
         /// The value as `Display` writes it (`NaN`, `inf` or `-inf`).
         value: String,
     },
+    /// The gear tooth count is zero or larger than [`AscParseError::MAX_GEAR_TEETH`] in
+    /// magnitude, which [`super::parse_asc`] rejects.
+    GearTeethOutOfRange {
+        /// The offending signed tooth count.
+        gear_teeth: i32,
+    },
+    /// The symmetry order is zero or larger than [`AscParseError::MAX_GEAR_TEETH`], which
+    /// [`super::parse_asc`] rejects.
+    SymmetryOrderOutOfRange {
+        /// The offending symmetry order.
+        symmetry_order: u32,
+    },
+    /// The refractive index is not greater than `1.0`, which [`super::parse_asc`] rejects.
+    RefractiveIndexOutOfRange {
+        /// The value as `Display` writes it.
+        value: String,
+    },
 }
 
 impl fmt::Display for AscWriteError {
@@ -99,6 +116,22 @@ impl fmt::Display for AscWriteError {
                 field,
                 value,
             } => write!(f, "{field} is {value}, which cannot be read back"),
+            Self::GearTeethOutOfRange { gear_teeth } => write!(
+                f,
+                "the gear tooth count {gear_teeth} is zero or beyond +-{}, which cannot be read \
+                 back",
+                AscParseError::MAX_GEAR_TEETH
+            ),
+            Self::SymmetryOrderOutOfRange { symmetry_order } => write!(
+                f,
+                "the symmetry order {symmetry_order} is zero or above {}, which cannot be read \
+                 back",
+                AscParseError::MAX_GEAR_TEETH
+            ),
+            Self::RefractiveIndexOutOfRange { value } => write!(
+                f,
+                "the refractive index {value} is not greater than 1, which cannot be read back"
+            ),
         }
     }
 }
@@ -182,8 +215,11 @@ pub fn asc_safe_tier_name(name: &str) -> Cow<'_, str> {
 /// # Errors
 ///
 /// [`AscWriteError`] when the version, a header, a footnote, or tier notes string contains
-/// a line break, or when a tier angle, mast or index, the gear reference angle, or the
-/// refractive index is `NaN` or infinite.
+/// a line break, when a tier angle, mast or index, the gear reference angle, or the
+/// refractive index is `NaN` or infinite, or when the gear tooth count or symmetry order is
+/// zero or above [`AscParseError::MAX_GEAR_TEETH`] (in magnitude, for the gear), or the
+/// refractive index is not greater than `1.0`. [`AscSchedule::default`] is therefore not
+/// writable as is.
 pub fn to_asc_string(schedule: &AscSchedule) -> Result<String, AscWriteError> {
     validate_writable(schedule)?;
 
@@ -193,10 +229,15 @@ pub fn to_asc_string(schedule: &AscSchedule) -> Result<String, AscWriteError> {
     // The parser keeps only the text after the `GemCad` keyword; strip a keyword the
     // version string still carries, or the header would read "GemCad GemCad 5.0".
     let version = schedule.gemcad_version.trim();
-    let version = ["GemCad ", "GemCAD ", "Gemcad "]
-        .iter()
-        .find_map(|keyword| version.strip_prefix(keyword))
-        .unwrap_or(version);
+    let version = match version.get(..6) {
+        Some(keyword)
+            if keyword.eq_ignore_ascii_case("gemcad")
+                && version[6..].starts_with(char::is_whitespace) =>
+        {
+            version[6..].trim_start()
+        }
+        _ => version,
+    };
     let _ = write!(out, "GemCad {version}{eol}");
     let _ = write!(
         out,
@@ -214,17 +255,15 @@ pub fn to_asc_string(schedule: &AscSchedule) -> Result<String, AscWriteError> {
         let _ = write!(out, "H {header}{eol}");
     }
 
-    let mut used_names: HashSet<String> = schedule
-        .tiers
-        .iter()
-        .flat_map(|tier| {
-            written_names(tier)
-                .iter()
-                .map(|(_, name)| asc_safe_tier_name(name).into_owned())
-                .collect::<Vec<_>>()
-        })
-        .filter(|name| !name.is_empty())
-        .collect();
+    let mut used_names: HashSet<String> = HashSet::new();
+    for tier in &schedule.tiers {
+        for (_, name) in written_names(tier).iter() {
+            let safe = asc_safe_tier_name(name);
+            if !safe.is_empty() {
+                used_names.insert(safe.into_owned());
+            }
+        }
+    }
     let mut g_count = 0usize;
     let mut c_count = 0usize;
     let mut p_count = 0usize;
@@ -282,7 +321,8 @@ fn require_finite(
 }
 
 /// Checks everything [`to_asc_string`] cannot write faithfully: a line break in a
-/// header, footnote or tier note, and a `NaN` or infinite number anywhere.
+/// header, footnote or tier note, a `NaN` or infinite number anywhere, and a gear, order or
+/// refractive index the reader would refuse.
 fn validate_writable(schedule: &AscSchedule) -> Result<(), AscWriteError> {
     if has_line_break(&schedule.gemcad_version) {
         return Err(AscWriteError::VersionContainsNewline {
@@ -305,8 +345,23 @@ fn validate_writable(schedule: &AscSchedule) -> Result<(), AscWriteError> {
             });
         }
     }
+    if schedule.gear_teeth == 0 || schedule.gear_teeth_abs() > AscParseError::MAX_GEAR_TEETH {
+        return Err(AscWriteError::GearTeethOutOfRange {
+            gear_teeth: schedule.gear_teeth,
+        });
+    }
+    if schedule.symmetry_order == 0 || schedule.symmetry_order > AscParseError::MAX_GEAR_TEETH {
+        return Err(AscWriteError::SymmetryOrderOutOfRange {
+            symmetry_order: schedule.symmetry_order,
+        });
+    }
     require_finite(None, "gear reference angle", schedule.gear_reference_angle)?;
     require_finite(None, "refractive index", schedule.refractive_index)?;
+    if schedule.refractive_index <= 1.0 {
+        return Err(AscWriteError::RefractiveIndexOutOfRange {
+            value: schedule.refractive_index.to_string(),
+        });
+    }
     for (tier_index, tier) in schedule.tiers.iter().enumerate() {
         if has_line_break(&tier.notes) {
             return Err(AscWriteError::NotesContainNewline {
@@ -350,7 +405,7 @@ fn auto_tier_name(tier: &AscTier, block_ordinal: usize, used: &mut HashSet<Strin
     let mut ordinal = block_ordinal;
     loop {
         let label = match (letter, ordinal) {
-            ('T', 0 | 1) => "Table".to_string(),
+            ('T', 1) => "Table".to_string(),
             ('T', _) => format!("Table{ordinal}"),
             _ => format!("{letter}{ordinal}"),
         };
@@ -376,18 +431,27 @@ fn written_names(tier: &AscTier) -> Cow<'_, [(usize, String)]> {
 /// Whether `index_names` fold into `name` the way [`super::parse_asc`] folds them: in
 /// order, consecutive repeats collapsed, joined with `/`.
 fn folds_to(index_names: &[(usize, String)], name: &str) -> bool {
-    let mut folded = String::new();
+    let mut rest = name;
     let mut last: Option<&str> = None;
+    let mut first = true;
     for (_, part) in index_names {
         if last != Some(part.as_str()) {
-            if !folded.is_empty() {
-                folded.push('/');
+            if !first {
+                // A part after the first is preceded by the `/` joiner.
+                let Some(tail) = rest.strip_prefix('/') else {
+                    return false;
+                };
+                rest = tail;
             }
-            folded.push_str(part);
+            let Some(tail) = rest.strip_prefix(part.as_str()) else {
+                return false;
+            };
+            rest = tail;
+            first = false;
             last = Some(part.as_str());
         }
     }
-    folded == name
+    rest.is_empty()
 }
 
 /// Collapses every run of CR/LF (real `.gcs` `<info>` values end in `\r\r\n`, and `.gem`

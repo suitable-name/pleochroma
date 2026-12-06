@@ -88,7 +88,8 @@ fn build_grid_eval_setup<'p>(
         stone
     };
 
-    // 5-point angular sub-aperture bundle (standard GIA 0° to 6° observer eye cone)
+    // 5-point bundle: the axis plus four offsets of atan(0.08) ≈ 4.6° (within the GIA 0-6°
+    // eye cone)
     let aperture_samples = [
         (0.0f32, 0.0f32),
         (0.08, 0.0),
@@ -490,6 +491,20 @@ pub(super) fn evaluate_pose(
     // extra additions; the env lookup itself happened once, in `PreparedEval::new`.
     run_grid(&setup, &mut acc, tone, prepared.diag_material.is_some());
     finish_metrics(&acc, prepared.diag_material.as_deref(), wanted)
+}
+
+/// The temporal scintillation percentage of the main grid pass at one pose (the full path), for
+/// the test that pins the calibration pass's rock value to it.
+#[cfg(test)]
+pub(super) fn main_pass_temporal_pct(
+    prepared: &PreparedEval<'_>,
+    cam_yaw: f32,
+    cam_pitch: f32,
+) -> f32 {
+    let setup = build_grid_eval_setup(prepared, cam_yaw, cam_pitch, MetricsWanted::ALL, false);
+    let mut acc = MetricsAccumulators::default();
+    run_grid(&setup, &mut acc, None, false);
+    super::scintillation::temporal_scintillation_pct(acc.temporal_variance_sum, acc.cell_count)
 }
 
 /// Fires every grid cell inside the fan's disc and folds the classified rays into `acc`

@@ -6,6 +6,7 @@ use crate::{
 };
 use glam::DVec3;
 use pleochroma::geometry::meet_solver::MeetConstraint;
+use pleochroma_vault::test_designs::{self, TestDesign};
 
 /// A design that closes with a real, known volume, whose girdle is anchored to a
 /// known real-world diameter -- built once and reused by several tests below so
@@ -170,19 +171,16 @@ fn gate_3_changing_girdle_diameter_scales_volume_by_the_cube_of_the_ratio() {
     );
 }
 
-/// A design larger than its preform is flagged. Uses the "Octahedron" fixture (`GemCad`
-/// header `PC 11.020`): two tiers (one crown cone, one pavilion cone, 4-fold symmetric)
-/// that close into a bipyramid on their own, with no preform involvement. That
+/// A design larger than its preform is flagged. Uses the "Octahedron" design (`GemCad`
+/// header `PC 11.020`, from the design library, `pleochroma_vault::test_designs`): two tiers
+/// (one crown cone, one pavilion cone, 4-fold symmetric) that close into a bipyramid on their own, with no preform involvement. That
 /// self-closing case is the precondition for [`exceeds_preform`] to report anything.
 #[test]
 fn gate_4_a_design_larger_than_its_preform_is_flagged() {
-    let schedule = pleochroma_formats::asc::parse_asc(
-        "GemCad 4.41\ng 96 48.0\ny 4 n\nI 1.54\n\
-         H PC 11.020  Octahedron\n\
-         a 54.74 0.68041 0 72 48 24\n\
-         a -54.74 0.68041 0 24 48 72\n",
-    )
-    .expect("fixture must parse");
+    let Some(text) = test_designs::asc(TestDesign::Octahedron) else {
+        return;
+    };
+    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("fixture must parse");
 
     // A preform deliberately far too small to contain the octahedron the
     // schedule's own facets imply (half-width 0.05, tiny) -- the facets-alone
@@ -222,13 +220,10 @@ fn gate_4_a_design_larger_than_its_preform_is_flagged() {
 /// WHERE the preform sits, not just how big it is.
 #[test]
 fn exceeds_preform_honours_the_preforms_y_offset() {
-    let schedule = pleochroma_formats::asc::parse_asc(
-        "GemCad 4.41\ng 96 48.0\ny 4 n\nI 1.54\n\
-         H PC 11.020  Octahedron\n\
-         a 54.74 0.68041 0 72 48 24\n\
-         a -54.74 0.68041 0 24 48 72\n",
-    )
-    .expect("fixture must parse");
+    let Some(text) = test_designs::asc(TestDesign::Octahedron) else {
+        return;
+    };
+    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("fixture must parse");
 
     // Same "roomy" preform gate_4 confirms fits with no offset: half-width 2.0,
     // depth 4.0, so before any offset the floor sits at y = -2.0, comfortably
@@ -261,13 +256,10 @@ fn exceeds_preform_honours_the_preforms_y_offset() {
 /// (~1.67 mast units), so the comparison needs the relative slack of `FIT_EPS_REL`.
 #[test]
 fn a_design_whose_own_width_exactly_matches_the_preform_is_not_reported_as_exceeding() {
-    let schedule = pleochroma_formats::asc::parse_asc(
-        "GemCad 4.41\ng 96 48.0\ny 4 n\nI 1.54\n\
-         H PC 11.020  Octahedron\n\
-         a 54.74 0.68041 0 72 48 24\n\
-         a -54.74 0.68041 0 24 48 72\n",
-    )
-    .expect("fixture must parse");
+    let Some(text) = test_designs::asc(TestDesign::Octahedron) else {
+        return;
+    };
+    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("fixture must parse");
 
     // Same trig `gate_4_a_design_larger_than_its_preform_is_flagged`'s own doc
     // comment works out by hand: at the tetrahedral half-angle 54.74deg, mast

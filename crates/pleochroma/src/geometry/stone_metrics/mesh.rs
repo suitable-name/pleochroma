@@ -79,8 +79,17 @@ pub fn build_solid_mesh(planes: &[(DVec3, f64)]) -> SolidStatus {
 /// [`Arrangement`] and its [`face_rings`] (each ring is built once and feeds
 /// both the volume and the triangles).
 pub(super) fn mesh_from_arrangement(arr: &Arrangement, rings: &[FaceRing]) -> SolidStatus {
+    mesh_from_arrangement_with_volume(arr, rings, volume_from_rings(arr, rings))
+}
+
+/// [`mesh_from_arrangement`] for a caller that already summed the arrangement's volume
+/// from the same `rings` (see [`volume_from_rings`]): bit for bit the same result.
+pub(super) fn mesh_from_arrangement_with_volume(
+    arr: &Arrangement,
+    rings: &[FaceRing],
+    volume: f64,
+) -> SolidStatus {
     let scale = arr.scale;
-    let volume = volume_from_rings(arr, rings);
     if !(volume.is_finite() && volume > 0.0) {
         return SolidStatus::Degenerate {
             vertex_count: arr.verts.len(),

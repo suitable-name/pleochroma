@@ -504,6 +504,10 @@ export component PathCard inherits Rectangle {
                 vertical-alignment: center;
                 overflow: elide;
             }
+            if root.d.steps > 1: VerticalLayout {
+                alignment: center;
+                KitBadge { text: root.d.steps + " steps"; }
+            }
             if root.previewed: VerticalLayout {
                 alignment: center;
                 KitBadge { text: "In the view"; fill: Theme.accent-cyan-surface; ink: Theme.accent-cyan; }
@@ -588,6 +592,10 @@ export component PathCard inherits Rectangle {
                         color: Theme.text-primary;
                         vertical-alignment: center;
                         overflow: elide;
+                    }
+                    if root.d.steps > 1: VerticalLayout {
+                        alignment: center;
+                        KitBadge { text: root.d.steps + " steps"; }
                     }
                     if root.previewed: VerticalLayout {
                         alignment: center;

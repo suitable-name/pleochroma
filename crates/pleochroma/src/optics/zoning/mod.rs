@@ -30,14 +30,19 @@ mod point;
 #[cfg(test)]
 mod point_tests;
 #[cfg(test)]
+mod test_support;
+#[cfg(test)]
 mod tests;
 
 pub use kernels::{
     ExportedKernel, ExportedZone, ZoneKernel, ZoneKernelF32, zone_lengths, zone_lengths_f32,
 };
-#[allow(
-    unused_imports,
-    reason = "read by the GPU zone table and its WGSL-constant test"
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_imports,
+        reason = "the kind constants are read only by the GPU zone table's WGSL-constant test"
+    )
 )]
 pub(crate) use kernels::{K_CYL, K_HALF, K_NONE, K_PRISM, K_SECTOR, K_SLAB, SOFT_SUBDIV};
 
@@ -555,6 +560,10 @@ impl ZonedAbsorption {
     /// that a bad factor produces).
     #[must_use]
     pub fn scaled(&self, factor: f64) -> Self {
+        debug_assert!(
+            factor.is_finite() && factor > 0.0,
+            "ZonedAbsorption::scaled needs a finite positive factor, got {factor}"
+        );
         let mut out = self.clone();
         out.frame.translation *= factor;
         #[expect(

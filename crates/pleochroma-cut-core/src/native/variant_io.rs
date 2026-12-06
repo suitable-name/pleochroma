@@ -125,6 +125,45 @@ fn variant_band_to_table(row: &VariantBandRow) -> ColorVariantBandTable {
             VariantBandShape::Energy => COLOR_VARIANT_SHAPE_ENERGY,
         }
         .to_owned(),
+        unknown: toml::Table::new(),
+    }
+}
+
+/// Whether the two bands state the same band: the same center, width, peak (compared as `f32`
+/// bits, the precision the design holds) and shape.
+fn same_band(left: &ColorVariantBandTable, right: &ColorVariantBandTable) -> bool {
+    let bits = |value: f64| narrow(value).to_bits();
+    bits(left.center_nm) == bits(right.center_nm)
+        && bits(left.width_nm) == bits(right.width_nm)
+        && bits(left.peak) == bits(right.peak)
+        && left.shape == right.shape
+}
+
+/// Whether any band of `table` carries a key this build does not claim.
+pub(super) fn variant_bands_have_unknown_keys(table: &ColorVariantTable) -> bool {
+    table
+        .o_ray
+        .iter()
+        .chain(&table.e_ray)
+        .chain(table.beta_ray.iter().flatten())
+        .any(|band| !band.unknown.is_empty())
+}
+
+/// Copies the unknown keys of each band of `parked` (a variant table as read) onto the band of
+/// `fresh` (the table written for the design's variant) at the same place, while that band still
+/// states what the parked one did. A band the cutter changed, added or removed keeps no keys.
+pub(super) fn carry_band_keys(fresh: &mut ColorVariantTable, parked: &ColorVariantTable) {
+    let carry = |fresh: &mut [ColorVariantBandTable], parked: &[ColorVariantBandTable]| {
+        for (band, old) in fresh.iter_mut().zip(parked) {
+            if same_band(band, old) {
+                band.unknown.clone_from(&old.unknown);
+            }
+        }
+    };
+    carry(&mut fresh.o_ray, &parked.o_ray);
+    carry(&mut fresh.e_ray, &parked.e_ray);
+    if let (Some(fresh_beta), Some(parked_beta)) = (fresh.beta_ray.as_mut(), &parked.beta_ray) {
+        carry(fresh_beta, parked_beta);
     }
 }
 

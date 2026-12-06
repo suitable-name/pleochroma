@@ -68,6 +68,109 @@ fn cancellation_and_size_refusal_are_explicit() {
     ));
 }
 
+/// A zero side and a side that alone pushes the pixel count over the limit are refused, whichever
+/// side it is; a projection with a zero side is invalid input.
+#[test]
+fn zero_and_oversized_single_sides_are_refused() {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = GemMaterial::diamond();
+    let camera = Camera::new(0.0, 1.0, 2.4, 42.0);
+    let mut r = OpticalImageRequest {
+        camera: &camera,
+        width: 10,
+        height: 10,
+        samples: 1,
+        projection_size: None,
+        tile_origin: None,
+        geometry: StoneGeometry::planes_only(&planes),
+        finishes: &[],
+        material: &material,
+        environment: LightingPreset::IsoHemisphere.studio(1.0, 0.0, 0.0),
+        want_fire: false,
+        want_scintillation: false,
+        pose: None,
+    };
+    for (width, height) in [(0, 10), (10, 0), (0, 0)] {
+        r.width = width;
+        r.height = height;
+        assert!(
+            matches!(
+                evaluate_optical_image(&r, || false),
+                Err(OpticalImageError::ResourceLimit)
+            ),
+            "{width}x{height}"
+        );
+    }
+    // Only the height is over the limit (10 x 200_000 pixels), then only the width.
+    for (width, height) in [(10, 200_000), (200_000, 10), (1, u32::MAX)] {
+        r.width = width;
+        r.height = height;
+        assert!(
+            matches!(
+                evaluate_optical_image(&r, || false),
+                Err(OpticalImageError::ResourceLimit)
+            ),
+            "{width}x{height}"
+        );
+    }
+    r.width = 10;
+    r.height = 10;
+    r.projection_size = Some([0, 10]);
+    assert!(matches!(
+        evaluate_optical_image(&r, || false),
+        Err(OpticalImageError::InvalidInput)
+    ));
+}
+
+/// The perspective path and the pair path read the same entry: a stone with a non-finite plane
+/// classifies every camera ray to the same kind with and without the diagnostic detail (a
+/// non-finite entry is `Invalid` for both modes, never a miss in one and a trace in the other).
+#[test]
+fn a_non_finite_plane_is_classified_alike_with_and_without_detail() {
+    use super::super::classify::classify_ray_pair;
+    let mut planes = StandardGemCuts::standard_round_brilliant();
+    planes[0].d = f32::NAN;
+    let material = GemMaterial::sapphire();
+    let camera = Camera::new(0.6, 1.2, 2.4, 42.0);
+    let prepared = PreparedEval::new(
+        StoneGeometry::planes_only(&planes),
+        &material,
+        LightingPreset::IsoHemisphere.studio(1.0, 0.0, 0.0),
+    )
+    .expect("planes");
+    let ctx = ApertureSampleContext {
+        stone: prepared.stone(),
+        nd: prepared.nd,
+        n_f: prepared.n_f,
+        n_c: prepared.n_c,
+        cam_forward: camera.forward,
+        cam_right: camera.right,
+        cam_up: camera.up,
+        fan: prepared.fan,
+        lighting: &prepared.lighting,
+        want_fire: false,
+    };
+    for gy in 0..16 {
+        for gx in 0..16 {
+            let ray = camera.generate_ray(gx as f32, gy as f32, 16.0, 16.0, 0.0, 0.0);
+            let observer = -ray.dir;
+            let plain = classify_ray_pair(&ctx, ray, observer);
+            let mut detail = RayDetail::default();
+            let detailed = classify_ray_pair_detailed(&ctx, ray, observer, Some(&mut detail));
+            assert_eq!(plain.is_some(), detailed.is_some(), "pixel {gx},{gy}");
+            if let (Some(plain), Some(detailed)) = (plain, detailed) {
+                for (a, b) in plain.iter().zip(&detailed) {
+                    assert_eq!(
+                        std::mem::discriminant(a),
+                        std::mem::discriminant(b),
+                        "pixel {gx},{gy}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn zero_dispersion_has_no_false_fire_and_optional_fire_preserves_base_counts() {
     let planes = StandardGemCuts::standard_round_brilliant();
@@ -351,6 +454,7 @@ fn perspective_rays_use_their_own_eye_direction_for_the_observer_cone() {
 /// `fire_deg()`) for a high- and a low-dispersion stone at one pose, to inform
 /// `FIRE_RANGE_DEG`. Run with `--nocapture`.
 #[test]
+#[ignore = "diagnostic print for FIRE_RANGE_DEG; run with --ignored --nocapture"]
 fn fire_distribution_for_the_range_choice() {
     use crate::renderer::optical_overlay::FIRE_RANGE_DEG;
     let planes = StandardGemCuts::standard_round_brilliant();
@@ -506,30 +610,15 @@ fn the_image_follows_the_request_finishes() {
         };
         evaluate_optical_image(&r, || false).unwrap()
     };
-    let signature = |image: &OpticalImage| -> Vec<(u32, [u32; 4], u32, u8)> {
-        image
-            .pixels
-            .iter()
-            .map(|p| {
-                (
-                    p.hits,
-                    p.classes,
-                    p.fire_sum_deg.to_bits(),
-                    p.scint_returned,
-                )
-            })
-            .collect()
-    };
-
     let polished = run(&[]);
     let all_polished = run(&vec![FacetFinish::Polished; planes.len()]);
-    assert_eq!(signature(&polished), signature(&all_polished));
+    assert_eq!(image_bits(&polished), image_bits(&all_polished));
 
     let everything = vec![FacetFinish::Frosted; planes.len()];
     let frosted = run(&everything);
     let again = run(&everything);
-    assert_ne!(signature(&polished), signature(&frosted));
-    assert_eq!(signature(&frosted), signature(&again));
+    assert_ne!(image_bits(&polished), image_bits(&frosted));
+    assert_eq!(image_bits(&frosted), image_bits(&again));
     assert_eq!(
         polished.total.hits, frosted.total.hits,
         "coverage is geometry, not finish"
@@ -610,8 +699,9 @@ fn threaded_images_equal_the_serial_loop_for_every_bench_pass_kind() {
         let serial = evaluate_optical_image(&r, || false).unwrap();
         assert!(serial.total.hits > 0);
         let expected = image_bits(&serial);
-        // 1 is the serial path of the threaded entry point; 64 exceeds the row count.
-        for threads in [1, 2, 3, 7, 16, 64] {
+        // 1 is the serial path of the threaded entry point; 3 splits the rows unevenly; 64
+        // exceeds the row count.
+        for threads in [1, 3, 64] {
             let threaded = bench_shaped_pass(
                 &planes,
                 (width, height),

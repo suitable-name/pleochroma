@@ -1245,7 +1245,7 @@ The planner talks to the library in four ways:
   its page as it was. Once the design
   is on the bench, one undo step makes the piece of rough that the first stone of
   that design comes from the design's preform and sets the design's **Girdle
-  Diameter** to the stone's real width. When (Chapter 24) the plan
+  Width** to the stone's real width. When (Chapter 24) the plan
   has a stored rough color, the same step sets the adopted color material too. A
   message names what was applied. The next section describes the piece.
 

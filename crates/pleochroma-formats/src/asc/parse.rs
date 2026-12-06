@@ -36,9 +36,9 @@ use std::{num::ParseFloatError, str::SplitWhitespace};
 ///
 /// Everything else is handled leniently, and each such case is recorded in
 /// [`AscSchedule::warnings`] rather than rejected or silently folded into tier data:
-/// a duplicate `g`, `y` or `I` line (last value wins), free text after the last facet
-/// tier, a stray token inside an `a` record that is neither a number nor a name/notes
-/// marker, a negative mast on a nonzero-angle tier (its magnitude is stored), and an
+/// a duplicate `g`, `y` or `I` line (last value wins), extra fields after the values of a
+/// `g`, `y` or `I` line, free text inside or after an `a` record, a stray token inside an
+/// `a` record that is neither a number nor a name/notes marker, a negative mast on a nonzero-angle tier (its magnitude is stored), and an
 /// unrecognized line outside any tier (skipped). A facet name with no indices becomes a
 /// single azimuth-0 tier, as table and culet rows are commonly written. A `g` line
 /// missing its leading keyword (a bare `"96 0.0"`) is read as the gear line (before the
@@ -85,6 +85,7 @@ pub fn parse_asc_with_gear_line(
         refractive_index: None,
         seen_any_tier: false,
         pending: None,
+        name_scan: (0, false, false),
     };
 
     for (i, raw_line) in content.lines().enumerate() {
@@ -109,14 +110,19 @@ struct ParseState<'a> {
     /// Whether an `a` record has started yet.
     seen_any_tier: bool,
     /// Tokens accumulated for the 'a' record currently being assembled (possibly
-    /// across several continuation lines), plus the physical line number it started
-    /// on (for error messages).
-    pending: Option<(usize, Vec<&'a str>)>,
+    /// across several continuation lines), each with its own 1-based physical line,
+    /// plus the physical line number the record started on (for error messages).
+    pending: Option<(usize, Vec<(usize, &'a str)>)>,
+    /// How far [`Self::pending_awaits_name`] has scanned the open record: the number of
+    /// tokens scanned, whether the scan is inside the notes, and whether the last scanned
+    /// `n` marker still waits for its name. Reset whenever `pending` is set or taken.
+    name_scan: (usize, bool, bool),
 }
 
 impl<'a> ParseState<'a> {
     /// Turns the open `a` record, if any, into a tier.
     fn flush_pending(&mut self) -> Result<(), AscParseError> {
+        self.name_scan = (0, false, false);
         finalize_pending(
             &mut self.pending,
             &mut self.schedule.tiers,
@@ -134,7 +140,7 @@ impl<'a> ParseState<'a> {
         // the next line of a wrapped record, not a record of its own.
         if matches!(line, "g" | "y" | "I" | "H" | "F" | "a") && self.pending_awaits_name() {
             if let Some((_, buf)) = self.pending.as_mut() {
-                buf.push(line);
+                buf.push((line_no, line));
             }
             return Ok(());
         }
@@ -182,7 +188,15 @@ impl<'a> ParseState<'a> {
             "a" => {
                 self.flush_pending()?;
                 self.seen_any_tier = true;
-                self.pending = Some((line_no, trimmed.split_whitespace().skip(1).collect()));
+                self.name_scan = (0, false, false);
+                self.pending = Some((
+                    line_no,
+                    trimmed
+                        .split_whitespace()
+                        .skip(1)
+                        .map(|tok| (line_no, tok))
+                        .collect(),
+                ));
             }
             _ => self.read_other_line(line_no, trimmed),
         }
@@ -191,12 +205,15 @@ impl<'a> ParseState<'a> {
 
     /// Whether the open `a` record ends in an `n` marker that is still waiting for its
     /// facet name.
-    fn pending_awaits_name(&self) -> bool {
+    ///
+    /// The scan resumes where the last call stopped (the buffer only grows), so a hostile
+    /// file cannot make it quadratic.
+    fn pending_awaits_name(&mut self) -> bool {
         let Some((_, buf)) = &self.pending else {
             return false;
         };
-        let (mut in_notes, mut expect_name) = (false, false);
-        for &tok in buf.iter().skip(2) {
+        let (scanned, mut in_notes, mut expect_name) = self.name_scan;
+        for &(_, tok) in buf.iter().skip(scanned.max(2)) {
             if in_notes {
                 continue;
             }
@@ -208,6 +225,7 @@ impl<'a> ParseState<'a> {
                 in_notes = true;
             }
         }
+        self.name_scan = (buf.len(), in_notes, expect_name);
         expect_name
     }
 
@@ -225,20 +243,16 @@ impl<'a> ParseState<'a> {
                 text: line.to_string(),
             });
         }
-        let teeth: f64 = rest[0]
-            .parse()
-            .map_err(|_| AscParseError::GearTeethNotNumeric {
-                line: line_no,
-                token: rest[0].to_string(),
-            })?;
+        let teeth: f64 = parse_number(rest[0]).map_err(|_| AscParseError::GearTeethNotNumeric {
+            line: line_no,
+            token: rest[0].to_string(),
+        })?;
         let teeth_i32 = require_nonzero_gear_teeth(teeth, line_no, rest[0])?;
         let ref_angle: f64 =
-            rest[1]
-                .parse()
-                .map_err(|_| AscParseError::GearReferenceAngleNotNumeric {
-                    line: line_no,
-                    token: rest[1].to_string(),
-                })?;
+            parse_number(rest[1]).map_err(|_| AscParseError::GearReferenceAngleNotNumeric {
+                line: line_no,
+                token: rest[1].to_string(),
+            })?;
         if !ref_angle.is_finite() {
             return Err(AscParseError::NonFiniteValue {
                 line: line_no,
@@ -246,6 +260,12 @@ impl<'a> ParseState<'a> {
                 token: rest[1].to_string(),
                 value: ref_angle,
             });
+        }
+        if rest.len() > 2 {
+            self.schedule.warnings.push(format!(
+                "line {line_no}: extra fields after the 'g' record ignored: {:?}",
+                rest[2..].join(" ")
+            ));
         }
         if self.gear_teeth.is_some() {
             self.schedule.warnings.push(format!(
@@ -272,9 +292,8 @@ impl<'a> ParseState<'a> {
                 text: line.to_string(),
             });
         }
-        let order: f64 = rest[0]
-            .parse()
-            .map_err(|_| AscParseError::SymmetryOrderNotNumeric {
+        let order: f64 =
+            parse_number(rest[0]).map_err(|_| AscParseError::SymmetryOrderNotNumeric {
                 line: line_no,
                 token: rest[0].to_string(),
             })?;
@@ -287,6 +306,12 @@ impl<'a> ParseState<'a> {
                 line: line_no,
                 order: order_u32,
             });
+        }
+        if rest.len() > 2 {
+            self.schedule.warnings.push(format!(
+                "line {line_no}: extra fields after the 'y' record ignored: {:?}",
+                rest[2..].join(" ")
+            ));
         }
         if self.symmetry_order.is_some() {
             self.schedule.warnings.push(format!(
@@ -316,12 +341,10 @@ impl<'a> ParseState<'a> {
         let val = tokens
             .next()
             .ok_or(AscParseError::RefractiveIndexMissing { line: line_no })?;
-        let ri: f64 = val
-            .parse()
-            .map_err(|_| AscParseError::RefractiveIndexNotNumeric {
-                line: line_no,
-                token: val.to_string(),
-            })?;
+        let ri: f64 = parse_number(val).map_err(|_| AscParseError::RefractiveIndexNotNumeric {
+            line: line_no,
+            token: val.to_string(),
+        })?;
         if !ri.is_finite() {
             return Err(AscParseError::NonFiniteValue {
                 line: line_no,
@@ -335,6 +358,13 @@ impl<'a> ParseState<'a> {
                 line: line_no,
                 value: ri,
             });
+        }
+        let extra: Vec<&str> = tokens.collect();
+        if !extra.is_empty() {
+            self.schedule.warnings.push(format!(
+                "line {line_no}: extra fields after the 'I' record ignored: {:?}",
+                extra.join(" ")
+            ));
         }
         if self.refractive_index.is_some() {
             self.schedule.warnings.push(format!(
@@ -354,14 +384,15 @@ impl<'a> ParseState<'a> {
             // not numbers), an "n" name marker or a "G" notes marker. Any other line
             // (such as a trailing "Designed 1999 by X" annotation) is free text and is
             // only warned about, so it cannot add bogus indices or names.
-            let first_tok = line.split_whitespace().next();
+            let toks = line.split_whitespace();
+            let first_tok = toks.clone().next();
             let looks_like_continuation = first_tok
                 .is_some_and(|t| parse_number(t).is_ok_and(f64::is_finite) || t == "n" || t == "G");
             if looks_like_continuation {
-                buf.extend(line.split_whitespace());
+                buf.extend(toks.map(|tok| (line_no, tok)));
             } else {
                 self.schedule.warnings.push(format!(
-                    "line {line_no}: ignored free text after the last facet tier: {line:?}"
+                    "line {line_no}: ignored free text inside or after an 'a' record: {line:?}"
                 ));
             }
         } else if self.gear_teeth.is_none() && !self.seen_any_tier {
@@ -370,7 +401,7 @@ impl<'a> ParseState<'a> {
             // looks exactly like a bare gear record.
             let bare: Vec<&str> = line.split_whitespace().collect();
             if bare.len() == 2
-                && let (Ok(teeth), Ok(refang)) = (bare[0].parse::<f64>(), bare[1].parse::<f64>())
+                && let (Ok(teeth), Ok(refang)) = (parse_number(bare[0]), parse_number(bare[1]))
                 && refang.is_finite()
                 && let Ok(teeth_i32) = require_nonzero_gear_teeth(teeth, line_no, bare[0])
             {
@@ -568,7 +599,7 @@ fn require_integral_u32(
 }
 
 fn finalize_pending(
-    pending: &mut Option<(usize, Vec<&str>)>,
+    pending: &mut Option<(usize, Vec<(usize, &str)>)>,
     tiers: &mut Vec<AscTier>,
     warnings: &mut Vec<String>,
 ) -> Result<(), AscParseError> {
@@ -581,18 +612,21 @@ fn finalize_pending(
 
 /// Parses one accumulated `a` record's token buffer (everything after the leading
 /// `a`, with continuation-line tokens already appended) into an [`AscTier`].
+///
+/// Every token carries its own physical line, so an error or warning names the line the
+/// token sits on; `start_line` is the line the record opened on.
 fn parse_tier(
-    line_no: usize,
-    tokens: &[&str],
+    start_line: usize,
+    tokens: &[(usize, &str)],
     warnings: &mut Vec<String>,
 ) -> Result<AscTier, AscParseError> {
     if tokens.len() < 2 {
         return Err(AscParseError::TierRecordTooShort {
-            line: line_no,
+            line: start_line,
             field_count: tokens.len(),
         });
     }
-    let (angle_deg, mast) = parse_angle_and_mast(line_no, tokens[0], tokens[1], warnings)?;
+    let (angle_deg, mast) = parse_angle_and_mast(tokens[0], tokens[1], warnings)?;
 
     let mut indices = Vec::new();
     let mut names: Vec<String> = Vec::new();
@@ -604,7 +638,7 @@ fn parse_tier(
     // number is an index.
     let mut expect_name = false;
 
-    for &tok in &tokens[2..] {
+    for &(tok_line, tok) in &tokens[2..] {
         if in_notes {
             note_tokens.push(tok);
             continue;
@@ -636,7 +670,7 @@ fn parse_tier(
         if let Ok(v) = parse_number(tok) {
             if !v.is_finite() {
                 return Err(AscParseError::NonFiniteValue {
-                    line: line_no,
+                    line: tok_line,
                     field: "index",
                     token: tok.to_string(),
                     value: v,
@@ -648,7 +682,7 @@ fn parse_tier(
             // from a garbled index or stray text, so it is warned about and dropped
             // rather than becoming part of the tier's name.
             warnings.push(format!(
-                "line {line_no}: ignored token that is neither a number nor a name/notes marker: {tok:?}"
+                "line {tok_line}: ignored token that is neither a number nor a name/notes marker: {tok:?}"
             ));
         }
     }
@@ -669,43 +703,47 @@ fn parse_tier(
 /// with a positive mast. Every consumer then reads the side from the angle's sign
 /// alone. A negative mast on any other tier is stored as its magnitude, with a warning.
 fn parse_angle_and_mast(
-    line_no: usize,
-    angle_token: &str,
-    mast_token: &str,
+    (angle_line, angle_token): (usize, &str),
+    (mast_line, mast_token): (usize, &str),
     warnings: &mut Vec<String>,
 ) -> Result<(f64, f64), AscParseError> {
     let angle_deg = parse_number(angle_token).map_err(|_| AscParseError::AngleNotNumeric {
-        line: line_no,
+        line: angle_line,
         token: angle_token.to_string(),
     })?;
     if !angle_deg.is_finite() {
         return Err(AscParseError::NonFiniteValue {
-            line: line_no,
+            line: angle_line,
             field: "angle",
             token: angle_token.to_string(),
             value: angle_deg,
         });
     }
     let mast = parse_number(mast_token).map_err(|_| AscParseError::MastNotNumeric {
-        line: line_no,
+        line: mast_line,
         token: mast_token.to_string(),
     })?;
     if !mast.is_finite() {
         return Err(AscParseError::NonFiniteValue {
-            line: line_no,
+            line: mast_line,
             field: "mast distance",
             token: mast_token.to_string(),
             value: mast,
         });
     }
-    if mast < 0.0 {
+    // The sign bit, not `< 0.0`: `-0` is a negative distance too, so `a 0 -0` is a culet.
+    if mast.is_sign_negative() {
         if angle_deg == 0.0 {
             // The culet: "positive unless the facet is a culet (0° pavilion) facet".
             return Ok((-0.0, -mast));
         }
+        if mast == 0.0 {
+            // A signed zero distance on a nonzero angle: nothing to warn about.
+            return Ok((angle_deg, 0.0));
+        }
         // Outside the documented conventions: the magnitude is stored on the angle's side.
         warnings.push(format!(
-            "line {line_no}: negative mast {mast} on a nonzero-angle tier ({angle_deg} deg); \
+            "line {mast_line}: negative mast {mast} on a nonzero-angle tier ({angle_deg} deg); \
              its magnitude is used"
         ));
         return Ok((angle_deg, -mast));

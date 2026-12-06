@@ -1,5 +1,6 @@
-/// "Rate the Pattern": starts the rating of `surface`'s live session on a worker thread.
-/// Does nothing unless both sides were measured and no rating is going or finished.
+/// "Rate the Pattern": starts the rating of `surface`'s live session on a worker thread again
+/// (the first rating starts by itself, [`start_shown_runs`]). Does nothing unless both sides were
+/// measured and no rating is going or finished.
 pub(super) fn start_pattern(surface: Surface) {
     // The palette of the maps, read on the UI thread.
     let high_contrast = crate::gui::preferences::high_contrast_enabled();
@@ -12,8 +13,14 @@ pub(super) fn start_pattern(surface: Surface) {
     let Some((handle, Some((id, request, strip)))) = started else {
         return;
     };
-    let run = request.run;
     handle.with_model(|model| push_strip(&model, &strip));
+    spawn_pattern_run(id, request);
+}
+
+/// Spawns the thread of session `id`'s rating `request`, already begun in its metrics; a thread
+/// that would not start becomes a visible failure in the strip.
+fn spawn_pattern_run(id: u64, request: PatternRunRequest) {
+    let run = request.run;
     if let Err(reason) = metrics::spawn_pattern(id, request, post_pattern) {
         warn!("{reason}");
         let failed = with_live(|live| {

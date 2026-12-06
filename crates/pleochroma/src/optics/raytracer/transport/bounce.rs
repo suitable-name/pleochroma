@@ -8,14 +8,14 @@
 use super::super::{
     NUM_CHANNELS,
     camera::{FacetFinish, Ray},
-    environment::{environment_nee_pdf, sample_environment_channels_at},
+    environment::{environment_nee_pdf, sample_environment_channels_at_with_bases},
     refraction::{
         BounceContext, BounceRay, BounceRefractionGeometry, BounceState, ExitEvent, ExitSplitCtx,
         PathModeState, RayMaterialContext, RayWavelengthCache, RngDraw, apply_collect_bounce,
         apply_partial_fresnel_bounce, apply_tir_bounce, context::ExitCollect,
         entry_eigenmode_selection, poynting_dir_for_mode,
     },
-    sampling::{MODE_COUPLING_STREAM, RUSSIAN_ROULETTE_STREAM, discrete_draw},
+    sampling::{MODE_COUPLING_STREAM, RUSSIAN_ROULETTE_STREAM, unit_draw},
     scattering::{NeeContext, balance_heuristic},
     surface::{GroundParams, apply_ground_bounce},
 };
@@ -46,11 +46,12 @@ pub(super) fn accumulate_miss_radiance(
     mis_weight: f32,
     radiance: &mut [f32; NUM_CHANNELS],
 ) {
-    let env_spectral = sample_environment_channels_at(
+    let env_spectral = sample_environment_channels_at_with_bases(
         exit.environment,
         ray_origin,
         ray_dir,
         lambdas,
+        &exit.spectral_bases,
         exit.studio_rig.as_ref(),
         exit.observer,
     );
@@ -345,8 +346,7 @@ pub(in super::super) fn apply_russian_roulette(
 ) -> bool {
     let max_intensity = stokes.iter().fold(0.0f32, |a, s| a.max(s.intensity()));
     let q = max_intensity.clamp(0.05, 1.0);
-    let rr_rand =
-        (discrete_draw(rng_seed, bounce, RUSSIAN_ROULETTE_STREAM) as f32) / 4_294_967_295.0;
+    let rr_rand = unit_draw(rng_seed, bounce, RUSSIAN_ROULETTE_STREAM);
     if rr_rand > q {
         return false;
     }
@@ -386,8 +386,7 @@ pub(super) fn apply_collect_roulette(
         return true;
     }
     let q = max_intensity / COLLECT_ROULETTE_FLOOR;
-    let rr_rand =
-        (discrete_draw(rng_seed, bounce, RUSSIAN_ROULETTE_STREAM) as f32) / 4_294_967_295.0;
+    let rr_rand = unit_draw(rng_seed, bounce, RUSSIAN_ROULETTE_STREAM);
     if q <= 0.0 || rr_rand > q {
         return false;
     }
@@ -467,8 +466,7 @@ pub(super) fn apply_internal_mode_coupling(
     });
     // The integer-to-float conversion rounds the top 128 draws to exactly 1.0. A share of 1.0
     // means the reflected extraordinary mode carries no flux, so no draw may pick it.
-    let split_rand =
-        (discrete_draw(rng_seed, bounce, MODE_COUPLING_STREAM) as f32) / 4_294_967_295.0;
+    let split_rand = unit_draw(rng_seed, bounce, MODE_COUPLING_STREAM);
     p_o < 1.0 && split_rand >= p_o
 }
 
@@ -504,5 +502,42 @@ fn maybe_apply_internal_mode_coupling(
             rng_seed,
             bounce,
         );
+    }
+}
+
+#[cfg(test)]
+mod collect_roulette_tests {
+    use super::*;
+
+    /// A bright path is left alone, a black one is killed, and a dim one (`max = 0.01`, so
+    /// `q = 0.5`) survives exactly when its roulette draw is at most `0.5`, rescaled by two.
+    #[test]
+    fn collect_roulette_follows_the_floor_and_the_draw() {
+        let bright = [StokesVector::unpolarized(0.5); NUM_CHANNELS];
+        let mut stokes = bright;
+        let mut split = [0.25f32; NUM_CHANNELS];
+        assert!(apply_collect_roulette(3, 7, &mut stokes, &mut split));
+        assert_eq!(stokes.map(|s| s.i.to_bits()), bright.map(|s| s.i.to_bits()));
+        assert_eq!(split, [0.25f32; NUM_CHANNELS]);
+
+        let mut dark = [StokesVector::unpolarized(0.0); NUM_CHANNELS];
+        assert!(!apply_collect_roulette(3, 7, &mut dark, &mut split));
+
+        let (mut kept, mut killed) = (0u32, 0u32);
+        for seed in 0..200u32 {
+            let mut dim = [StokesVector::unpolarized(0.01); NUM_CHANNELS];
+            let mut split = [1.0f32; NUM_CHANNELS];
+            let survives = apply_collect_roulette(3, seed, &mut dim, &mut split);
+            let draw = unit_draw(seed, 3, RUSSIAN_ROULETTE_STREAM);
+            assert_eq!(survives, draw <= 0.5, "seed {seed}, draw {draw}");
+            if survives {
+                kept += 1;
+                assert!((dim[0].i - 0.02).abs() < 1e-7, "rescaled by 1/q = 2");
+                assert!((split[0] - 2.0).abs() < 1e-6);
+            } else {
+                killed += 1;
+            }
+        }
+        assert!(kept > 0 && killed > 0, "both outcomes must occur");
     }
 }

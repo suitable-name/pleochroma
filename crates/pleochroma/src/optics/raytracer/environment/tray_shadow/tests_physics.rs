@@ -221,16 +221,61 @@ fn the_stone_never_creates_light() {
     }
 }
 
+/// The same balance at a larger extent: a low sun lengthens the map to eight radii (and doubles
+/// its resolution), so the energy stages run on a different frame than the dome's.
+#[test]
+fn a_low_sun_stone_never_creates_light_either() {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = GemMaterial::diamond();
+    let input = TrayShadowInput {
+        geom: StoneGeometry::planes_only(&planes),
+        material: &material,
+        preset: LightingPreset::DaylightSun,
+        yaw: 0.0,
+        pitch: 0.15,
+        max_bounces: 32,
+    };
+    let (m, energy) = super::build::build_with_energy(
+        &input,
+        TrayShadowQuality::Preview,
+        &AtomicBool::new(false),
+        &mut |_| {},
+        BuildSettings {
+            resolution: 32,
+            directions: 64,
+            photons: 200_000,
+            threads: 1,
+            photon_chunk_size: 65_536,
+        },
+    )
+    .expect("valid shadow");
+    let (_, minimum, _) = brilliant_frames(0.15);
+    assert!(
+        m.half_extent() > minimum.half_extent,
+        "the map is the larger frame"
+    );
+    for (band, balance) in energy.iter().enumerate() {
+        assert!(
+            *balance >= 0.0,
+            "band {band}: net absorbed irradiance {balance}"
+        );
+    }
+}
+
 /// The total weight the photons of one chunk deposit on the tray, through a brilliant with the
 /// haze coefficient `sigma_s`.
 fn deposited_weight(sigma_s: f32) -> f64 {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    deposited_weight_through(StoneGeometry::planes_only(&planes), sigma_s, true)
+}
+
+/// [`deposited_weight`] through `geom`, with the photon tracer told the stone is `convex` or not.
+fn deposited_weight_through(geom: StoneGeometry<'_>, sigma_s: f32, convex: bool) -> f64 {
     use super::{
         geometry::{StoneFrame, StoneHit},
         photons::{PhotonCtx, trace_chunk},
     };
     use crate::renderer::whitted::tint::BinnedAbsorption;
-    let planes = StandardGemCuts::standard_round_brilliant();
-    let geom = StoneGeometry::planes_only(&planes);
     let frame = StoneFrame::new(geom).expect("valid stone");
     let stone = StoneHit::new(geom);
     assert!(stone.hits(
@@ -246,13 +291,41 @@ fn deposited_weight(sigma_s: f32) -> f64 {
         n: [1.5; TRAY_SHADOW_BANDS],
         absorption: &absorption,
         sigma_s,
-        convex: true,
+        convex,
         max_bounces: 8,
         weight: 1.0,
     };
     let mut deposits = Vec::new();
     trace_chunk(&context, 0, 0, 4096, &mut deposits);
     deposits.iter().map(|d| f64::from(d.weight)).sum()
+}
+
+/// A stone with a tool re-tests every exit ray against the solid: the drop of a ray that meets the
+/// stone again only removes deposits, so the weight cannot exceed that of the same trace that
+/// skips the re-test.
+#[test]
+fn the_reentry_test_of_a_concave_stone_only_removes_deposits() {
+    use crate::geometry::tool::ToolPrimitive;
+    let planes = StandardGemCuts::standard_round_brilliant();
+    // A ball on the culet, as `tests_plane` builds it: a stone the frame accepts, now concave.
+    let culet_y =
+        crate::optics::raytracer::environment::tray_plane_y(StoneGeometry::planes_only(&planes))
+            .expect("valid stone");
+    let tools = [ToolPrimitive::ball(Vec3::new(0.0, culet_y, 0.0), 0.1)];
+    let geom = StoneGeometry {
+        planes: &planes,
+        tools: &tools,
+    };
+    let retested = deposited_weight_through(geom, 0.0, false);
+    let skipped = deposited_weight_through(geom, 0.0, true);
+    assert!(
+        retested.is_finite() && retested > 0.0,
+        "re-tested {retested}"
+    );
+    assert!(
+        retested <= skipped,
+        "re-test {retested} exceeds the skipped test {skipped}"
+    );
 }
 
 #[test]

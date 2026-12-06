@@ -211,7 +211,20 @@ fn exit_splitting_respects_bounce_budget_truncation() {
 #[test]
 #[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_tests_on_request.sh"]
 fn exit_splitting_keeps_the_mean_within_a_percent_and_does_not_add_variance() {
-    const SAMPLES: u32 = 65_536;
+    check_exit_splitting(65_536, &["Zircon", "Rutile", "Synthetic Moissanite"]);
+}
+
+/// The default-run form of the check above: one dispersive stone at 8 192 paired samples, so the
+/// variance bound runs in every test run. The bounds scale with the standard errors, so the
+/// smaller sample widens them instead of changing a constant.
+#[test]
+fn exit_splitting_does_not_add_variance_small() {
+    check_exit_splitting(8_192, &["Zircon"]);
+}
+
+/// The mean and variance checks of the two tests above, for `samples` paired draws of each named
+/// material.
+fn check_exit_splitting(samples: u32, materials: &[&str]) {
     let planes = StandardGemCuts::standard_round_brilliant();
     let plane_soa = build_plane_soa(&planes);
     let ray = Ray {
@@ -220,10 +233,10 @@ fn exit_splitting_keeps_the_mean_within_a_percent_and_does_not_add_variance() {
     };
     let env = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
 
-    for name in ["Zircon", "Rutile", "Synthetic Moissanite"] {
+    for &name in materials {
         let material = GemMaterial::by_name(name)
             .unwrap_or_else(|| panic!("{name} must be a built-in material"));
-        let arms = paired_arms(&material, ray, &planes, &plane_soa, env, SAMPLES);
+        let arms = paired_arms(&material, ray, &planes, &plane_soa, env, samples);
         for (axis, tag) in ["X", "Y", "Z"].iter().enumerate() {
             let (on, off) = arms.component(axis);
             let (diff, se) = paired_mean_diff(&on, &off);

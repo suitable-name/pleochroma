@@ -28,7 +28,9 @@ use super::{EXP_CELLS, OpticsTableSet};
 pub const OPTICS_TABLES_BINDING: u32 = 170;
 
 /// Format version stored in word 2 of the buffer.
-const GPU_FORMAT_VERSION: f32 = 1.0;
+///
+/// The shader does not read the version; it hard-codes this layout, so a layout change bumps both.
+pub(super) const GPU_FORMAT_VERSION: f32 = 1.0;
 
 /// First word of the exponential values.
 pub const GPU_EXP_BASE: usize = 8;
@@ -61,7 +63,9 @@ pub const OPTICS_TABLES_CHECK_WGSL: &str =
 /// The routing function [`exp_table_variant`] appends; it needs the shipped `exp_poly`.
 const EXP_OF_WGSL: &str = "
 // Optics tables: the transmittance exponential from the table when the buffer is enabled and
-// the argument is inside the table range; the shipped polynomial otherwise.
+// the argument is inside the table range; the shipped polynomial otherwise. The fallback is per
+// lane here, while the CPU `ExpTable::exp_array` falls back for the whole batch: the two differ
+// by at most the table error, and only when tables are on.
 fn ot_exp_of(x: f32) -> f32 {
     if (x <= 0.0 && x >= OT_EXP_MIN_ARG && ot_enabled()) {
         return ot_exp_table(x);

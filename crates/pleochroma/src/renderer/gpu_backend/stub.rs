@@ -1,7 +1,10 @@
 //! Stand-in for builds without the `gpu` feature. It has the same signatures as the
 //! `gpu`-gated [`super::backend::GpuBackend`], so callers need no `#[cfg]`.
 
-use std::sync::atomic::AtomicBool;
+use std::{
+    convert::Infallible,
+    sync::{Arc, atomic::AtomicBool, mpsc::Receiver},
+};
 
 use glam::Vec3;
 
@@ -16,6 +19,174 @@ use crate::{
 
 /// Always-declining `GpuBackend` for builds without the `gpu` feature.
 pub struct GpuBackend;
+
+/// One picture for the stream. This stand-in has no prepared picture: a build without the `gpu`
+/// feature cannot prepare one, so no caller builds an item without its own `gpu` gate.
+pub struct StreamItem {
+    /// The caller's key.
+    pub id: u64,
+    /// Absolute index of the first sample.
+    pub first_sample: u32,
+    /// Number of samples to trace.
+    pub samples: u32,
+    /// The picture's own cancel flag.
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+/// What became of one picture; never produced by this stand-in.
+#[derive(Debug)]
+pub enum StreamOutcome {
+    /// Traced.
+    Done {
+        /// The item's `id`.
+        id: u64,
+        /// The summed XYZ of every pixel.
+        accum: Vec<Vec3>,
+    },
+    /// The GPU did not trace this picture.
+    Declined {
+        /// The item's `id`.
+        id: u64,
+        /// Why the GPU declined it.
+        reason: &'static str,
+    },
+    /// The item was cancelled.
+    Cancelled {
+        /// The item's `id`.
+        id: u64,
+    },
+    /// The device was lost.
+    DeviceLost {
+        /// The item's `id`.
+        id: u64,
+    },
+}
+
+/// How to open a stream (the fields a build without the `gpu` feature has). Build it with
+/// `StreamConfig { size_hint, ..StreamConfig::default() }`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StreamConfig {
+    /// Length of the bounded input queue; `0` for the default.
+    pub capacity: usize,
+    /// The ring depth, 2 to 4; `None` for the automatic choice.
+    pub ring: Option<u8>,
+    /// `(width, height, spp)` of the largest picture expected.
+    pub size_hint: Option<(u32, u32, u32)>,
+}
+
+/// Why [`GpuBackend::open_stream`] cannot give a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamUnavailable {
+    /// No GPU: this build has none.
+    NoGpu,
+    /// The backend has work limits configured.
+    Limited,
+    /// The device is lost and has not recovered yet.
+    Retired,
+}
+
+/// The stream is closed: nothing more can be submitted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamClosed;
+
+/// Why [`GpuStream::try_submit`] returned the item.
+pub enum TrySubmitError {
+    /// The input queue is full.
+    Full(Box<StreamItem>),
+    /// The stream is closed.
+    Closed(Box<StreamItem>),
+}
+
+/// What a stream did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StreamStats {
+    /// Pictures traced.
+    pub pictures: u64,
+    /// Chunks queued.
+    pub chunks: u64,
+    /// Nanoseconds the feeder waited on an empty input queue with nothing queued.
+    pub wait_ns: u64,
+    /// Nanoseconds since the stream opened that were not that wait.
+    pub busy_ns: u64,
+    /// Times a bigger picture made the feeder grow the ring.
+    pub ring_barriers: u64,
+}
+
+/// Stand-in for the `gpu` build's stream: never constructed, because
+/// [`GpuBackend::open_stream`] always answers [`StreamUnavailable::NoGpu`].
+pub struct GpuStream {
+    never: Infallible,
+}
+
+/// Stand-in for the `gpu` build's submit handle: never constructed.
+#[derive(Clone)]
+pub struct StreamSubmitter {
+    never: Infallible,
+}
+
+impl StreamSubmitter {
+    /// Unreachable: no value of this type exists.
+    ///
+    /// # Errors
+    ///
+    /// Never returns.
+    pub const fn submit(&self, _item: StreamItem) -> Result<(), StreamClosed> {
+        match self.never {}
+    }
+
+    /// Unreachable: no value of this type exists.
+    ///
+    /// # Errors
+    ///
+    /// Never returns.
+    pub const fn try_submit(&self, _item: StreamItem) -> Result<(), TrySubmitError> {
+        match self.never {}
+    }
+}
+
+impl GpuStream {
+    /// Unreachable: no value of this type exists.
+    ///
+    /// # Errors
+    ///
+    /// Never returns.
+    pub const fn submit(&self, _item: StreamItem) -> Result<(), StreamClosed> {
+        match self.never {}
+    }
+
+    /// Unreachable: no value of this type exists.
+    ///
+    /// # Errors
+    ///
+    /// Never returns.
+    pub const fn try_submit(&self, _item: StreamItem) -> Result<(), TrySubmitError> {
+        match self.never {}
+    }
+
+    /// Unreachable: no value of this type exists.
+    #[must_use]
+    pub const fn submitter(&self) -> StreamSubmitter {
+        match self.never {}
+    }
+
+    /// Unreachable: no value of this type exists.
+    #[must_use]
+    pub const fn outcomes(&self) -> &Receiver<StreamOutcome> {
+        match self.never {}
+    }
+
+    /// Unreachable: no value of this type exists.
+    #[must_use]
+    pub const fn stats(&self) -> StreamStats {
+        match self.never {}
+    }
+
+    /// Unreachable: no value of this type exists.
+    #[must_use]
+    pub const fn close(self) -> StreamStats {
+        match self.never {}
+    }
+}
 
 /// Stand-in for the `gpu` build's GPU-resident adaptive run: never constructed, because
 /// [`GpuBackend::try_adaptive_resident`] always declines without the `gpu` feature.
@@ -144,10 +315,6 @@ impl GpuBackend {
 
     /// Always reports the GPU as unavailable, leaving `accum` untouched. Ignores every
     /// argument so the signature matches the `gpu` build.
-    #[allow(
-        clippy::unused_self,
-        reason = "signature must match the `gpu`-gated GpuBackend::try_accumulate"
-    )]
     pub const fn try_accumulate(
         &self,
         _scene: &GpuSceneRef<'_>,
@@ -407,13 +574,28 @@ impl GpuBackend {
         GpuAccumulate::Declined
     }
 
+    /// The ring depth a stream would use: always 2 here (there is no stream).
+    #[must_use]
+    pub const fn stream_ring(&self) -> u8 {
+        2
+    }
+
+    /// Always [`StreamUnavailable::NoGpu`]: a build without GPU support has no stream -- see the
+    /// `gpu`-gated [`super::backend::GpuBackend::open_stream`].
+    ///
+    /// # Errors
+    ///
+    /// Always.
+    pub const fn open_stream(
+        self: &Arc<Self>,
+        _cfg: StreamConfig,
+    ) -> Result<GpuStream, StreamUnavailable> {
+        Err(StreamUnavailable::NoGpu)
+    }
+
     /// Declines every item through `on_done`, leaving every `out` untouched -- see the
     /// `gpu`-gated [`super::backend::GpuBackend::try_accumulate_batch_cancellable`] for
     /// what it stands in for.
-    #[allow(
-        clippy::unused_self,
-        reason = "signature must match the `gpu`-gated GpuBackend::try_accumulate_batch_cancellable"
-    )]
     pub fn try_accumulate_batch_cancellable(
         &self,
         items: &mut [GpuBatchItem<'_>],

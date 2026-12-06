@@ -106,6 +106,18 @@ fn encode_places_dispersion_axis_and_class_in_their_slots() {
     assert_eq!(gpu.has_extraordinary_dispersion, 0);
 }
 
+/// A biaxial built-in sets the biaxial-delta flag of its GPU encoding.
+#[test]
+fn a_biaxial_built_in_sets_the_biaxial_delta_flag() {
+    let alexandrite = GemMaterial::by_name("Alexandrite").expect("built-in");
+    assert_eq!(
+        GpuGemMaterial::encode(&alexandrite)
+            .dispersion
+            .has_biaxial_delta,
+        1
+    );
+}
+
 /// A custom material built from a Sellmeier or Cauchy model reaches the GPU buffer as that
 /// model (`model_type` 0, 1 or 2 with its coefficients in `param_a` / `param_b`), not as the
 /// flat Cauchy fit the plain refractive-index path builds.

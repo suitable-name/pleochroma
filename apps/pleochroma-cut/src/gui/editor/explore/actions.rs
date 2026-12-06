@@ -6,7 +6,8 @@
 //! `detail`).
 
 use super::{
-    deps, detail,
+    deps,
+    detail::{self, Selected},
     pictures::{self, PictureJob, PictureLight, Slot},
     run::{self, Outcome, RunRequest, Tick},
     sense_run::{self, form_or_toast, other_action_running},
@@ -31,10 +32,10 @@ use crate::{
     },
     settings::SettingsPersister,
 };
-use pleochroma_cut_core::explore::{ExploreResult, ScoredOn, run_cache_key_on};
+use pleochroma_cut_core::explore::{ExploreResult, Path, ScoredOn, run_cache_key_on};
 use pleochroma_editor::{
     explore_view::{
-        RockedPose, measured_rate, plan_apply, rocked_pose,
+        RockedPose, measured_rate, plan_apply, plan_apply_step, rocked_pose,
         text::{SHORT_RESULT_LIMIT, family_title, path_title},
     },
     guide::solving_events::{PATHS_APPLIED, PATHS_FINISHED, PATHS_PREVIEWED},
@@ -48,6 +49,9 @@ const OPTIMIZE_TAB: i32 = 2;
 
 /// Said when a path is applied to a design that changed since the run.
 const STALE_TEXT: &str = "The design changed since this run. Explore Paths again to apply a path.";
+
+/// Said when a card or a step of "Apply up to Here" is no longer in the shown result.
+const GONE_TEXT: &str = "That path or step is no longer in the result.";
 
 /// Said when the editor state is borrowed by something else.
 const BUSY_TEXT: &str = "The editor is busy. Try again in a moment.";
@@ -542,6 +546,40 @@ pub(super) fn apply(ui: &MainWindow, card: i32) {
     let Some(selected) = detail::path_for_card(card) else {
         return;
     };
+    apply_selected(ui, &selected, None);
+}
+
+/// "Apply up to Here": the design after step `step` (from 1) as one undo step.
+///
+/// Built like [`apply`]. A card with no result behind it ends at once, as with the card's other
+/// buttons; a step that is not in its path only says so.
+pub(super) fn apply_step(ui: &MainWindow, card: i32, step: i32) {
+    let Some(selected) = detail::path_for_card(card) else {
+        return;
+    };
+    let steps = selected.run.result.paths[selected.path_index].steps.len();
+    match usize::try_from(step) {
+        Ok(number) if (1..=steps).contains(&number) => {
+            apply_selected(ui, &selected, Some(number));
+        }
+        _ => show_toast(ui, GONE_TEXT, "warning"),
+    }
+}
+
+/// The title of the path of `path` up to step `step` (from 1), as its card would read.
+#[must_use]
+fn title_up_to(path: &Path, step: usize) -> String {
+    let later = path.steps.len().saturating_sub(step);
+    let kept = path.chain.len().saturating_sub(later);
+    let family = path
+        .steps
+        .get(step.saturating_sub(1))
+        .map_or(path.family, |kept_step| kept_step.family);
+    path_title(&path.chain[..kept], family)
+}
+
+/// Applies the path of `selected`, or its design after step `step` (from 1, in range).
+fn apply_selected(ui: &MainWindow, selected: &Selected, step: Option<usize>) {
     let Some(deps) = deps() else {
         return;
     };
@@ -554,7 +592,11 @@ pub(super) fn apply(ui: &MainWindow, card: i32) {
         show_toast(ui, STALE_TEXT, "warning");
         return;
     }
-    let plan = match plan_apply(&state.design, path) {
+    let planned = match step {
+        Some(number) => plan_apply_step(&state.design, path, number),
+        None => plan_apply(&state.design, path),
+    };
+    let plan = match planned {
         Ok(plan) => plan,
         Err(error) => {
             show_toast(ui, &error.message(), "warning");
@@ -580,7 +622,14 @@ pub(super) fn apply(ui: &MainWindow, card: i32) {
     let before = trials::record_held(ui, &state, held);
     let after = trials::record_trial(ui, &state, plan.applied_origin, None);
     set_trial_figures(before, &base, &base);
-    set_trial_figures(after, &path.figures, &base);
+    let applied_figures = step.map_or(Some(&path.figures), |number| {
+        path.steps
+            .get(number.saturating_sub(1))
+            .and_then(|kept| kept.figures.as_ref())
+    });
+    if let Some(figures) = applied_figures {
+        set_trial_figures(after, figures, &base);
+    }
     with_panel(|panel| panel.previewed = None);
     refresh_after_renumbering_move(
         ui,
@@ -592,11 +641,11 @@ pub(super) fn apply(ui: &MainWindow, card: i32) {
     );
     drop(state);
     view::push_all(ui);
-    show_toast(
-        ui,
-        &format!("Applied \"{}\".", detail::title_of(&selected)),
-        "success",
+    let title = step.map_or_else(
+        || detail::title_of(selected),
+        |number| title_up_to(path, number),
     );
+    show_toast(ui, &format!("Applied \"{title}\"."), "success");
     raise(ui, PATHS_APPLIED);
 }
 

@@ -44,6 +44,10 @@ impl GgxLobe {
     /// A lobe of geometric-mean width `alpha` whose widths across and along the grooves stand in
     /// the ratio `ratio` (at least 1): `alpha_x / alpha_y == ratio` and
     /// `alpha_x * alpha_y == alpha²`.
+    ///
+    /// When `alpha / sqrt(ratio)` falls below `MIN_ALPHA`, `alpha_y` is clamped there and the
+    /// ratio and product invariants no longer hold (alpha 0.001 with ratio 100 gives widths
+    /// 0.01 and 0.001, a ratio of 10).
     #[must_use]
     pub fn anisotropic(alpha: f32, ratio: f32) -> Self {
         let alpha = alpha.max(MIN_ALPHA);

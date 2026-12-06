@@ -35,7 +35,7 @@ component FieldError inherits Text {
 // New Design dialog, in two modes picked by the gallery:
 //
 // - A template (a card with a picture): pick a shape, then the material, index gear (only the
-//   gears the shape's facets still land on) and stone width in millimetres. Rust
+//   gears the shape's facets still land on) and girdle width in millimetres. Rust
 //   (`TemplateGalleryModel.create`, `gui::editor::callbacks::tier_actions::new_design`) builds the
 //   template on its own preform, remaps it to the gear and sets the width. If the material's
 //   refractive index differs from the template's, the retarget engine's Shift makes the pavilion
@@ -56,7 +56,7 @@ export component NewDesignDialog inherits Rectangle {
 
     // Slint-side validity for the free-text numeric fields. Full parsing stays in Rust
     // (`pleochroma_editor::loading::parse_preform_form` and `parse_new_design_form` for the Empty
-    // form, the create callback for the stone width), which reports failures in a toast on
+    // form, the create callback for the girdle width), which reports failures in a toast on
     // Create. These mirror those rules so the offending field is marked before Create.
     property <bool> half_width_valid: EditorModel.new_preform_half_width.to-float() > 0;
     property <bool> length_over_width_valid: EditorModel.new_preform_length_over_width.to-float() > 0;
@@ -65,7 +65,7 @@ export component NewDesignDialog inherits Rectangle {
     property <bool> symmetry_valid: EditorModel.new_symmetry_order_text.to-float() >= 1;
     property <bool> empty_form_valid: root.half_width_valid && root.length_over_width_valid && root.depth_valid && root.custom_gear_valid && root.symmetry_valid;
 
-    // The stone width: empty means "not set yet"; otherwise a number above 0 and at
+    // The girdle width: empty means "not set yet"; otherwise a number above 0 and at
     // most 200 mm (the same range Rust accepts).
     property <bool> width_valid: TemplateGalleryModel.width_text == ""
         || (TemplateGalleryModel.width_text.to-float() > 0 && TemplateGalleryModel.width_text.to-float() <= 200);
@@ -294,7 +294,7 @@ export component NewDesignDialog inherits Rectangle {
                                 // Each field keeps its own height; the row's spare height goes below.
                                 alignment: start;
                                 FieldCaption {
-                                    text: "Stone Width (mm)";
+                                    text: "Girdle Width (mm)";
                                     hint: "The finished stone's width across the girdle, in millimeters. It scales weights and the cutting instructions; leave it empty to set it later in the Stone tab.";
                                 }
                                 TipBox {
@@ -303,7 +303,7 @@ export component NewDesignDialog inherits Rectangle {
                                         min-width: 0px;
                                         // As tall as the Material and Index Gear boxes beside it.
                                         height: max(gear-box.min-height, gear-box.preferred-height);
-                                        accessible-label: "Stone Width in Millimeters";
+                                        accessible-label: "Girdle Width in Millimeters";
                                         text <=> TemplateGalleryModel.width_text;
                                         changed has-focus => { EditorModel.text_focus = self.has-focus; }
                                     }

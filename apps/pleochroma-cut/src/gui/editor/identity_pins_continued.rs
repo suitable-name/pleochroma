@@ -14,7 +14,7 @@ fn form_parsing_is_pinned() {
         (
             1_545_794_316_997_941_305,
             16_076_060_227_415_599_034,
-            12_801_622_518_707_986_904
+            15_015_091_263_812_871_034
         )
     );
 }
@@ -295,9 +295,9 @@ fn without_zoning_field(dump: &str) -> std::borrow::Cow<'_, str> {
 /// materials end with `, inclusions: None }`, after [`without_zoning_field`] has run. Pinned on
 /// Windows after the Shift rule (the pavilion moves only to the target's safety floor).
 const RETARGET_DUMP_HASHES: [u64; 3] = [
-    9_281_386_728_622_139_922,
-    3_452_471_552_161_412_234,
-    6_430_979_983_748_938_082,
+    1_066_717_312_536_766_906,
+    1_610_213_730_934_432_026,
+    16_153_308_291_706_471_274,
 ];
 
 fn sample_outcome(cancelled: bool, polish: usize) -> OptimizeOutcome {

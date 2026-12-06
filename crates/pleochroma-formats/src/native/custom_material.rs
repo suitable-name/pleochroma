@@ -48,14 +48,18 @@ pub struct CustomMaterialSnapshot {
     /// The material's body color, `absorption_rgb = [r, g, b]`: the isotropic absorption
     /// triple `GemMaterial::new_custom` takes (`None` = colorless). Stored as `f64` (TOML's
     /// only float) through each `f32` component's shortest round-trip decimal; see
-    /// [`Self::with_body_color`]. Missing keys read as `None`.
+    /// [`Self::with_body_color`]. Missing keys read as `None`. A hand-written value with more
+    /// than `f32` precision is rounded to the nearest `f32` on load and saved back as that
+    /// `f32`'s shortest decimal. The triple is a frozen shape: a new column needs a new key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub absorption_rgb: Option<[f64; 3]>,
     /// The N-band body color (path-aware L*C*h editor):
     /// `absorption_bands_per_mm = [[centre_nm, width_nm, amplitude_per_mm], ...]`. Written next
     /// to the fitted [`Self::absorption_rgb`] triple, the nearest three-band color, so an older
     /// build still shows a close color. When present and non-empty the bands win on load.
-    /// Omitted when unset.
+    /// Omitted when unset. The rows are a frozen `[f64; 3]` shape: a new column needs a new
+    /// key. A hand-written value with more than `f32` precision is rounded to the nearest
+    /// `f32` on load and saved back as that `f32`'s shortest decimal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub absorption_bands_per_mm: Option<Vec<[f64; 3]>>,
     /// Per-ray N-band body color of a direction-dependent material
@@ -66,7 +70,9 @@ pub struct CustomMaterialSnapshot {
     /// character it wins over [`Self::absorption_bands_per_mm`] on load. Omitted when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub absorption_ray_bands_per_mm: Option<RayBandsTable>,
-    /// Optional physically based color recipe and fallback tracking.
+    /// Optional physically based color recipe and fallback tracking. A table with a key this
+    /// build does not know loads as `None` and stays in [`Self::unknown`] under
+    /// `color_recipe`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_recipe: Option<ColorRecipeDto>,
     /// The material's dispersion curve as coefficients (`[material.custom.dispersion_model]`),
@@ -150,6 +156,7 @@ const KEY_DISPERSION_MODEL_E: &str = "dispersion_model_e";
 const KEY_DISPERSION_MODEL_ALPHA: &str = "dispersion_model_alpha";
 const KEY_DISPERSION_MODEL_GAMMA: &str = "dispersion_model_gamma";
 const KEY_GEM_DATA: &str = "gem_data";
+const KEY_COLOR_RECIPE: &str = "color_recipe";
 
 /// What [`CustomMaterialSnapshot`] is parsed through: the same keys, with the tolerant
 /// fields held as loose values so one this build cannot read can be parked in `unknown`
@@ -172,7 +179,7 @@ struct CustomMaterialSnapshotWire {
     #[serde(default)]
     absorption_ray_bands_per_mm: Option<RayBandsTable>,
     #[serde(default)]
-    color_recipe: Option<ColorRecipeDto>,
+    color_recipe: Option<toml::Value>,
     #[serde(default)]
     dispersion_model: Option<toml::Value>,
     #[serde(default)]
@@ -218,6 +225,33 @@ fn typed_or_park<T: serde::de::DeserializeOwned>(
     Some(value)
 }
 
+/// Like [`typed_or_park`], and also parks a table that carries a key the typed value would
+/// not write back.
+///
+/// The typed value is written again and compared with the raw table. When the raw table has
+/// a key the written one lacks (a field a newer build added), the raw value is parked under
+/// `key` and the result is `None`, so the next save keeps the newer table verbatim. A reader
+/// of this build then uses the documented stand-in for a missing value.
+fn typed_or_park_exact<T: serde::de::DeserializeOwned + serde::Serialize>(
+    raw: Option<toml::Value>,
+    key: &str,
+    unknown: &mut toml::Table,
+) -> Option<T> {
+    let raw = raw?;
+    let Ok(value) = raw.clone().try_into::<T>() else {
+        unknown.insert(key.to_owned(), raw);
+        return None;
+    };
+    if let (toml::Value::Table(raw_table), Ok(toml::Value::Table(written))) =
+        (&raw, toml::Value::try_from(&value))
+        && raw_table.keys().any(|k| !written.contains_key(k))
+    {
+        unknown.insert(key.to_owned(), raw);
+        return None;
+    }
+    Some(value)
+}
+
 impl From<CustomMaterialSnapshotWire> for CustomMaterialSnapshot {
     fn from(wire: CustomMaterialSnapshotWire) -> Self {
         let CustomMaterialSnapshotWire {
@@ -245,15 +279,17 @@ impl From<CustomMaterialSnapshotWire> for CustomMaterialSnapshot {
             gem_data,
             mut unknown,
         } = wire;
-        let dispersion_model = typed_or_park(dispersion_model, KEY_DISPERSION_MODEL, &mut unknown);
+        let color_recipe = typed_or_park_exact(color_recipe, KEY_COLOR_RECIPE, &mut unknown);
+        let dispersion_model =
+            typed_or_park_exact(dispersion_model, KEY_DISPERSION_MODEL, &mut unknown);
         let dispersion_model_e =
-            typed_or_park(dispersion_model_e, KEY_DISPERSION_MODEL_E, &mut unknown);
-        let dispersion_model_alpha = typed_or_park(
+            typed_or_park_exact(dispersion_model_e, KEY_DISPERSION_MODEL_E, &mut unknown);
+        let dispersion_model_alpha = typed_or_park_exact(
             dispersion_model_alpha,
             KEY_DISPERSION_MODEL_ALPHA,
             &mut unknown,
         );
-        let dispersion_model_gamma = typed_or_park(
+        let dispersion_model_gamma = typed_or_park_exact(
             dispersion_model_gamma,
             KEY_DISPERSION_MODEL_GAMMA,
             &mut unknown,
@@ -467,7 +503,11 @@ impl CustomGemDataTable {
 /// and `e`; a biaxial one also has `beta` (alpha is `o`, gamma is `e`). Values are `f64`
 /// written through each `f32`'s shortest round-trip decimal, like every other color number of
 /// the file.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+///
+/// A hand-written value with more than `f32` precision is rounded to the nearest `f32` on
+/// load and saved back as that `f32`'s shortest decimal. The rows are frozen
+/// `[f64; 3]` shapes: a new column needs a new key, not a longer row.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RayBandsTable {
     /// The ordinary ray (alpha for a biaxial material).
     #[serde(default)]
@@ -478,6 +518,9 @@ pub struct RayBandsTable {
     /// The beta ray of a biaxial material; omitted otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub beta: Option<Vec<[f64; 3]>>,
+    /// Keys this build does not claim, written back as read.
+    #[serde(flatten, default)]
+    pub unknown: toml::Table,
 }
 
 /// The `f64` the file stores for `v`: its shortest round-trip decimal read as `f64`, so the
@@ -485,7 +528,10 @@ pub struct RayBandsTable {
 ///
 /// Reading that decimal as `f64` and narrowing it again rounds twice. When the result is not
 /// `v`, the exact widening `f64::from(v)` is stored instead, so narrowing a stored value
-/// always returns the identical `f32` bits.
+/// always returns the identical `f32` bits. A non-finite input is returned unchanged;
+/// finiteness is the caller's check (`pleochroma-cut-core`'s `check_custom_snapshot`).
+/// A hand-written value with more than `f32` precision is rounded to the nearest `f32` on
+/// load and saved back as that `f32`'s shortest decimal.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "the narrowing is the check that the stored value returns `v`"
@@ -521,6 +567,7 @@ impl RayBandsTable {
             o: stored_rows(o),
             e: stored_rows(e),
             beta: beta.map(stored_rows),
+            unknown: toml::Table::new(),
         }
     }
 
@@ -592,7 +639,9 @@ pub enum DispersionModelDto {
 pub struct ColorRecipeDto {
     /// Raw recipe JSON string containing recipe data, `resolved_bands`, and `data_version`.
     pub recipe_json: String,
-    /// The fallback absorption RGB triple written alongside the recipe.
+    /// The fallback absorption RGB triple written alongside the recipe. Absent reads as
+    /// `[0, 0, 0]`, matching a missing top-level `absorption_rgb`, so an absent pair compares
+    /// unchanged.
     #[serde(default)]
     pub fallback_rgb: [f64; 3],
 }
@@ -744,9 +793,13 @@ impl CustomMaterialSnapshot {
         self
     }
 
-    /// Attaches [`Self::color_recipe`].
+    /// Attaches [`Self::color_recipe`]. A recipe that is set replaces a `color_recipe` value
+    /// parked in [`Self::unknown`].
     #[must_use]
     pub fn with_color_recipe(mut self, recipe: Option<ColorRecipeDto>) -> Self {
+        if recipe.is_some() {
+            self.unknown.remove(KEY_COLOR_RECIPE);
+        }
         self.color_recipe = recipe;
         self
     }

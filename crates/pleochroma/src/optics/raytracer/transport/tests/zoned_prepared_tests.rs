@@ -3,10 +3,12 @@
 
 use super::{
     super::{
-        camera::Ray, environment::LightingPreset, intersect::build_plane_soa, sampling::hash_u32,
-        surface::SurfaceScene, zoned::KERNEL_BUILDS,
+        environment::LightingPreset, intersect::build_plane_soa, surface::SurfaceScene,
+        zoned::KERNEL_BUILDS,
     },
-    PreparedMaterial, trace_spectral_ray_prepared, trace_spectral_ray_with_finish_soa_geom_surface,
+    PreparedMaterial,
+    test_support::{bits, ray_for, seeded},
+    trace_spectral_ray_prepared, trace_spectral_ray_with_finish_soa_geom_surface,
 };
 use crate::{
     geometry::{cuts::StandardGemCuts, tool::StoneGeometry},
@@ -24,26 +26,8 @@ use glam::{DVec3, Vec3};
 /// Model-to-millimetre scale of every test material (zones are in millimetres).
 const PATH_SCALE: f32 = 3.0;
 
-fn centred(i: u32, salt: u32) -> f32 {
-    (hash_u32(i ^ salt) as f32) / 4_294_967_295.0 - 0.5
-}
-
-/// An oblique camera ray from above that mostly meets the stone, varied per `i`.
-fn ray_for(i: u32) -> Ray {
-    Ray {
-        origin: Vec3::new(centred(i, 0x1111) * 1.4, 2.5, centred(i, 0x2222) * 1.4),
-        dir: Vec3::new(centred(i, 0x3333) * 0.8, -1.0, centred(i, 0x4444) * 0.8).normalize(),
-    }
-}
-
-fn seed_and_hero(i: u32) -> (u32, f32) {
-    let seed = 52_000 + i;
-    (seed, (hash_u32(seed) as f32) / 4_294_967_295.0)
-}
-
-fn bits(v: Vec3) -> [u32; 3] {
-    v.to_array().map(f32::to_bits)
-}
+/// First seed of this file's sample sequence.
+const SEED_BASE: u32 = 52_000;
 
 fn band_zone(center_nm: f32, width_nm: f32, peak_per_mm: f32) -> ZoneAbsorption {
     ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(vec![AbsorptionBand::new(
@@ -133,7 +117,7 @@ fn assert_prepared_is_bit_identical(material: &GemMaterial, label: &str) {
     let prepared = PreparedMaterial::new(material);
     let mut lit = 0;
     for i in 0..64 {
-        let (seed, hero) = seed_and_hero(i);
+        let (seed, hero) = seeded(SEED_BASE, i);
         let mut with_prepared = Vec3::ZERO;
         let builds = kernel_builds_during(|| {
             with_prepared = trace_spectral_ray_prepared(

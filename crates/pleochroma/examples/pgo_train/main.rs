@@ -16,9 +16,9 @@
 //!   apply (tools, fluorescence, ground or rough facets, Tray Reflection, next-event
 //!   estimation) and of the path-cache and beam runs.
 //! - `train_adaptive`: the adaptive CPU render (`cpu_frame::render_adaptive_surface`).
-//! - `train_lighting`: every `LightingPreset::ALL` entry, which covers all four
-//!   `LightingModel`s (the analytic studio rig and the `IsoHemisphere`, `LightTent` and
-//!   `DaylightDome` models), through the same `TraceJob` path. Also one synthetic HDR
+//! - `train_lighting`: every `LightingPreset::ALL` entry, which covers all six
+//!   `LightingModel`s (Studio, `IsoHemisphere`, `LightTent`, `DaylightDome`, `Aset` and
+//!   `DaylightSun`), through the same `TraceJob` path. Also one synthetic HDR
 //!   equirectangular map through `EnvironmentSource::HdrMap`, the second branch of the
 //!   ray-miss lookup. `train_tracer` visits only two presets, chosen for material coverage.
 //! - `train_brep`: the `.asc` writer round trip (`to_asc_string`, reparsed) and B-Rep
@@ -50,6 +50,8 @@
 //!
 //! `train_lighting`'s HDR map is a procedural 1024x512 panorama (sun, softboxes, sky), not
 //! a toy 8x4 gradient. `--print-simd-tier` prints the dispatcher's tier and exits.
+//!
+//! Stage coverage is not measured; the list above is maintained by hand.
 //!
 //! Not trained here: the database (`pleochroma-vault` is never opened), file I/O, and the
 //! WGSL compute shader. `pleochroma-net`'s wire protocol cannot be trained from this crate

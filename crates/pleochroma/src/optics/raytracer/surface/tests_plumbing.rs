@@ -5,7 +5,9 @@ use glam::Vec3;
 
 use super::{
     EdgeAbrasion, FacetSurface, FacetingMachine, PolishPreset, SurfaceScene,
-    dispatch::{SurfaceQuery, begin_facet_surface},
+    dispatch::{
+        FacetSurfaceEvent, SurfaceOutcome, SurfaceQuery, begin_facet_surface, finish_facet_surface,
+    },
     edge::{EdgeBand, edge_distance, in_edge_band},
     merged_facet_finishes,
     tis::{tis_reflection, tis_transmission},
@@ -19,6 +21,7 @@ use crate::{
             EnvironmentSource, NUM_CHANNELS, build_plane_soa,
             camera::FacetFinish,
             hash_u32,
+            refraction::{R_UNPOL_PDF_MAX, R_UNPOL_PDF_MIN},
             scattering::{
                 NeeContext,
                 hg_nee::{ShadowAlphas, nee_contribution_hg_scatter},
@@ -266,6 +269,125 @@ fn the_ground_band_still_wins_inside_the_band() {
     // Just outside the band the boost applies: still the polished dispatch.
     let q = query(&scene, &planes, &material, 3, Vec3::new(0.485, 0.5, 0.0));
     assert_eq!(begin_facet_surface(&q).finish, FacetFinish::Polished);
+}
+
+/// `a` is within the relative `tol` of `b`.
+fn rel_close(a: f32, b: f32, tol: f32) -> bool {
+    (a - b).abs() <= tol * b.abs().max(1e-6)
+}
+
+/// A transmission through a polish with roughness is weighted by its own scatter fraction: the
+/// specular branch by `(1 - TIS_t) / (1 - P)`, the halo branch by `TIS_t / P` times the masking of
+/// the outgoing direction (zero when it ends on the wrong side), and `path_pdf` takes each channel's
+/// own branch probability. The exit-split radiance staged during the dispatch scales the same way.
+#[test]
+fn finish_facet_surface_weights_a_transmission_by_its_scatter_fraction() {
+    let material = GemMaterial::new_custom("surface", 1.8, 0.02, 0.0, [0.0; 3]);
+    let planes = cube(0.5);
+    // Rq 25 nm, a round halo: the hero's scatter fraction is about 0.35, so both branches come up.
+    let words = [FacetSurface::from_preset(PolishPreset::Prepolish, 0.0); 6];
+    let scene = SurfaceScene {
+        facet_surfaces: &words,
+        machine: FacetingMachine::DEFAULT,
+        scratch: super::ScratchBasis::MODEL,
+        edge: EdgeAbrasion::NONE,
+    };
+    let k = Vec3::new(0.3, -1.0, 0.1).normalize();
+    let cos_i = (-k).dot(Vec3::Y);
+    let rq = words[2].rq_nm();
+    let tis_r: [f32; NUM_CHANNELS] =
+        std::array::from_fn(|c| tis_reflection(rq, 1.0, cos_i, LAMBDAS[c]));
+    let tis_t: [f32; NUM_CHANNELS] = std::array::from_fn(|c| {
+        let n_c = material.dispersion.evaluate(LAMBDAS[c]);
+        tis_transmission(rq, 1.0, n_c, cos_i, LAMBDAS[c])
+    });
+    let probability = |c: usize| {
+        tis_r[c]
+            .max(tis_t[c])
+            .clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX)
+    };
+    let p_hero = probability(0);
+
+    let mut halo: Option<FacetSurfaceEvent> = None;
+    let mut specular: Option<FacetSurfaceEvent> = None;
+    for seed in 0..400u32 {
+        let q = query(
+            &scene,
+            &planes,
+            &material,
+            hash_u32(seed),
+            Vec3::new(0.0, 0.5, 0.0),
+        );
+        let event = begin_facet_surface(&q);
+        if event.normal_out == Vec3::Y {
+            specular.get_or_insert(event);
+        } else {
+            halo.get_or_insert(event);
+        }
+    }
+    let halo = halo.expect("a halo draw among 400 seeds");
+    let specular = specular.expect("a specular draw among 400 seeds");
+
+    let finish = |event: &FacetSurfaceEvent, new_k: Vec3| {
+        let mut stokes = [StokesVector::unpolarized(1.0); NUM_CHANNELS];
+        let mut path_pdf = [1.0f32; NUM_CHANNELS];
+        let mut split = [0.7f32; NUM_CHANNELS];
+        let outcome = SurfaceOutcome {
+            inside_before: false,
+            inside_after: true,
+            new_k,
+        };
+        finish_facet_surface(event, outcome, &mut stokes, &mut path_pdf, &mut split);
+        (stokes.map(|s| s.intensity()), path_pdf, split)
+    };
+    // A transmission continues into the stone (down), on the right side of the macro surface.
+    let down = Vec3::new(0.2, -1.0, 0.0).normalize();
+
+    // The specular transmit.
+    let (intensity, path_pdf, split) = finish(&specular, down);
+    for c in 0..NUM_CHANNELS {
+        let scale = (1.0 - tis_t[c]) / (1.0 - p_hero);
+        assert!(
+            rel_close(intensity[c], scale, 1e-5),
+            "specular, channel {c}: {} vs {scale}",
+            intensity[c]
+        );
+        let technique = (1.0 - probability(c)).clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
+        assert!(rel_close(path_pdf[c], technique, 1e-6), "specular pdf {c}");
+        assert!(rel_close(split[c], 0.7 * scale, 1e-5), "specular split {c}");
+    }
+
+    // The halo transmit on the right side: the masking is common to every channel, so the channels
+    // differ by their scatter fractions alone, and none exceeds `TIS_t / P`.
+    let (intensity, path_pdf, split) = finish(&halo, down);
+    assert!(
+        intensity[0] > 0.0 && intensity[0] <= tis_t[0] / p_hero * (1.0 + 1e-5),
+        "halo hero weight {} vs bound {}",
+        intensity[0],
+        tis_t[0] / p_hero
+    );
+    for c in 0..NUM_CHANNELS {
+        assert!(
+            rel_close(intensity[c] / intensity[0], tis_t[c] / tis_t[0], 1e-4),
+            "halo, channel {c}: {} vs {}",
+            intensity[c] / intensity[0],
+            tis_t[c] / tis_t[0]
+        );
+        assert!(rel_close(path_pdf[c], probability(c), 1e-6), "halo pdf {c}");
+        assert!(
+            rel_close(split[c], 0.7 * intensity[c], 1e-5),
+            "halo split {c}"
+        );
+    }
+
+    // The halo transmit that ends on the wrong side of the macro surface (heading back up) is
+    // killed in every channel, split radiance included.
+    let (intensity, path_pdf, split) = finish(&halo, -down);
+    assert_eq!(intensity, [0.0; NUM_CHANNELS]);
+    assert_eq!(split, [0.0; NUM_CHANNELS]);
+    for (c, &pdf) in path_pdf.iter().enumerate() {
+        assert!(rel_close(pdf, probability(c), 1e-6), "killed pdf {c}");
+    }
 }
 
 /// A shadow ray of the scattering-point estimator that leaves through the ground band deposits

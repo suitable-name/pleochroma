@@ -6,57 +6,10 @@
 use glam::Vec3;
 
 use super::{
-    AdaptiveRun, AdaptiveSettings, NoiseMetric, Pass, metric::live_tile_noises, tests_metric::unit,
+    AdaptiveRun, NoiseMetric, Pass,
+    metric::live_tile_noises,
+    tests_support::{HEIGHT, WIDTH, clean_left_noisy_right, settings, trace_pass},
 };
-
-/// Frame of three 16-pixel tiles in a row.
-const WIDTH: u32 = 48;
-const HEIGHT: u32 = 16;
-
-/// Absolute-metric settings with the given sample counts.
-const fn settings(
-    pass_spp: u32,
-    min_spp: u32,
-    max_spp: u32,
-    target_noise: f32,
-) -> AdaptiveSettings {
-    AdaptiveSettings {
-        target_noise,
-        metric: NoiseMetric::AbsoluteDeltaE,
-        min_spp,
-        max_spp,
-        pass_spp,
-        tile: 16,
-    }
-}
-
-/// Exactly 0.5 in the left two tiles, wild noise in the right one.
-fn clean_left_noisy_right(x: u32, y: u32, sample: u32) -> Vec3 {
-    if x < 32 {
-        Vec3::splat(0.5)
-    } else {
-        Vec3::splat(unit(y * WIDTH + x, sample) * 4.0)
-    }
-}
-
-/// Adds `pass` into the full-frame buffers as the pass contract says.
-fn trace_pass(pass: &Pass, sum: &mut [Vec3], half_b: &mut [Vec3]) {
-    for &tile in pass.live.indices() {
-        let (x0, y0, x1, y1) = pass.live.tile_rect(tile);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let pixel = (y * WIDTH + x) as usize;
-                for sample in pass.first_sample..pass.first_sample + pass.spp {
-                    let v = clean_left_noisy_right(x, y, sample);
-                    sum[pixel] += v;
-                    if !sample.is_multiple_of(2) {
-                        half_b[pixel] += v;
-                    }
-                }
-            }
-        }
-    }
-}
 
 #[test]
 fn feeding_the_cpu_tile_errors_equals_finish_pass() {
@@ -75,7 +28,7 @@ fn feeding_the_cpu_tile_errors_equals_finish_pass() {
             let b = by_errors.next_pass();
             assert_eq!(a, b, "offset {offset}, pass {passes}");
             let Some(pass) = a else { break };
-            trace_pass(&pass, &mut sum, &mut half);
+            trace_pass(&pass, WIDTH, &clean_left_noisy_right, &mut sum, &mut half);
 
             let noises = by_errors.pending_check().map(|check| {
                 live_tile_noises(
@@ -180,6 +133,40 @@ fn a_missing_error_counts_as_unmeasured_and_never_converges() {
 }
 
 #[test]
+fn a_nan_error_never_converges_and_holds_its_neighbour() {
+    let mut run = AdaptiveRun::new(settings(8, 8, 64, 0.05), WIDTH, HEIGHT).expect("valid");
+    assert!(run.next_pass().is_some());
+    // Tile 0 is NaN, so it stays live and its neighbour 1 is held; tile 2 has calm neighbours.
+    run.finish_pass_with_tile_errors(&[f32::NAN, 0.0, 0.0]);
+    assert_eq!(run.map().live_tiles().indices(), [0, 1]);
+    // Missing entries count as infinite, so both tiles stay live.
+    assert!(run.next_pass().is_some());
+    run.finish_pass_with_tile_errors(&[]);
+    assert_eq!(run.map().live_tiles().indices(), [0, 1]);
+}
+
+#[test]
+fn an_infinite_error_never_converges_and_holds_its_neighbour() {
+    let mut run = AdaptiveRun::new(settings(8, 8, 64, 0.05), WIDTH, HEIGHT).expect("valid");
+    assert!(run.next_pass().is_some());
+    run.finish_pass_with_tile_errors(&[0.0, 0.0, f32::INFINITY]);
+    assert_eq!(run.map().live_tiles().indices(), [1, 2]);
+}
+
+#[test]
+fn an_overflowed_pixel_sum_reads_as_zero_noise() {
+    // The documented tradeoff: more samples cannot repair an f32 overflow, so the pixel reports
+    // no error and its tile can stop.
+    let mut run = AdaptiveRun::new(settings(8, 8, 64, 0.05), WIDTH, HEIGHT).expect("valid");
+    assert!(run.next_pass().is_some());
+    let pixels = (WIDTH * HEIGHT) as usize;
+    let (mut sum, half) = (vec![Vec3::ZERO; pixels], vec![Vec3::ZERO; pixels]);
+    sum[0] = Vec3::splat(f32::INFINITY);
+    run.finish_pass(&sum, &half, 1.0);
+    assert_eq!(run.map().state(0).map(|state| state.error), Some(0.0));
+}
+
+#[test]
 fn the_cpu_reference_noises_follow_the_live_tile_order() {
     let live = super::LiveTiles::from_indices(WIDTH, HEIGHT, 16, vec![2, 0]);
     let pixels = (WIDTH * HEIGHT) as usize;
@@ -189,7 +176,7 @@ fn the_cpu_reference_noises_follow_the_live_tile_order() {
         spp: 8,
         live: live.clone(),
     };
-    trace_pass(&pass, &mut sum, &mut half);
+    trace_pass(&pass, WIDTH, &clean_left_noisy_right, &mut sum, &mut half);
     let noises = live_tile_noises(&sum, &half, &live, (8, 4), 1.0, NoiseMetric::AbsoluteDeltaE);
     assert_eq!(noises.len(), 2);
     assert!(

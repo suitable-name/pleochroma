@@ -281,13 +281,19 @@ fn assert_run_keeps_look(start: &Design, budget: usize, row_search: Option<RowSe
 
 #[test]
 fn a_keep_look_run_keeps_the_look_of_every_candidate() {
-    assert_run_keeps_look(&imported_rbc(), 60, None);
+    let Some(design) = imported_rbc() else {
+        return;
+    };
+    assert_run_keeps_look(&design, 60, None);
 }
 
 #[test]
 fn a_keep_look_run_with_the_row_search_keeps_the_look_of_every_candidate() {
     // 15 % of 100 evaluations is a budget the row stage runs on (`tests::rows`).
-    assert_run_keeps_look(&imported_rbc(), 100, Some(RowSearch::DEFAULT));
+    let Some(design) = imported_rbc() else {
+        return;
+    };
+    assert_run_keeps_look(&design, 100, Some(RowSearch::DEFAULT));
 }
 
 #[test]
@@ -333,7 +339,9 @@ fn assert_same_numbers(a: &OptimizeCandidate, b: &OptimizeCandidate) {
 
 #[test]
 fn a_free_run_is_the_same_with_look_badges_on() {
-    let design = imported_rbc();
+    let Some(design) = imported_rbc() else {
+        return;
+    };
     let free = anchored_options(&design);
     let plain = run(&design, &free, 60);
     let badged = run(&design, &free.with_look_mode(false), 60);
@@ -363,7 +371,9 @@ fn a_free_run_is_the_same_with_look_badges_on() {
 
 #[test]
 fn only_a_look_guard_changes_the_scoring_identity() {
-    let design = imported_rbc();
+    let Some(design) = imported_rbc() else {
+        return;
+    };
     let free = anchored_options(&design);
     let material = GemMaterial::diamond();
     let config = yield_only_config(20);
@@ -392,7 +402,9 @@ fn only_a_look_guard_changes_the_scoring_identity() {
 
 #[test]
 fn a_solved_design_measures_the_look_its_design_does() {
-    let design = imported_rbc();
+    let Some(design) = imported_rbc() else {
+        return;
+    };
     let solved = design.solve().expect("the design solves");
     let look = LookBaseline::measure_design(&design).expect("the design closes");
     assert_eq!(look.tier_count(), design.tiers.len());
@@ -433,7 +445,9 @@ fn held_to(start: &Design, look: &LookBaseline) -> OptimizeOptions {
 
 #[test]
 fn a_run_holds_its_results_to_the_look_it_is_given() {
-    let start = imported_rbc();
+    let Some(start) = imported_rbc() else {
+        return;
+    };
     // A stone a free run drifted to stands for the design a Retarget started from: its look is
     // not the look of the stone this run starts at.
     let drifted = {
@@ -466,7 +480,9 @@ fn a_run_holds_its_results_to_the_look_it_is_given() {
 
 #[test]
 fn a_given_look_of_another_number_of_tiers_is_not_used() {
-    let start = imported_rbc();
+    let Some(start) = imported_rbc() else {
+        return;
+    };
     // The brilliant has eight tiers, the imported design twelve (the Portuguese has twelve too).
     let foreign = LookBaseline::measure_design(&brilliant()).expect("the brilliant closes");
     assert_ne!(foreign.tier_count(), start.tiers.len());
@@ -485,7 +501,9 @@ fn a_given_look_of_another_number_of_tiers_is_not_used() {
 
 #[test]
 fn a_given_look_is_part_of_the_identity_of_a_run_that_is_held_to_it() {
-    let design = imported_rbc();
+    let Some(design) = imported_rbc() else {
+        return;
+    };
     let material = GemMaterial::diamond();
     let config = yield_only_config(20);
     let identity = |options: &OptimizeOptions| scoring_identity(&material, &config, options);

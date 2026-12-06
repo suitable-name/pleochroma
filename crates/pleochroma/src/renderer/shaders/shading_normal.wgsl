@@ -33,7 +33,7 @@ fn normalize_or_zero(v: vec3<f32>) -> vec3<f32> {
 
 // Translates `optics::raytracer::shading_normal_near_edge`.
 fn shading_normal_near_edge(hit_point: vec3<f32>, hit_facet_idx: u32, hit_normal: vec3<f32>, rounding_radius: f32) -> vec3<f32> {
-    if (rounding_radius <= 0.0) {
+    if (!(rounding_radius > 0.0)) {
         return hit_normal;
     }
     var nearest_dist: f32 = 1e30;

@@ -103,7 +103,7 @@ component SizeRow inherits VerticalLayout {
     }
 }
 
-// A typed number with a unit inside its box (the stone width, the specific gravity). Enter and
+// A typed number with a unit inside its box (the girdle width, the specific gravity). Enter and
 // leaving the field apply it.
 component UnitField inherits Rectangle {
     in property <string> label;
@@ -274,13 +274,13 @@ component BigFigure inherits Rectangle {
 //
 // The rough's fields still wait for "Apply Preform" (the badge and the star say so; "Revert" puts
 // the fields back to what the design has). The yield inputs apply live: Enter or leaving the field
-// applies the stone width and the specific gravity, one undoable edit each.
+// applies the girdle width and the specific gravity, one undoable edit each.
 //
 // Every input and both buttons follow `unlocked` (bound by `EditorInspector` to
 // `GuideModel.allows_preform_tab()`) while the worked-example guide runs.
 //
 // Simple and Advanced (`GuideModel.shows_advanced()`): the Simple interface keeps the shape,
-// Half-Width, Length / Width and Depth, the proportions and the stone width. It hides the Girdle
+// Half-Width, Length / Width and Depth, the proportions and the girdle width. It hides the Girdle
 // Y-Offset, the Specific Gravity override, the line naming where the refractive index came from
 // and the Specific Gravity the estimate used. A line says so when the Y-Offset or the override
 // holds a value.
@@ -356,7 +356,7 @@ export component PreformTab inherits VerticalLayout {
     property <string> sg_at_focus: "";
     property <bool> yield_editing: false;
 
-    // Commits the stone width to the design, as the Stone tab does. Rust does nothing when the
+    // Commits the girdle width to the design, as the Stone tab does. Rust does nothing when the
     // text already is the design's value. The yield flag clears only while the specific gravity
     // is not waiting too.
     function commit_width() {
@@ -367,7 +367,7 @@ export component PreformTab inherits VerticalLayout {
             root.yield_pending = false;
         }
     }
-    // Commits the specific gravity (with the stone width, which `apply_yield_inputs` takes too).
+    // Commits the specific gravity (with the girdle width, which `apply_yield_inputs` takes too).
     function commit_gravity() {
         if root.unlocked && EditorModel.specific_gravity_override != root.sg_at_focus {
             // The second argument is a material index that `parse_yield_form` ignores, so it is 0.
@@ -381,7 +381,7 @@ export component PreformTab inherits VerticalLayout {
     // The sliders under the number fields. Each follows its field (typing, Undo, a new design)
     // and fills it in when dragged, marking the tab "not applied yet" like typing does. The
     // Y-offset's range is half the Depth in millimetres, so it also reads the Depth and the
-    // Girdle Diameter.
+    // Girdle Width.
     property <SliderSpec> half_width_spec: SliderModel.preform_spec("half_width", EditorModel.preform_half_width, EditorModel.preform_depth, EditorModel.girdle_diameter_mm);
     property <SliderSpec> ratio_spec: SliderModel.preform_spec("length_over_width", EditorModel.preform_length_over_width, EditorModel.preform_depth, EditorModel.girdle_diameter_mm);
     property <SliderSpec> depth_spec: SliderModel.preform_spec("depth", EditorModel.preform_depth, EditorModel.preform_depth, EditorModel.girdle_diameter_mm);
@@ -501,8 +501,8 @@ export component PreformTab inherits VerticalLayout {
         label: "Girdle offset";
         field_label: "Girdle Y-Offset (mm)";
         slider_label: "Girdle Y-Offset";
-        tooltip: "How far the rough's girdle plane sits from center, in millimeters --\npositive moves it toward the crown. Needs a Girdle Diameter and\na solve to convert; otherwise Apply reports an error instead of\nguessing. You can type arithmetic, for example 0.5+0.25.";
-        slider_hint: "Drag to set the Y-Offset in millimeters, 0.05 at a time\n(Shift: 0.01). The range is half the Depth, and needs a\nGirdle Diameter. The field stays editable and the\nslider follows it. Apply Preform makes it final.";
+        tooltip: "How far the rough's girdle plane sits from center, in millimeters --\npositive moves it toward the crown. Needs a Girdle Width and\na solve to convert; otherwise Apply reports an error instead of\nguessing. You can type arithmetic, for example 0.5+0.25.";
+        slider_hint: "Drag to set the Y-Offset in millimeters, 0.05 at a time\n(Shift: 0.01). The range is half the Depth, and needs a\nGirdle Width. The field stays editable and the\nslider follows it. Apply Preform makes it final.";
         spec: root.y_offset_spec;
         enabled: root.unlocked;
         mm: "mm";
@@ -606,7 +606,7 @@ export component PreformTab inherits VerticalLayout {
             ProportionLine {
                 name: "Girdle thickness";
                 value: EditorModel.girdle_thickness_text;
-                tooltip: "How thick the girdle is at the girdle line, where the girdle facets\nmeet (a range when it is not level). See the glossary.";
+                tooltip: "How thick the girdle is at the girdle line, where the girdle facets\nmeet (a range when it is not level). Set it on the Tier tab: Meets,\nGirdle, in mm or %. See the glossary.";
                 level: EditorModel.proportion_verdict_girdle_level;
                 reason: EditorModel.proportion_verdict_girdle_reason;
             }
@@ -638,6 +638,14 @@ export component PreformTab inherits VerticalLayout {
         BigFigure { value: EditorModel.crown_to_width_text; name: "C/W"; tooltip: "Crown height as a share of the stone's width."; }
         BigFigure { value: EditorModel.pavilion_to_width_text; name: "P/W"; tooltip: "Pavilion depth as a share of the stone's width."; }
         BigFigure { value: EditorModel.girdle_to_width_text; name: "G/W"; tooltip: "Girdle thickness as a share of the stone's width."; }
+    }
+    // The proportions are read-only; this line says where the girdle thickness is set, because a
+    // cutter looks for it here.
+    Text {
+        text: "To set the girdle thickness, select the girdle tier and pick Girdle under Meets on the Tier tab.";
+        font-size: 10px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
     }
 
     Rectangle { height: 1px; background: Theme.border-subtle; }
@@ -671,17 +679,17 @@ export component PreformTab inherits VerticalLayout {
     HorizontalLayout {
         spacing: 10px;
         height: 32px;
-        Text { text: "Stone width"; font-size: 12px; color: Theme.text-secondary; vertical-alignment: center; }
+        Text { text: "Girdle width"; font-size: 12px; color: Theme.text-secondary; vertical-alignment: center; }
         UnitField {
             w: 110px;
-            label: "Girdle Diameter (mm)";
-            tooltip: "Real girdle diameter in millimeters, used for the carat estimate and\nfor the color depth of the picture. It is the same value as Stone Width\nin the Stone tab. You can type arithmetic, for example 6.5+0.25.\nEnter or leaving the field applies it.";
+            label: "Girdle Width (mm)";
+            tooltip: "Real girdle width in millimeters: the stone's width across the girdle,\nthe short side of a long outline. Used for the carat estimate and for\nthe color depth of the picture. It is the same value as Girdle Width in\nthe Stone tab. You can type arithmetic, for example 6.5+0.25.\nEnter or leaving the field applies it.";
             placeholder: "unset";
             suffix: "mm";
             enabled: root.unlocked;
             value <=> EditorModel.girdle_diameter_mm;
             // Commits exactly like the Stone tab's field: Enter or leaving the field sets the
-            // design's girdle diameter (one undoable edit), so the two tabs never disagree.
+            // design's girdle width (one undoable edit), so the two tabs never disagree.
             edited => { root.yield_pending = true; }
             focused => { root.yield_editing = true; root.sg_at_focus = EditorModel.specific_gravity_override; }
             accepted => { root.commit_width(); }
@@ -704,7 +712,7 @@ export component PreformTab inherits VerticalLayout {
         Rectangle { horizontal-stretch: 1; }
     }
     Text {
-        text: "Same value as Stone width on the Stone tab.";
+        text: "The stone's width across the girdle, its real size. Same value as Girdle width on the Stone tab.";
         font-size: 10px;
         color: Theme.text-muted;
         wrap: word-wrap;
@@ -715,7 +723,7 @@ export component PreformTab inherits VerticalLayout {
         BigFigure {
             value: EditorModel.carat_weight_text;
             name: "Est. Carat Weight";
-            tooltip: "The finished stone's estimated weight in carats, from its\nvolume, the Girdle Diameter and the Specific Gravity.";
+            tooltip: "The finished stone's estimated weight in carats, from its\nvolume, the Girdle Width and the Specific Gravity.";
             ink: Theme.accent-cyan;
         }
         BigFigure {

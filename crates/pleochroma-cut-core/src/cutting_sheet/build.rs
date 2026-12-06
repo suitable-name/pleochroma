@@ -397,7 +397,7 @@ impl Design {
             if self.meta.mirror { ", mirrored" } else { "" }
         ));
         if let Some(mm) = self.girdle_diameter_mm {
-            header.push(format!("Girdle diameter: {mm:.3} mm"));
+            header.push(format!("Girdle width: {mm:.3} mm"));
         }
         header
     }

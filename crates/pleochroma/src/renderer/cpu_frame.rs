@@ -626,6 +626,12 @@ pub fn render_adaptive_surface_cached(
 /// [`trace_pixels_interleaved`] call against a `dst`-shaped frame with the same
 /// `first_pixel`/`stride`.
 pub fn scatter_interleaved(dst: &mut [Vec3], first_pixel: u32, stride: u32, sums: &[Vec3]) {
+    // Stride 0 is allowed through: `partition_len` treats it as 1, which would flag a caller that
+    // scatters a stride-0 partition however it was traced.
+    debug_assert!(
+        stride == 0 || sums.len() == partition_len(dst.len(), first_pixel, stride),
+        "a short or foreign partition"
+    );
     let mut pixel = first_pixel as usize;
     for &sum in sums {
         dst[pixel] += sum;
@@ -771,6 +777,47 @@ mod tests {
             environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
         };
         check(&scene, &plane_soa);
+    }
+
+    /// Strides 3 and 7 traced apart and scattered back equal the stride-1 trace, bit for bit.
+    #[test]
+    fn interleaved_partitions_recombine_to_the_unpartitioned_frame() {
+        use super::scatter_interleaved;
+        use glam::Vec3;
+
+        let planes = StandardGemCuts::standard_round_brilliant();
+        let plane_soa = build_plane_soa(&planes);
+        let camera = Camera::new(0.0, std::f32::consts::FRAC_PI_2 - 0.01, 3.2, 42.0);
+        let material = GemMaterial::diamond();
+        let scene = FrameScene {
+            camera: &camera,
+            width: 24,
+            height: 16,
+            planes: &planes,
+            facet_finishes: &[],
+            material: &material,
+            max_bounces: 12,
+            environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+        };
+        let recombine = |stride: u32| {
+            let mut frame = vec![Vec3::ZERO; 24 * 16];
+            for first in 0..stride {
+                let sums = trace_pixels_interleaved(&scene, &plane_soa, first, stride, 0, 2);
+                scatter_interleaved(&mut frame, first, stride, &sums);
+            }
+            frame
+        };
+        let reference = recombine(1);
+        for stride in [3, 7] {
+            let frame = recombine(stride);
+            for (pixel, (a, b)) in reference.iter().zip(&frame).enumerate() {
+                assert_eq!(
+                    a.to_array().map(f32::to_bits),
+                    b.to_array().map(f32::to_bits),
+                    "stride {stride}, pixel {pixel}"
+                );
+            }
+        }
     }
 
     #[test]

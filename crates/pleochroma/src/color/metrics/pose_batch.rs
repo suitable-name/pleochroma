@@ -476,4 +476,42 @@ mod tests {
         assert!(stopped.is_none());
         assert_eq!(asked, 7);
     }
+
+    /// The gate of a sweep over two azimuths gets axis 0 for the first 181 poses and axis 1 from
+    /// the 182nd, in order, serial or parallel, and the first refusal stops the asking.
+    #[test]
+    fn the_gate_is_asked_with_the_axis_of_each_pose() {
+        use crate::{geometry::cuts::StandardGemCuts, optics::raytracer::LightingPreset};
+        let planes = StandardGemCuts::standard_round_brilliant();
+        let material = GemMaterial::diamond();
+        let environment = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
+        for threads in [Some(1), Some(3)] {
+            let mut axes_asked: Vec<usize> = Vec::new();
+            let swept = sweep_axes_gated(
+                FinishedStone::polished(StoneGeometry::planes_only(&planes)),
+                &material,
+                environment,
+                &[0.0, 45.0],
+                threads,
+                &mut |axis| {
+                    axes_asked.push(axis);
+                    axes_asked.len() < 190
+                },
+            );
+            assert!(swept.is_none(), "threads {threads:?}");
+            assert_eq!(axes_asked.len(), 190, "threads {threads:?}");
+            assert!(
+                axes_asked[..EVALUATIONS_PER_AXIS]
+                    .iter()
+                    .all(|&axis| axis == 0),
+                "threads {threads:?}"
+            );
+            assert!(
+                axes_asked[EVALUATIONS_PER_AXIS..]
+                    .iter()
+                    .all(|&axis| axis == 1),
+                "threads {threads:?}"
+            );
+        }
+    }
 }

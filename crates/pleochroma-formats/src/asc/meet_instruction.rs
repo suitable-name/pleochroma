@@ -43,6 +43,9 @@ pub enum MeetInstruction {
 
 /// Parses one tier's raw `G`-field text into a [`MeetInstruction`]. See
 /// [`MeetInstruction`]'s doc comment for the recognized verbs and real examples.
+///
+/// A leading Meet verb wins: `Meet girdle point` is `Meet(["girdle"])`, which the meet
+/// solver resolves to the girdle tier, and `Meet GMP` is `Meet(["GMP"])`.
 pub(super) fn parse_meet_instruction(notes: &str) -> Option<MeetInstruction> {
     let text = notes.trim();
     if text.is_empty() {

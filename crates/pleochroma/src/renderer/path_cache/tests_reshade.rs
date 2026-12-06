@@ -8,8 +8,7 @@ use glam::{Mat4, Vec3};
 use super::{
     BuildSettings, COMBS, CacheKey, CacheOptions, PathCacheFrame, ReshadeError, Reshaded,
     comb_hero_rand, reshade,
-    tests_shade::{MAX_BOUNCES, SIZE, STONE_PIXELS, assert_z_stats, smooth_environment},
-    tests_support::{Rig, glass},
+    tests_support::{MAX_BOUNCES, Rig, SIZE, STONE_PIXELS, glass, uniaxial_glass},
 };
 use crate::{
     optics::{
@@ -19,7 +18,10 @@ use crate::{
             surface::SurfaceScene,
         },
     },
-    renderer::frame_scene::FrameScene,
+    renderer::{
+        frame_scene::FrameScene,
+        test_stats::{assert_z_stats, smooth_environment},
+    },
 };
 
 /// The scene of `rig` under `environment`.
@@ -223,4 +225,22 @@ fn a_raised_cancel_and_a_wrong_size_are_refused() {
         reshade(&frame, &other, 2, &never()),
         Err(ReshadeError::SizeMismatch)
     );
+}
+
+#[test]
+fn a_cache_of_another_material_is_refused_and_a_relit_scene_is_not() {
+    let rig = Rig::brilliant(glass());
+    let scene = scene_under(&rig, light_tent(1.0));
+    let frame = cache_of(&scene, &rig);
+
+    let other_rig = Rig::brilliant(uniaxial_glass());
+    let other = scene_under(&other_rig, light_tent(1.0));
+    assert_eq!(
+        reshade(&frame, &other, 2, &never()),
+        Err(ReshadeError::SceneMismatch)
+    );
+
+    // The lighting and the exposure are not in the key: only the geometry is compared.
+    let relit = scene_under(&rig, light_tent(2.0));
+    assert!(reshade(&frame, &relit, 2, &never()).is_ok());
 }

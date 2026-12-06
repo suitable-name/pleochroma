@@ -4,7 +4,8 @@
 //! open design that design, through [`crate::variants::replacement_edit`], which tries the edit on
 //! a scratch copy first. The caller holds a "Before Design Paths" trial, applies the edit with the
 //! label ([`ApplyPlan::label`]) as one history step, and records a "Design Path" trial; the
-//! generation check against the run is the caller's.
+//! generation check against the run is the caller's. A path of several steps can also be applied
+//! up to one of its steps ([`plan_apply_step`]), as one history step named by the chain up to there.
 
 use super::text::path_title;
 use crate::{trials::TrialOrigin, variants::replacement_edit};
@@ -65,10 +66,52 @@ pub fn apply_label(path: &Path) -> String {
 /// [`ApplyError::SameDesign`] when `current` already is the path's design, and
 /// [`ApplyError::Refused`] with the replacement's own sentence when the design cannot take it.
 pub fn plan_apply(current: &Design, path: &Path) -> Result<ApplyPlan, ApplyError> {
-    match replacement_edit(current, &path.design) {
+    plan_for(current, &path.design, apply_label(path))
+}
+
+/// The words of the history step for applying `path` up to its `step`, counted from 1.
+///
+/// The title is that of the chain up to the step: the Explore Further prefix and the first `step`
+/// steps of this run. The last step gives the words of [`apply_label`].
+#[must_use]
+pub fn apply_step_label(path: &Path, step: usize) -> String {
+    let prefix = path.chain.len().saturating_sub(path.steps.len());
+    let end = prefix.saturating_add(step).min(path.chain.len());
+    let family = step
+        .checked_sub(1)
+        .and_then(|index| path.steps.get(index))
+        .map_or(path.family, |entry| entry.family);
+    let chain = path.chain.get(..end).unwrap_or(path.chain.as_slice());
+    format!("Apply Design Path \"{}\"", path_title(chain, family))
+}
+
+/// The plan to apply `path` up to its `step` (counted from 1) to `current`.
+///
+/// The design is the one after that step. The last step gives the plan of [`plan_apply`].
+///
+/// # Errors
+///
+/// [`ApplyError::Refused`] ("This step is not part of the path.") for a step the path does not
+/// have, [`ApplyError::SameDesign`] when `current` already is that step's design, and
+/// [`ApplyError::Refused`] with the replacement's own sentence when the design cannot take it.
+pub fn plan_apply_step(
+    current: &Design,
+    path: &Path,
+    step: usize,
+) -> Result<ApplyPlan, ApplyError> {
+    let entry = step
+        .checked_sub(1)
+        .and_then(|index| path.steps.get(index))
+        .ok_or_else(|| ApplyError::Refused("This step is not part of the path.".to_owned()))?;
+    plan_for(current, &entry.design, apply_step_label(path, step))
+}
+
+/// The plan that makes `current` the design `target`, with the history step's `label`.
+fn plan_for(current: &Design, target: &Design, label: String) -> Result<ApplyPlan, ApplyError> {
+    match replacement_edit(current, target) {
         Ok(Some(edit)) => Ok(ApplyPlan {
             edit,
-            label: apply_label(path),
+            label,
             before_origin: TrialOrigin::BeforePaths,
             applied_origin: TrialOrigin::PathCandidate,
         }),

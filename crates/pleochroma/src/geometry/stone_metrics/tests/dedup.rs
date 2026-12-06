@@ -49,22 +49,13 @@ fn dedup_matches_linear_scan_reference_on_module_fixtures() {
 
 #[test]
 fn dedup_matches_linear_scan_reference_on_real_schedules() {
+    let Some(bench) = bench_design() else {
+        return;
+    };
     // The "Train A" design of `examples/pgo_train`: a 96-tooth round with two
     // crown tiers, a table, and two pavilion tiers plus a culet.
     assert_dedup_matches_reference(
-        &planes_from_asc_schedule(
-            "GemCad 5.0\n\
-             g 96 0.0\n\
-             y 6 y\n\
-             I 1.72\n\
-             H Bench design\n\
-             a -41.000000 0.64991234 92 n 1 84 76 68 60 52 44 36 28 20 12 4\n\
-             a -90.000000 1.07325092 92 n 2 84 76 68 60 52 44 36 28 20 12 4\n\
-             a 29.730000 0.65249790 4 n A 12 20 28 36 44 52 60 68 76 84 92\n\
-             a 25.000000 0.59508784 96 n B 16 32 48 64 80\n\
-             a 10.000000 0.48799664 96 n C 16 32 48 64 80\n\
-             a 0.000000 0.44000000 n T\n",
-        ),
+        &planes_from_asc_schedule(&bench),
         "real schedule: Train A (96-tooth round)",
     );
     // The "Train B" design of `examples/pgo_train`: mixed 96/6-tooth tiers, a
@@ -96,4 +87,25 @@ fn dedup_matches_linear_scan_reference_on_real_schedules() {
         ),
         "real schedule: Train C (4-fold)",
     );
+}
+
+/// The "Bench design" design: the five tiers of PC 45.149 Round Trichecker-12 (Fred W. Van Sant,
+/// facetdiagrams.org), read from the design library, under its own header and with a table
+/// tier added. `None` without the library (see `pleochroma_vault::test_designs`).
+fn bench_design() -> Option<String> {
+    use pleochroma_vault::test_designs::{self, TestDesign};
+    let text = test_designs::asc(TestDesign::RoundTrichecker12)?;
+    let tiers = test_designs::pick_lines(
+        &text,
+        &[
+            "a -41.000000",
+            "a -90.000000",
+            "a 29.730000",
+            "a 25.000000",
+            "a 10.000000",
+        ],
+    )?;
+    Some(format!(
+        "GemCad 5.0\ng 96 0.0\ny 6 y\nI 1.72\nH Bench design\n{tiers}a 0.000000 0.44000000 n T\n"
+    ))
 }

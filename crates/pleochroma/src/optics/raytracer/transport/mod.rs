@@ -63,6 +63,9 @@ mod reference_tests;
 #[path = "tests/optics_tables_tests.rs"]
 mod optics_tables_tests;
 #[cfg(test)]
+#[path = "tests/support.rs"]
+mod test_support;
+#[cfg(test)]
 #[path = "tests/zoned_prepared_tests.rs"]
 mod zoned_prepared_tests;
 
@@ -105,17 +108,22 @@ pub fn wrapped_hero_wavelengths<const N: usize>(hero_rand: f32) -> [f32; N] {
 /// [`trace_spectral_ray_inner`](inner::trace_spectral_ray_inner)'s break/fall-through
 /// sites:
 /// - [`Self::Escaped`]: the ray missed every facet (or exited the polyhedron) and the
-///   environment was sampled.
+///   environment was sampled. Also recorded when a ray inside the stone finds no exit facet
+///   (degenerate geometry); nothing is sampled then.
 /// - [`Self::ScatterAbsorbed`]: `try_scatter_step` returned
 ///   `ScatterStepOutcome::ScatteredAndTerminated` -- only reachable for a material
 ///   with nonzero `scattering_sigma_s`; plain Beer-Lambert absorption never terminates
 ///   a path on its own, it only dims `stokes` until [`apply_russian_roulette`]
 ///   eventually kills it (recorded as [`Self::RussianRoulette`], not this variant).
 /// - [`Self::RussianRoulette`]: [`apply_russian_roulette`] drew a kill.
-/// - [`Self::HitCap`]: the loop ran out of iterations first.
+/// - [`Self::HitCap`]: the loop ran out of iterations first (at most `max_bounces`, and never
+///   more than `MAX_TRACER_BOUNCES`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathTermination {
     /// The ray missed the gemstone (or exited it) and the environment was sampled.
+    ///
+    /// Also recorded when a ray inside the stone finds no exit facet (degenerate geometry);
+    /// nothing is sampled then.
     Escaped,
     /// A Henyey-Greenstein scattering event extinguished the path (absorbed).
     ScatterAbsorbed,
@@ -425,7 +433,10 @@ pub fn trace_spectral_ray_with_finish_instrumented(
     hero_rand: f32,
 ) -> (Vec3, u32, PathTermination) {
     let plane_soa = build_plane_soa(planes);
-    let mut termination = (max_bounces, PathTermination::HitCap);
+    let mut termination = (
+        max_bounces.min(super::MAX_TRACER_BOUNCES),
+        PathTermination::HitCap,
+    );
     let radiance = inner::trace_spectral_ray_inner(
         initial_ray,
         planes,

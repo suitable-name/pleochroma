@@ -2,14 +2,15 @@
 //!
 //! [`RunForm`] holds the choices of screen A (the run size, "Rate Tilt Over", the "What may change"
 //! switches, the Advanced run card). It turns into the core's [`ExploreConfig`] and
-//! [`ExploreOptions`], and prints the labels and the estimate line from a measured rate.
+//! [`ExploreOptions`], and prints the labels and the estimate line from a measured rate. The run
+//! card's steps (how many moves one path may hold) are part of the budget and of the estimate.
 
 use super::text::upper_first;
 use crate::optimize_view::format_duration;
 use pleochroma::{color::metrics::PATHS_TILT_RATING_DEFAULT_DEG, geometry::meet_solver::Block};
 use pleochroma_cut_core::explore::{
     BudgetPreset, DEFAULT_MAX_PATHS, ExploreBudget, ExploreConfig, ExploreOptions, MAX_PATHS,
-    TILT_RATING_WIDE_DEG,
+    MAX_STEPS, MoveFamily, TILT_RATING_WIDE_DEG,
 };
 
 /// The fewest paths the Advanced run card lets the user ask for.
@@ -82,16 +83,24 @@ impl RunSize {
         self.preset().budget()
     }
 
-    /// The tile's detail line: "About 240 designs", from the budget's gate checks.
+    /// The tile's detail line: "About 1250 designs", from the size's own preset: its gate checks
+    /// and the seeds of its later steps. The run card's numbers are not in it.
     #[must_use]
     pub fn detail_line(self) -> String {
         format!("About {} designs", designs_about(&self.budget()))
     }
 }
 
-/// The gate checks of a budget rounded to ten: the designs a run tries, about (48 reads 50).
-const fn designs_about(budget: &ExploreBudget) -> usize {
-    budget.gate_checks.saturating_add(5) / 10 * 10
+/// The designs a run tries, about, rounded to ten (48 reads 50): the gate checks of the first step
+/// plus the seeds of every later step, which are the carried designs of steps 1 to `steps - 1`
+/// times every family times the seeds per family of a later step.
+fn designs_about(budget: &ExploreBudget) -> usize {
+    let later_steps = budget.steps.clamp(1, MAX_STEPS) - 1;
+    let carried: usize = budget.carry.iter().take(later_steps).sum();
+    let later = carried
+        .saturating_mul(MoveFamily::ALL.len())
+        .saturating_mul(budget.later_seeds_per_family);
+    budget.gate_checks.saturating_add(later).saturating_add(5) / 10 * 10
 }
 
 /// The two choices of "Rate Tilt Over".
@@ -190,6 +199,8 @@ pub struct RunForm {
     pub seeds_per_family: u32,
     /// The run card's refine evaluations.
     pub refine_evaluations: u32,
+    /// The run card's steps: the structural moves one path may hold, 1 to 5.
+    pub steps: u32,
     /// The run card's seed.
     pub seed: u32,
 }
@@ -227,6 +238,7 @@ impl RunForm {
             max_paths: narrow(DEFAULT_MAX_PATHS),
             seeds_per_family: narrow(budget.seeds_per_family),
             refine_evaluations: narrow(budget.refine_evaluations),
+            steps: narrow(budget.steps),
             seed: 0,
         }
     }
@@ -239,17 +251,26 @@ impl RunForm {
             size,
             seeds_per_family: narrow(budget.seeds_per_family),
             refine_evaluations: narrow(budget.refine_evaluations),
+            steps: narrow(budget.steps),
             ..self
         }
     }
 
-    /// The budget of the run: the size's, with the run card's two numbers.
+    /// The budget of the run: the size's, with the run card's three numbers (the steps last, so the
+    /// carried designs and the totals follow them).
     #[must_use]
     pub fn budget(&self) -> ExploreBudget {
         let mut budget = self.size.budget();
         budget.seeds_per_family = widen(self.seeds_per_family).max(1);
         budget.refine_evaluations = widen(self.refine_evaluations);
-        budget
+        budget.with_steps(widen(self.steps))
+    }
+
+    /// The size's budget with the run card's steps and nothing else of the card: what the estimate
+    /// line prices.
+    #[must_use]
+    pub fn priced_budget(&self) -> ExploreBudget {
+        self.size.budget().with_steps(widen(self.steps))
     }
 
     /// The core's request: seed, budget, path count (kept between 3 and 10) and rating range.
@@ -343,8 +364,8 @@ pub fn estimate_seconds(
 ///
 /// "About 240 designs tried, about 2 minutes on this computer", from the optics units of the budget
 /// at the chosen rating range and a rate in units per second that a run measured. With no rate yet
-/// it says so ([`NO_RATE_TEXT`]) after the designs. The numbers of the run card are not priced: the
-/// time is that of the size's own budget.
+/// it says so ([`NO_RATE_TEXT`]) after the designs. The steps of the run card are priced (hand over
+/// [`RunForm::priced_budget`]); its other numbers are not: the time is that of the size's own budget.
 #[must_use]
 pub fn estimate_text(
     budget: &ExploreBudget,

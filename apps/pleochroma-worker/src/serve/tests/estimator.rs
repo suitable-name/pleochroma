@@ -67,6 +67,7 @@ fn served_frame(scene: &SceneState) -> Vec<Vec3> {
             assets: None,
             jobs: None,
             admitted: None,
+            batch: None,
         },
     )
     .unwrap();

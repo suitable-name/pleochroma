@@ -6,6 +6,7 @@
 //! is sticky: the renderer is discarded.
 
 use super::{GpuFrameError, renderer::GpuFrameRenderer};
+use crate::renderer::gpu::context::OUT_OF_MEMORY_TAG;
 
 /// An engine that grows buffers for a chunk and that the plain megakernel can stand in for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,9 +68,9 @@ impl EngineMemory {
     }
 }
 
-/// Whether a device error text is an out-of-memory error (wgpu's `Out of Memory`).
+/// Whether a device error text is an out-of-memory error: it carries [`OUT_OF_MEMORY_TAG`].
 fn is_out_of_memory(detail: &str) -> bool {
-    detail.to_ascii_lowercase().contains("out of memory")
+    detail.contains(OUT_OF_MEMORY_TAG)
 }
 
 impl GpuFrameRenderer {
@@ -108,9 +109,11 @@ impl GpuFrameRenderer {
         match error {
             GpuFrameError::DeviceLost(_) => self.abandon_in_flight(),
             GpuFrameError::Declined(detail) => {
-                self.staging = [None, None];
+                self.staging.fill_with(|| None);
                 self.ns_per_tuple_ema = None;
                 self.measured_chunk_tuples = None;
+                self.timing_inherited = false;
+                self.timing_owner = None;
                 self.last_scene_key = None;
                 match self.engine_memory.note_decline(detail) {
                     Some(GrowingEngine::Sorted) => {
@@ -139,8 +142,9 @@ impl GpuFrameRenderer {
 mod tests {
     use super::{EngineMemory, GrowingEngine, is_out_of_memory};
 
-    /// The text wgpu gives an out-of-memory error, as `declined_failure` hands it on.
-    const OOM: &str = "Out of Memory";
+    /// The text an out-of-memory error gets, as `declined_failure` hands it on (the prefix
+    /// stripped).
+    const OOM: &str = "[out of memory] Out of Memory";
 
     #[test]
     fn an_out_of_memory_decline_while_an_engine_grew_records_that_engine() {
@@ -186,9 +190,11 @@ mod tests {
     }
 
     #[test]
-    fn out_of_memory_is_found_in_the_device_text_in_any_case() {
-        assert!(is_out_of_memory("Out of Memory"));
-        assert!(is_out_of_memory("out of memory while allocating"));
-        assert!(!is_out_of_memory("Validation Error"));
+    fn out_of_memory_is_found_by_its_tag_not_by_wording() {
+        assert!(is_out_of_memory(OOM));
+        assert!(!is_out_of_memory("Out of Memory"));
+        assert!(!is_out_of_memory(
+            "Validation Error: out of memory in a label"
+        ));
     }
 }

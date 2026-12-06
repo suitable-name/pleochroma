@@ -294,10 +294,14 @@ fn compare_with_tilt(sc: &mut Sc<'_, '_>, small: bool) -> Result<(), String> {
     settle_compare(sc);
     let ui = sc.ui();
     let model = ui.global::<CompareModel>();
-    if !model.get_tilt_available() {
-        return Err("the comparison offers no Tilt Average for this pair".to_owned());
+    // The tilt average starts by itself with the comparison; the button is only there after a
+    // Cancel or a failure.
+    if !model.get_tilt_done() && !model.get_tilt_running() {
+        if !model.get_tilt_available() {
+            return Err("the comparison offers no Tilt Average for this pair".to_owned());
+        }
+        press_pill(sc, "Tilt Average")?;
     }
-    press_pill(sc, "Tilt Average")?;
     if !Sc::wait(TILT_SECS, || model.get_tilt_done()) {
         return Err(format!(
             "the Tilt Average did not finish within {TILT_SECS} s"

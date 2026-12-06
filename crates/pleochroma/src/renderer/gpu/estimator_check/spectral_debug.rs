@@ -202,11 +202,23 @@ fn accumulate_spectral_debug_case(
         radiance.copy_from_slice(&dispatch.radiance[idx * 8..idx * 8 + 8]);
         lambdas.copy_from_slice(&dispatch.lambdas[idx * 8..idx * 8 + 8]);
         path_pdf.copy_from_slice(&dispatch.path_pdf[idx * 8..idx * 8 + 8]);
+        let mut compat_fits = true;
         for (c, &raw) in compat
             .iter_mut()
             .zip(&dispatch.compat[idx * 8..idx * 8 + 8])
         {
-            *c = u8::try_from(raw).expect("the kernel's compat flags are small bit sets");
+            // The kernel's compat flags are small bit sets; a wider word is a GPU fault, which
+            // fails the check instead of panicking the harness.
+            if let Ok(flag) = u8::try_from(raw) {
+                *c = flag;
+            } else {
+                compat_fits = false;
+                break;
+            }
+        }
+        if !compat_fits {
+            tally.over_budget += 1;
+            continue;
         }
 
         // `wb` is the kernel's white balance, applied as a Bradford (von Kries) transform so

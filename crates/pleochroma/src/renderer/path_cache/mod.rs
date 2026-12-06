@@ -83,6 +83,8 @@ mod tests_persist;
 #[cfg(test)]
 mod tests_placement;
 #[cfg(test)]
+mod tests_positions;
+#[cfg(test)]
 mod tests_reshade;
 #[cfg(test)]
 mod tests_shade;

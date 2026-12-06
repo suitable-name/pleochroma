@@ -10,9 +10,10 @@
 //! `AppSettings::remote_batch_lanes` dispatchers run this loop at once over the one shared
 //! queue (`gui::batch::remote_dispatch`). Each dispatcher runs BATCHED (`remote_batch`: one
 //! persistent connection, up to `AppSettings::remote_preview_batch_size` pictures per
-//! request, two requests in flight) and falls back to one picture per connection only for a
-//! server that takes no batches. A GPU worker defaults to 2 dispatchers
-//! (`effective_remote_batch_lanes`), a CPU worker or coordinator to 4. Each has its own
+//! request, up to the worker's `batch_credits` outstanding items: `credits`) and falls back to
+//! one picture per connection only for a server that takes no batches. A GPU worker defaults
+//! to 1 dispatcher (`effective_remote_batch_lanes`), a CPU worker or coordinator to 4. Each
+//! has its own
 //! [`LaneHealth`], so the schedule above counts one dispatcher's consecutive failures; the
 //! toast is shared and shows once per batch.
 
@@ -41,6 +42,7 @@ use std::{
 };
 use tracing::{info, warn};
 
+mod credits;
 mod remote_batch;
 
 pub(super) use remote_batch::remote_is_gpu;

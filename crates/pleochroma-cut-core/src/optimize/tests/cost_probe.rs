@@ -22,10 +22,8 @@ use pleochroma::{
     },
     optics::materials::GemMaterial,
 };
+use pleochroma_vault::test_designs::{self, TestDesign};
 use std::time::Instant;
-
-const CRACKOTTO_STEP: &str =
-    include_str!("../../../tests/data/optimize_cost_probe_crackotto_step.asc");
 
 fn report(name: &str, design: &Design) {
     let material = GemMaterial::diamond();
@@ -97,14 +95,20 @@ fn report_geometry(name: &str, design: &Design, solved: &[SolvedTier]) {
 #[ignore = "timing measurement, not a correctness check -- run with \
             --release --ignored --nocapture, see module doc comment"]
 fn cost_probe_small_real_meet_derived_design() {
-    report("RBC-445", &rbc_445());
+    let Some(design) = rbc_445() else {
+        return;
+    };
+    report("RBC-445", &design);
 }
 
 #[test]
 #[ignore = "timing measurement, not a correctness check -- run with \
             --release --ignored --nocapture, see module doc comment"]
 fn cost_probe_large_real_meet_derived_design() {
-    let design = design_with_real_meet_structure(CRACKOTTO_STEP);
+    let Some(text) = test_designs::asc(TestDesign::CrackOttoStep) else {
+        return;
+    };
+    let design = design_with_real_meet_structure(&text);
     assert_eq!(
         design.tiers.len(),
         103,

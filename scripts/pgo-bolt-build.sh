@@ -147,6 +147,18 @@
 #   scripts/pgo-bolt-build.sh --bolt --native                # PGO + BOLT, host-CPU tier only
 #   scripts/pgo-bolt-build.sh --bolt --target worker         # PGO + BOLT, pleochroma-worker only
 #   scripts/pgo-bolt-build.sh --quick --native               # NO PGO, NO LTO: Cargo.toml's `quick-release` profile, host-CPU tier only
+#   scripts/pgo-bolt-build.sh --experimental --native        # PGO, host-CPU tier, with the experimental features (names end in -experimental)
+#
+# `--experimental` (off by default) builds the experimental features in as well: each
+# selected app's `experimental` Cargo feature (pleochroma-cut: the physical color editor, beam
+# tracing and adaptive sampling; pleochroma-worker: beam tiles and adaptive live passes; with
+# `--quick` also pleochroma-cli's bundle). The instrumented and the optimised build get the same
+# feature list, so the profile applies as usual. Everything of an experimental build carries
+# the suffix `-experimental` in its combination name: its build and profile directories, its
+# profiles (`<os>-<isa>-<gpu>-experimental.profdata`, so `--skip-train` never mixes them with a
+# standard profile) and its binaries (`<app>-<os>-<isa>-<gpu>-experimental`, with `--quick`
+# `...-experimental-quick`), so it never replaces a standard binary. It combines with every
+# other option, `--bolt` included. Same as scripts/pgo-build.ps1's -Experimental.
 #
 # BOLT applies only to `pleochroma-worker`, on Linux, regardless of `--target`: it has a
 # headless, deterministic `render` workload to profile. `pleochroma-cut` is an
@@ -187,6 +199,7 @@ PARALLEL=0
 COLLECT_ONLY=0
 WITH_NATIVE=0
 QUICK=0
+EXPERIMENTAL=0
 # "no profile data available" fires in bulk, and expectedly, for pleochroma-cut/
 # pleochroma-worker's own GUI/server/CLI code that pgo_train never exercises. Measured
 # on a Linux host with a windows-gnu target and a Wine-trained profile (crate-hash check OK):
@@ -223,12 +236,21 @@ while [ $# -gt 0 ]; do
         --collect-only) COLLECT_ONLY=1; shift ;;
         --native)       WITH_NATIVE=1; shift ;;
         --quick)        QUICK=1; shift ;;
+        --experimental) EXPERIMENTAL=1; shift ;;
         --max-missing-function-warnings) MAX_MISSING_FUNCTION_WARNINGS="${2:?--max-missing-function-warnings needs a value}"; shift 2 ;;
         --max-library-missing-function-warnings) MAX_LIBRARY_MISSING_FUNCTION_WARNINGS="${2:?--max-library-missing-function-warnings needs a value}"; shift 2 ;;
         -h|--help)      sed -n '2,/^set -euo/p' "$0" | sed 's/^# \{0,1\}//' | sed '$d'; exit 0 ;;
         *)              die "unknown argument: $1 (try --help)" ;;
     esac
 done
+
+# --experimental: the apps' `experimental` features (see pgo_features). The suffix is part of
+# every combination name, so an experimental build's directories, profiles and binaries stay
+# apart from the standard build's.
+VARIANT_SUFFIX=""
+if [ "$EXPERIMENTAL" -eq 1 ]; then
+    VARIANT_SUFFIX="-experimental"
+fi
 
 if [ "$QUICK" -eq 1 ]; then
     [ "$USE_BOLT" -eq 0 ] || die "--quick builds without a profile, and BOLT rewrites a profiled binary: drop --bolt or --quick"
@@ -550,6 +572,11 @@ pgo_features() {
         [ "$target" = cut ] && feats+=(pleochroma-cut/gpu)
         [ "$target" = worker ] && feats+=(pleochroma-worker/gpu)
     fi
+    # --experimental adds the app's `experimental` bundle; still one string for both build
+    # steps, so parity holds.
+    if [ "$EXPERIMENTAL" -eq 1 ]; then
+        feats+=("pleochroma-$target/experimental")
+    fi
     local IFS=,
     printf '%s' "${feats[*]}"
 }
@@ -739,7 +766,7 @@ simd_training_caps() {
 # ---------------------------------------------------------------------------------
 build_combination() {
     local current_os="$1" isa="$2" gpu="$3" target="$4"
-    local name="$isa-$gpu"
+    local name="$isa-$gpu$VARIANT_SUFFIX"
     local bin
     bin="$(target_bin "$target")"
 
@@ -818,6 +845,9 @@ build_combination() {
             quick_bins+=(pleochroma-cli)
             if [ "$gpu" = gpu ]; then
                 quick_features+=",pleochroma-cli/gpu"
+            fi
+            if [ "$EXPERIMENTAL" -eq 1 ]; then
+                quick_features+=",pleochroma-cli/experimental"
             fi
         fi
         step "[$target][$current_os-$name][quick] quick-release build, NO PGO, NO LTO (bins: ${quick_bins[*]}; features: $quick_features)"
@@ -1118,6 +1148,7 @@ printf 'GPU Tiers:    %s\n' "${GPU_LIST[*]}"
 printf 'Targets:      %s\n' "${TARGET_LIST[*]}"
 printf 'Execution:    %s\n' "$([ "$PARALLEL" -eq 1 ] && echo 'parallel' || echo 'sequential')"
 printf 'BOLT:         %s\n' "$([ "$BOLT_ENABLED" -eq 1 ] && echo 'enabled (pleochroma-worker only)' || echo 'disabled')"
+printf 'Experimental: %s\n' "$([ "$EXPERIMENTAL" -eq 1 ] && echo "on (each app's experimental feature; names end in $VARIANT_SUFFIX)" || echo 'off')"
 printf 'Output Dir:   %s\n' "$([ "$COLLECT_ONLY" -eq 1 ] && echo "$PGO_PROFILE_DIR (collect-only)" || echo "$OUT_DIR")"
 
 mkdir -p "$OUT_DIR"
@@ -1142,7 +1173,7 @@ if [ "$PARALLEL" -eq 1 ]; then
         for isa in "${ISA_LIST[@]}"; do
             for gpu in "${GPU_LIST[@]}"; do
                 for target in "${TARGET_LIST[@]}"; do
-                    name="$current_os-$isa-$gpu-$target"
+                    name="$current_os-$isa-$gpu$VARIANT_SUFFIX-$target"
 
                     bdir="$ROOT/target/pgo-builds/$name"
                     mkdir -p "$bdir"
@@ -1207,7 +1238,7 @@ if [ "$CROSS_NO_PGO_WINDOWS" -eq 1 ] && [ "$QUICK" -eq 0 ]; then
     for isa in "${ISA_LIST[@]}"; do
         for gpu in "${GPU_LIST[@]}"; do
             for target in "${TARGET_LIST[@]}"; do
-                printf '%s\n' "$(no_pgo_notice "$target" "windows-$isa-$gpu")" >&2
+                printf '%s\n' "$(no_pgo_notice "$target" "windows-$isa-$gpu$VARIANT_SUFFIX")" >&2
             done
         done
     done

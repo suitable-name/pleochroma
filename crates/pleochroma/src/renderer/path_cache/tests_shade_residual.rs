@@ -17,8 +17,7 @@ use super::{
     record::{BIN_SHIFT, COMB_LEN, COMB_NM, DEPTH_LEN, DispersionShift, FLAG_GLARE, FLAG_PER_BIN},
     shade::{RESIDUAL_FLOOR, is_covered, pick_position},
     signature::{BRANCH_SIG_SEED, branch_step, fold_sig},
-    tests_shade::{MAX_BOUNCES, SIZE, Stats, assert_z_stats, centre_ray, draw, smooth_environment},
-    tests_support::{Rig, glass},
+    tests_support::{MAX_BOUNCES, Rig, SIZE, centre_ray, glass},
 };
 use crate::{
     geometry::tool::StoneGeometry,
@@ -49,6 +48,7 @@ use crate::{
         },
         env_map::{EnvironmentMap, rgb_to_spectral_radiance},
         frame_scene::FrameScene,
+        test_stats::{Stats, assert_z_stats, draw, smooth_environment},
         whitted::CUTOFF,
     },
 };
@@ -272,7 +272,7 @@ fn glare_records_scale_with_the_surface_glare_of_the_environment() {
         0,
     );
     let kept_with = |glare: f32| {
-        let environment = super::tests_shade::smooth_environment().with_surface_glare(glare);
+        let environment = smooth_environment().with_surface_glare(glare);
         let scene = FrameScene {
             environment,
             ..rig.scene(SIZE, MAX_BOUNCES)
@@ -338,7 +338,7 @@ fn luminance_sum(pixels: &[Vec3]) -> f64 {
 fn a_cached_frame_has_the_same_mean_as_the_traced_frame() {
     let rig = Rig::brilliant(glass());
     let scene = FrameScene {
-        environment: super::tests_shade::smooth_environment(),
+        environment: smooth_environment(),
         ..rig.scene(12, MAX_BOUNCES)
     };
     let extras = (&[][..], Fluorescence::none(), SurfaceScene::IDEAL);
@@ -366,7 +366,7 @@ fn a_cached_frame_has_the_same_mean_as_the_traced_frame() {
 fn the_cached_live_pass_agrees_with_the_cached_full_frame_pass_and_its_odd_half() {
     let rig = Rig::brilliant(glass());
     let scene = FrameScene {
-        environment: super::tests_shade::smooth_environment(),
+        environment: smooth_environment(),
         ..rig.scene(12, MAX_BOUNCES)
     };
     let extras = (&[][..], Fluorescence::none(), SurfaceScene::IDEAL);

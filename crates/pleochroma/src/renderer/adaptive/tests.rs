@@ -14,7 +14,7 @@ const fn settings() -> AdaptiveSettings {
 }
 
 #[test]
-fn the_provisional_defaults_are_valid() {
+fn the_local_fixture_settings_are_valid() {
     assert_eq!(settings().validate(), Ok(()));
 }
 

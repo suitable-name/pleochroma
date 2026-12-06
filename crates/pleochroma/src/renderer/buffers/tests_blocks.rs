@@ -36,6 +36,35 @@ fn appended_blocks_sit_at_the_documented_offsets() {
     assert_eq!(STRUCTURE_ROWS, 3);
 }
 
+/// The build script's WGSL comments carry the same offsets and sizes as the Rust pins above;
+/// this reads that text so a drift fails here.
+#[test]
+fn the_build_script_comments_state_the_pinned_offsets() {
+    let text = include_str!("../../../build/zoning.rs");
+    for needle in [
+        "byte offset 592",
+        "byte offset 2720",
+        "byte offset 2800",
+        "is 3104 bytes",
+    ] {
+        assert!(text.contains(needle), "build/zoning.rs lost `{needle}`");
+    }
+}
+
+/// `docs/gpu.md` states the material size and the inclusion block's size and range.
+#[test]
+fn the_gpu_doc_states_the_block_sizes() {
+    let doc = include_str!("../../../docs/gpu.md");
+    let material = format!("`GpuGemMaterial` is {} bytes", size_of::<GpuGemMaterial>());
+    assert!(doc.contains(&material), "docs/gpu.md lacks `{material}`");
+    let block = format!(
+        "`GpuInclusionBlock` ({} B, 2800..{}",
+        size_of::<GpuInclusionBlock>(),
+        2800 + size_of::<GpuInclusionBlock>()
+    );
+    assert!(doc.contains(&block), "docs/gpu.md lacks `{block}`");
+}
+
 /// An unposed structure leaves the flag word and the lattice columns zero; a posed one sets the
 /// flag and writes the columns of `lattice_from_world`.
 #[test]

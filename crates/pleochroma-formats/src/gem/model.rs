@@ -46,14 +46,16 @@ impl GemFacet {
         }
     }
 
-    /// The unit outward normal `p/|p|`.
+    /// The unit outward normal `p/|p|`. A zero plane (hand-built only; the parser rejects it)
+    /// gives NaN components.
     #[must_use]
     pub fn normal(&self) -> [f64; 3] {
         let norm = self.plane_norm();
         self.plane.map(|c| c / norm)
     }
 
-    /// The plane's distance from the centre, `1/|p|`: the `.asc` mast.
+    /// The plane's distance from the centre, `1/|p|`: the `.asc` mast. A zero plane
+    /// (hand-built only; the parser rejects it) gives infinity.
     #[must_use]
     pub fn distance(&self) -> f64 {
         self.plane_norm().recip()
@@ -75,6 +77,10 @@ impl GemFacet {
     pub fn angle_deg(&self) -> f64 {
         let [px, py, pz] = self.plane;
         let norm = self.plane_norm();
+        if norm == 0.0 {
+            // A zero plane (hand-built only; the parser rejects it) has no direction.
+            return 0.0;
+        }
         let theta = if pz.abs() <= GIRDLE_EPS * norm {
             90.0
         } else if self.is_flat() {
@@ -85,7 +91,8 @@ impl GemFacet {
         if pz.is_sign_negative() { -theta } else { theta }
     }
 
-    /// The facet's index-wheel tooth for a `gear` and `offset`, from
+    /// The facet's index-wheel tooth for a `gear` and `offset` (a non-finite `offset` gives
+    /// NaN), from
     /// `phi = atan2(py, px)` (degrees) and `phi = 90° - 360°·(i - offset)/gear`
     /// with the SIGNED gear, solved for `i` and normalised into `(0, |gear|]` so
     /// tooth 0 reads as `|gear|`, as `.asc` files write it. A flat facet has no
@@ -130,7 +137,8 @@ fn normalise_tooth(raw: f64, teeth: f64) -> f64 {
 /// A derived view of one labelled facet (one with a name or instructions).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GemNote {
-    /// Position of the facet in [`GemDesign::facets`].
+    /// Position of the facet in [`GemDesign::facets`] (not a tooth: see
+    /// [`GemDesign::tooth_of`]).
     pub facet_index: usize,
     /// The facet's name, when it carries one.
     pub facet_name: Option<String>,
@@ -150,9 +158,11 @@ pub struct GemDesign {
     /// Index gear, signed: a negative gear reverses the indexing direction, as
     /// `.asc`'s `g` line does.
     pub gear: i32,
-    /// Refractive index (`.asc`'s `I` line).
+    /// Refractive index (`.asc`'s `I` line). Raw as stored, so it may be non-finite or not
+    /// above 1; `gem_to_asc_schedule` substitutes a default and warns.
     pub refractive_index: f64,
-    /// Gear offset in teeth (`.asc`'s second `g` field).
+    /// Gear offset in teeth (`.asc`'s second `g` field). Raw as stored, so it may be
+    /// non-finite; `gem_to_asc_schedule` substitutes zero and warns.
     pub gear_offset: f64,
     /// The trailer's unexplained `u32`, `0x7FFF` in every corpus file. Kept raw.
     pub unknown_7fff: u32,
@@ -163,8 +173,9 @@ pub struct GemDesign {
     /// The embedded CAM preform design, when the file has a `preform` section.
     pub preform: Option<Box<Self>>,
     /// The median of `p·v` over every stored vertex of this design (not its
-    /// preform). `1.0` when there are no vertices. Corpus files are either `1.0` or
-    /// `0.81`; see the module docs.
+    /// preform). `1.0` when there are no vertices, and `1.0` when the median is not a
+    /// positive finite number (all vertices at the origin, say): the planes are
+    /// authoritative. Corpus files are either `1.0` or `0.81`; see the module docs.
     pub vertex_scale: f64,
 }
 
@@ -208,10 +219,12 @@ impl GemDesign {
         Some(self.headings[0].as_str()).filter(|t| !t.is_empty())
     }
 
-    /// `facet`'s tooth under this design's gear and offset; see
-    /// [`GemFacet::index`].
+    /// `facet`'s tooth under this design's gear and offset; see [`GemFacet::index`].
+    ///
+    /// Not [`GemNote::facet_index`], which is a position in [`Self::facets`]. A non-finite
+    /// `gear_offset` gives a NaN tooth.
     #[must_use]
-    pub fn facet_index(&self, facet: &GemFacet) -> f64 {
+    pub fn tooth_of(&self, facet: &GemFacet) -> f64 {
         facet.index(self.gear, self.gear_offset)
     }
 
@@ -229,11 +242,17 @@ impl GemDesign {
         // Only the middle element (and, for an even count, its lower neighbour) is
         // needed, not the whole order.
         let (lower, &mut upper, _) = dots.select_nth_unstable_by(mid, f64::total_cmp);
-        if count.is_multiple_of(2) {
+        let median = if count.is_multiple_of(2) {
             let below = lower.iter().copied().max_by(f64::total_cmp);
             below.map_or(upper, |below| f64::midpoint(below, upper))
         } else {
             upper
+        };
+        // A zero, negative or non-finite median cannot scale vertices onto their planes.
+        if median.is_finite() && median > 0.0 {
+            median
+        } else {
+            1.0
         }
     }
 }

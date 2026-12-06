@@ -5,15 +5,29 @@
 //! sense(base) -> plan -> seeds -> gate -> screen -> refine -> final score -> select
 //! ```
 //!
+//! This file holds the run of one step, where every path is one structural move, and the expansion
+//! of one design (stages 2 to 6) that the multi-step run repeats for every design it carries on. A
+//! budget with `steps` above 1 hands the run to [`super::deep`] after stage 1.
+//!
 //! 1. **Sense** the base ([`sense_design`]; for "Explore Further" the stored figures of the path, see
 //!    [`explore_further_run`]), then its screening score, which every screening is compared with.
 //! 2. **Plan** ([`ExplorePlan`]): which families, how many seeds each.
 //! 3. **Seeds**: each tried family emits its seeds in its fixed order; extra proposers add theirs.
-//! 4. **Gate** every seed ([`check_stone`]); failures are counted per family and kind.
+//! 4. **Gate** every seed ([`check_stone`]); failures are counted per family and kind. A later
+//!    design of a multi-step run also holds its children to the run's base (`root_guard`).
 //! 5. **Screen** the survivors ([`screen_design`], 14 units each) and keep the best of each family.
-//! 6. **Refine** each kept seed with a short optimizer run on its `refine_tiers`, gate it again, and
-//!    test its robustness to a 0.3 degree cutting error (guard 4). A refinement the gate refuses
-//!    falls back to its seed.
+//!    In a multi-step run a child whose stone the run has seen before is not screened: it counts as
+//!    the same as earlier.
+//! 6. **Refine**, probe first. When the budget has `probe_per_family` above 0, the best seeds of each
+//!    family by screening utility get a short probe refinement; the kept seeds are the best of each
+//!    family by the better of seed and probe score, and each continues from its better state for the
+//!    rest of its evaluations. With no probes the kept seeds are the best of each family by screening
+//!    utility and are refined once. A later design of a multi-step run probes and keeps the best of
+//!    its children over every family (`Picking`). A refinement varies the tiers of the budget's
+//!    `refine_scope` (the seed's `refine_tiers`, plus the variable tiers of the blocks the move
+//!    touched, or every variable tier), gates the result again, and tests its robustness to a 0.3
+//!    degree cutting error (guard 4) on `refine_tiers` and every tier the refinement changed. A
+//!    refinement the gate refuses falls back to its starting state.
 //! 7. **Final score** of every finalist through the [`FinalScorer`] seam, with the one-place rule.
 //! 8. **Select** ([`select_paths`]), then assemble the result and the tried summary.
 //!
@@ -45,7 +59,8 @@
 use super::{
     EXPLORE_MODEL_VERSION,
     base::{BaseAnalysis, read_stone},
-    gate::{GATE_MIN_GIRDLE_FRACTION, check_stone},
+    deep,
+    gate::{GATE_MIN_GIRDLE_FRACTION, check_stone, root_guard},
     moves::{Move, MoveProposer, Seed, SeedLimits, builtin_moves},
     plan::{ExplorePlan, FINAL_SCORE_UNITS, FamilyPlan, SCREEN_UNITS},
     score::{
@@ -56,10 +71,11 @@ use super::{
     select::{BLOCK_SLOTS, Contender, SelectionRules, descriptor, figure_deltas, select_paths},
     sense::{MeasuredFigures, SensedStone, detect, reference_fire_index, sense_design},
     types::{
-        BaseSummary, ExploreConfig, ExploreHooks, ExploreOptions, ExploreProgress, ExploreResult,
-        ExploreStage, FamilyTried, GateFailure, GatedStone, GirdleState, MAX_PATHS, MoveFamily,
-        MoveParams, NotTried, Path, PathFigures, PathId, ScoredOn, SenseInputs, SenseResult,
-        ShapeFigures, TILT_RATING_WIDE_DEG, TableUpFigures, TriedSummary, Weakness, WeaknessKind,
+        BaseSummary, ExploreBudget, ExploreConfig, ExploreHooks, ExploreOptions, ExploreProgress,
+        ExploreResult, ExploreStage, FamilyTried, GateFailure, GatedStone, GirdleState, MAX_PATHS,
+        MAX_STEPS, MoveFamily, MoveParams, NotTried, Path, PathFigures, PathId, PathStep,
+        RefineScope, ScoredOn, SenseInputs, SenseResult, ShapeFigures, TILT_RATING_WIDE_DEG,
+        TableUpFigures, TriedSummary, Weakness, WeaknessKind,
     },
     utility::{Utility, new_facets_too_small, path_utility, target_gain},
 };
@@ -97,6 +113,11 @@ pub const REFINE_PATTERN_WEIGHT_START: f32 = 10.0;
 ///
 /// Start value until the calibration.
 pub const REFINE_ANGLE_SPAN_DEG: f64 = 3.0;
+
+/// How far a refinement may move the angle of a tier that only the wider scope adds, in degrees.
+///
+/// Tiers the move made or changed keep [`REFINE_ANGLE_SPAN_DEG`]. Start value until the calibration.
+pub const REFINE_NEIGHBOUR_SPAN_DEG: f64 = 1.5;
 
 /// The narrowest rating range a run takes, in degrees: the small-tilt readings reach 20 degrees.
 pub const MIN_RATING_RANGE_DEG: u16 = 20;
@@ -208,7 +229,8 @@ pub fn explore_further_run(
 // ---------------------------------------------------------------------------------------------
 
 /// One step of the splitmix64 generator.
-const fn splitmix64(state: u64) -> u64 {
+#[must_use]
+pub(super) const fn splitmix64(state: u64) -> u64 {
     let mut value = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -378,7 +400,10 @@ fn run_indexed<T: Send>(
 
 /// The first of each distinct hash in `chosen`, and for every entry of `chosen` the place of its
 /// hash's first in that list: two items that solve to one stone are measured once.
-fn dedupe_by_hash(chosen: &[usize], hash_of: impl Fn(usize) -> u64) -> (Vec<usize>, Vec<usize>) {
+pub(super) fn dedupe_by_hash(
+    chosen: &[usize],
+    hash_of: impl Fn(usize) -> u64,
+) -> (Vec<usize>, Vec<usize>) {
     let mut unique: Vec<usize> = Vec::new();
     let mut first: BTreeMap<u64, usize> = BTreeMap::new();
     let mut alias: Vec<usize> = Vec::with_capacity(chosen.len());
@@ -406,24 +431,26 @@ enum Early {
 }
 
 /// One seed with the family and the place it came from.
-struct Job {
+pub(super) struct Job {
     /// The family that made the seed.
-    family: MoveFamily,
+    pub(super) family: MoveFamily,
     /// The position in the family's list; the seed index of the optimizer seed.
     ordinal: usize,
     /// The seed.
-    seed: Seed,
+    pub(super) seed: Seed,
 }
 
 /// What the gate said of a seed.
 type GateOutcome = Result<GatedStone, GateFailure>;
 
 /// What the stages collect on the way, to build the result from.
-struct Collected {
+pub(super) struct Collected {
     plan: ExplorePlan,
-    jobs: Vec<Job>,
+    pub(super) jobs: Vec<Job>,
     gates: Vec<Option<GateOutcome>>,
     fragile: Vec<usize>,
+    /// The jobs whose gated stone the run had seen before: not screened, "same as earlier".
+    same: BTreeSet<usize>,
     scored_on: ScoredOn,
 }
 
@@ -450,11 +477,133 @@ struct Kept {
     refined: BTreeSet<usize>,
 }
 
-/// A candidate that goes to the final score.
-struct Finalist {
-    job: usize,
+/// A screened seed as the stage-6 rankings see it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Ranked {
+    /// The job number.
+    pub(super) job: usize,
+    /// The index of the job's family ([`MoveFamily::index`]).
+    pub(super) family: usize,
+    /// The utility the ranking goes by.
+    pub(super) utility: f32,
+}
+
+/// A finished probe refinement: the refined stone, its measurements and the utility they give.
+struct Probe {
     stone: GatedStone,
     facts: CandidateFacts,
+    screen: ScreenFigures,
+    utility: f32,
+}
+
+/// What a job finishes from and for how long: its probe, whether it was in the probe pool and the
+/// evaluations it still gets (0 for none).
+struct Finish<'a> {
+    probe: Option<&'a Probe>,
+    pooled: bool,
+    evaluations: usize,
+}
+
+/// The state a finishing refinement starts from: the seed's or the probe's, whichever scored better.
+struct Held<'a> {
+    stone: &'a GatedStone,
+    facts: &'a CandidateFacts,
+    screen: &'a ScreenFigures,
+    utility: f32,
+    /// Whether this state is a refinement result (the probe) and not the seed.
+    refined: bool,
+}
+
+/// A refined stone with its facts and screening figures.
+type Measured = (GatedStone, CandidateFacts, ScreenFigures);
+
+/// A candidate that goes to the final score.
+pub(super) struct Finalist {
+    /// The job number.
+    pub(super) job: usize,
+    /// The final state: the seed's stone or a refinement of it.
+    pub(super) stone: GatedStone,
+    /// Its facts.
+    pub(super) facts: CandidateFacts,
+    /// Its screening figures.
+    pub(super) screen: ScreenFigures,
+}
+
+/// What stages 2 to 6 of one design give: the collected state, the finalists in job order, and
+/// whether the cancel hook stopped the expansion.
+pub(super) struct Expansion {
+    /// The plan, the seeds, the gate outcomes and the counts of the tried summary.
+    pub(super) state: Collected,
+    /// The kept, robust children.
+    pub(super) finalists: Vec<Finalist>,
+    /// Whether the run was cancelled during the expansion.
+    pub(super) cancelled: bool,
+}
+
+/// What a later design of a multi-step run knows of the run's base.
+#[derive(Clone, Copy)]
+struct Root<'a> {
+    /// The analysis of the run's base, for the root guard.
+    base: &'a BaseAnalysis,
+    /// Whether a step of the chain so far is a girdle move.
+    girdle_in_chain: bool,
+}
+
+/// How stage 6 picks the probe pool and the kept set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Picking {
+    /// Step 1: the best of each family, dealt rank by rank ([`probe_pool`], [`kept_jobs`]).
+    PerFamily {
+        /// Probes per family.
+        probes: usize,
+        /// Kept seeds per family (never fewer than one).
+        keep: usize,
+        /// The most finalists the final scoring pays for.
+        cap: usize,
+        /// The refinement solves of the stage.
+        solves: u32,
+    },
+    /// A later design: the best over every family ([`node_probe_pool`], [`node_kept_jobs`]).
+    PerNode {
+        /// Probes of the design.
+        probes: usize,
+        /// Children kept.
+        keep: usize,
+        /// The refinement solves of the design ([`node_solves`]).
+        solves: u32,
+    },
+}
+
+impl Picking {
+    /// The probe pool of `refinable` at `evaluations` solves per probe.
+    #[must_use]
+    pub(super) fn pool(self, refinable: &[Ranked], evaluations: usize) -> Vec<usize> {
+        match self {
+            Self::PerFamily { probes, solves, .. } => {
+                probe_pool(refinable, probes, solves, evaluations)
+            }
+            Self::PerNode { probes, solves, .. } => {
+                node_probe_pool(refinable, probes, solves, evaluations)
+            }
+        }
+    }
+
+    /// The kept jobs of `ranked`, best first.
+    #[must_use]
+    pub(super) fn kept(self, ranked: &[Ranked]) -> Vec<usize> {
+        match self {
+            Self::PerFamily { keep, cap, .. } => kept_jobs(ranked, keep, cap),
+            Self::PerNode { keep, .. } => node_kept_jobs(ranked, keep),
+        }
+    }
+
+    /// The refinement solves of the stage.
+    #[must_use]
+    pub(super) const fn solves(self) -> u32 {
+        match self {
+            Self::PerFamily { solves, .. } | Self::PerNode { solves, .. } => solves,
+        }
+    }
 }
 
 /// What became of a kept seed after refinement and the robustness test.
@@ -470,8 +619,45 @@ enum Refined {
 /// What a refinement of one seed is given.
 struct RefineInput<'a> {
     job: &'a Job,
+    /// The job's number in the run.
+    number: usize,
+    /// The state the refinement starts from: the seed's stone or a probe's.
     stone: &'a GatedStone,
     target: WeaknessKind,
+}
+
+/// The screened seeds `wanted` accepts, with their screening utility, in job order.
+fn ranked_seeds(
+    state: &Collected,
+    screened: &[Option<Screened>],
+    wanted: impl Fn(usize) -> bool,
+) -> Vec<Ranked> {
+    screened
+        .iter()
+        .enumerate()
+        .filter_map(|(job, entry)| {
+            let seed = entry.as_ref()?;
+            wanted(job).then(|| Ranked {
+                job,
+                family: state.jobs[job].family.index(),
+                utility: seed.utility,
+            })
+        })
+        .collect()
+}
+
+/// The finalists in job order and the jobs that were too sensitive, from the outcomes of the lanes.
+fn collect_outcomes(outcomes: Vec<Option<Refined>>) -> (Vec<Finalist>, Vec<usize>) {
+    let mut finalists = Vec::new();
+    let mut fragile = Vec::new();
+    for outcome in outcomes.into_iter().flatten() {
+        match outcome {
+            Refined::Finalist(finalist) => finalists.push(*finalist),
+            Refined::Fragile(job) => fragile.push(job),
+            Refined::Dropped => {}
+        }
+    }
+    (finalists, fragile)
 }
 
 /// A finalist with its full figures, utility and selection entry.
@@ -482,19 +668,33 @@ struct Scored {
     contender: Contender,
 }
 
-/// The base of a run with everything its stages share.
-struct Search<'a> {
-    material: &'a GemMaterial,
-    run: &'a ExploreRun<'a>,
-    range: u16,
+/// The base of a run, or a later design of a multi-step run, with everything its stages share.
+pub(super) struct Search<'a> {
+    /// The material as the run rates it.
+    pub(super) material: &'a GemMaterial,
+    /// The request, the options, the hooks and the scorer.
+    pub(super) run: &'a ExploreRun<'a>,
+    /// The rating range.
+    pub(super) range: u16,
     lanes: usize,
     threads: Option<usize>,
-    base: BaseAnalysis,
-    sense: SenseResult,
-    kind: ScreenKind,
+    /// The analysis of the design this search expands.
+    pub(super) base: BaseAnalysis,
+    /// Its sensing.
+    pub(super) sense: SenseResult,
+    /// What its screenings trace.
+    pub(super) kind: ScreenKind,
     base_screen: SenseInputs,
-    prefix: Vec<MoveParams>,
-    parent: Option<PathId>,
+    /// The chain of the path an "Explore Further" run starts from.
+    pub(super) prefix: Vec<MoveParams>,
+    /// That path.
+    pub(super) parent: Option<PathId>,
+    /// The run's base, for a later design of a multi-step run; `None` for the run's base itself.
+    root: Option<Root<'a>>,
+    /// The step this search expands for, from 1.
+    pub(super) step: usize,
+    /// The steps of the run.
+    pub(super) steps: usize,
 }
 
 /// The rating range of a run: the request's, kept between [`MIN_RATING_RANGE_DEG`] and 90.
@@ -523,13 +723,15 @@ fn base_facts(base: &BaseAnalysis, shape: ShapeFigures) -> CandidateFacts {
     }
 }
 
-/// The sensing of the path `path` as a new base: the detectors on its stored figures.
+/// The sensing of a design with full figures `stored` (a path of an earlier run, or a design a
+/// multi-step run carries on) as a new base: the detectors on those figures.
 ///
 /// Traces only what the stored figures lack: the tilt window when the run rates over a wider range
-/// than the path's, the region lightness of an absorbing material, and the reference fire index.
+/// than the stored one, the region lightness of an absorbing material, and the reference fire
+/// index.
 fn sense_stored(
     analysis: &BaseAnalysis,
-    path: &Path,
+    stored: &PathFigures,
     material: &GemMaterial,
     range: u16,
     cancel: &(dyn Fn() -> bool + Sync),
@@ -538,7 +740,7 @@ fn sense_stored(
         return None;
     }
     let sensed = SensedStone::of(&analysis.design, &analysis.solved, &analysis.planes);
-    let mut figures = path.figures.clone();
+    let mut figures = stored.clone();
     if range > figures.tilt_rating_range_deg {
         figures.tilt = evaluate_tilt_window_finished_threaded(
             sensed.finished(),
@@ -587,6 +789,7 @@ fn explore_from(
     from: Option<&Path>,
 ) -> ExploreResult {
     match Search::begin(design, material, run, from) {
+        Ok(search) if search.steps > 1 => deep::run(&search),
         Ok(search) => search.execute(),
         Err(early) => early_result(design, run, early),
     }
@@ -673,7 +876,7 @@ const fn block_slot(block: Block) -> usize {
 
 /// The blocks a candidate touches against the base: those of its new or changed tiers and of the
 /// tiers it removed.
-fn touched_blocks(base: &BaseAnalysis, candidate: &Design) -> [bool; BLOCK_SLOTS] {
+pub(super) fn touched_blocks(base: &BaseAnalysis, candidate: &Design) -> [bool; BLOCK_SLOTS] {
     let blocks = classify_blocks(&candidate.meet_tier_inputs());
     let mut touched = [false; BLOCK_SLOTS];
     for (at, tier) in candidate.tiers.iter().enumerate() {
@@ -709,12 +912,186 @@ fn pattern_term_for(kind: WeaknessKind) -> Option<PatternTerm> {
     })
 }
 
-/// The signed angle range a refinement may search a tier of `angle_deg` in: within
-/// [`REFINE_ANGLE_SPAN_DEG`] of it, a pavilion tier kept `SAFE_MARGIN_DEG` above the critical angle.
-fn refine_bounds(angle_deg: f64, critical_deg: f64) -> (f64, f64) {
+/// The tiers a refinement of `seed` may vary under `scope`, as positions in the seed's design.
+///
+/// `Seed` is the seed's `refine_tiers`. `Blocks` adds every variable tier whose block is one the move
+/// touched ([`touched_blocks`] against `base`). `Stone` is every variable tier.
+#[must_use]
+pub(super) fn refine_tier_set(
+    scope: RefineScope,
+    base: &BaseAnalysis,
+    seed: &Seed,
+) -> BTreeSet<usize> {
+    let mut tiers = seed.refine_tiers.clone();
+    let design = &seed.design;
+    match scope {
+        RefineScope::Seed => {}
+        RefineScope::Blocks => {
+            let touched = touched_blocks(base, design);
+            let blocks = classify_blocks(&design.meet_tier_inputs());
+            for (at, tier) in design.tiers.iter().enumerate() {
+                let in_touched = blocks
+                    .get(at)
+                    .is_some_and(|&block| touched[block_slot(block)]);
+                if in_touched && angle_is_variable(tier.angle_deg) {
+                    tiers.insert(at);
+                }
+            }
+        }
+        RefineScope::Stone => {
+            for (at, tier) in design.tiers.iter().enumerate() {
+                if angle_is_variable(tier.angle_deg) {
+                    tiers.insert(at);
+                }
+            }
+        }
+    }
+    tiers
+}
+
+/// The positions of the tiers whose angle differs, by bits, between `before` and `after`.
+///
+/// A refinement changes angles only, so the positions of the two designs match.
+#[must_use]
+pub(super) fn changed_tiers(before: &Design, after: &Design) -> BTreeSet<usize> {
+    before
+        .tiers
+        .iter()
+        .zip(&after.tiers)
+        .enumerate()
+        .filter(|(_, (old, new))| old.angle_deg.to_bits() != new.angle_deg.to_bits())
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// The tiers the cutting-error test moves: the seed's `refine_tiers`, and with a scope wider than
+/// `Seed` and a refinement that ran, every tier whose angle the refinement changed.
+#[must_use]
+fn robustness_tiers(
+    scope: RefineScope,
+    job: &Job,
+    seed_stone: &GatedStone,
+    stone: &GatedStone,
+    refined: bool,
+) -> BTreeSet<usize> {
+    let mut tiers = job.seed.refine_tiers.clone();
+    if refined && scope != RefineScope::Seed {
+        tiers.extend(changed_tiers(&seed_stone.design, &stone.design));
+    }
+    tiers
+}
+
+/// The jobs of `ranked` dealt rank by rank across the families, at most `per_family` of each, cut to
+/// `cap`.
+///
+/// Within a family the order is utility descending, then the lower job number; the families deal in
+/// the order of their index. The result is in dealing order.
+#[must_use]
+pub(super) fn deal_by_family(ranked: &[Ranked], per_family: usize, cap: usize) -> Vec<usize> {
+    let mut lists: BTreeMap<usize, Vec<&Ranked>> = BTreeMap::new();
+    for entry in ranked {
+        lists.entry(entry.family).or_default().push(entry);
+    }
+    for list in lists.values_mut() {
+        list.sort_by(|a, b| {
+            b.utility
+                .total_cmp(&a.utility)
+                .then_with(|| a.job.cmp(&b.job))
+        });
+    }
+    let mut order: Vec<usize> = Vec::new();
+    for rank in 0..per_family {
+        order.extend(
+            lists
+                .values()
+                .filter_map(|list| list.get(rank).map(|entry| entry.job)),
+        );
+    }
+    order.truncate(cap);
+    order
+}
+
+/// The probe pool: per family the best `per_family` screened jobs, dealt rank by rank, cut to what
+/// `solves` pays for at `evaluations` solves each.
+#[must_use]
+pub(super) fn probe_pool(
+    ranked: &[Ranked],
+    per_family: usize,
+    solves: u32,
+    evaluations: usize,
+) -> Vec<usize> {
+    let cap = usize::try_from(solves)
+        .unwrap_or(usize::MAX)
+        .checked_div(evaluations)
+        .unwrap_or(0);
+    deal_by_family(ranked, per_family, cap)
+}
+
+/// `seeds` ranked by the better of each job's seed utility and its probed utility in `probed`.
+///
+/// A job without a probe keeps its seed utility.
+#[must_use]
+pub(super) fn probed_ranking(seeds: &[Ranked], probed: &BTreeMap<usize, f32>) -> Vec<Ranked> {
+    seeds
+        .iter()
+        .map(|entry| Ranked {
+            utility: probed
+                .get(&entry.job)
+                .map_or(entry.utility, |&probe| entry.utility.max(probe)),
+            ..*entry
+        })
+        .collect()
+}
+
+/// The kept jobs of `ranked` in dealing order: the best `keep_per_family` of each family (never
+/// fewer than one), dealt rank by rank and cut to the `finalist_cap` the final scoring pays for.
+#[must_use]
+pub(super) fn kept_jobs(
+    ranked: &[Ranked],
+    keep_per_family: usize,
+    finalist_cap: usize,
+) -> Vec<usize> {
+    deal_by_family(ranked, keep_per_family.max(1), finalist_cap)
+}
+
+/// The evaluations each kept job still gets, by job, from the `solves_left` after the probes.
+///
+/// `order` is the kept jobs in dealing order. A job of the probe pool (`pooled`) continues for
+/// `refine - probe` evaluations, any other job refines for `refine`. The first in line are paid for;
+/// a job that no longer fits is skipped. A job with nothing to do has no entry.
+#[must_use]
+pub(super) fn continuations(
+    order: &[usize],
+    pooled: &BTreeSet<usize>,
+    solves_left: u32,
+    refine: usize,
+    probe: usize,
+) -> BTreeMap<usize, usize> {
+    let mut left = solves_left;
+    let mut paid = BTreeMap::new();
+    for &job in order {
+        let evaluations = if pooled.contains(&job) {
+            refine.saturating_sub(probe)
+        } else {
+            refine
+        };
+        let cost = u32::try_from(evaluations).unwrap_or(u32::MAX);
+        if cost > 0 && cost <= left {
+            left -= cost;
+            paid.insert(job, evaluations);
+        }
+    }
+    paid
+}
+
+/// The signed angle range a refinement may search a tier of `angle_deg` in: within `span_deg` of it
+/// ([`REFINE_ANGLE_SPAN_DEG`] or [`REFINE_NEIGHBOUR_SPAN_DEG`]), a pavilion tier kept
+/// `SAFE_MARGIN_DEG` above the critical angle.
+#[must_use]
+pub(super) fn refine_bounds(angle_deg: f64, critical_deg: f64, span_deg: f64) -> (f64, f64) {
     let magnitude = angle_deg.abs();
-    let mut low = magnitude - REFINE_ANGLE_SPAN_DEG;
-    let high = (magnitude + REFINE_ANGLE_SPAN_DEG).min(MAX_SAFE_CANDIDATE_ANGLE_DEG - 0.5);
+    let mut low = magnitude - span_deg;
+    let high = (magnitude + span_deg).min(MAX_SAFE_CANDIDATE_ANGLE_DEG - 0.5);
     if angle_deg < 0.0 {
         low = low.max(critical_deg + SAFE_MARGIN_DEG);
     }
@@ -723,6 +1100,90 @@ fn refine_bounds(angle_deg: f64, critical_deg: f64) -> (f64, f64) {
         (-high, -low)
     } else {
         (low, high)
+    }
+}
+
+/// The best `count` jobs of `ranked` over every family: utility descending, then the lower job.
+#[must_use]
+pub(super) fn best_jobs(ranked: &[Ranked], count: usize) -> Vec<usize> {
+    let mut order: Vec<&Ranked> = ranked.iter().collect();
+    order.sort_by(|a, b| {
+        b.utility
+            .total_cmp(&a.utility)
+            .then_with(|| a.job.cmp(&b.job))
+    });
+    order
+        .into_iter()
+        .take(count)
+        .map(|entry| entry.job)
+        .collect()
+}
+
+/// The probe pool of a later design: the best `count` jobs over every family, cut to what `solves`
+/// pays for at `evaluations` solves each.
+#[must_use]
+pub(super) fn node_probe_pool(
+    ranked: &[Ranked],
+    count: usize,
+    solves: u32,
+    evaluations: usize,
+) -> Vec<usize> {
+    let cap = usize::try_from(solves)
+        .unwrap_or(usize::MAX)
+        .checked_div(evaluations)
+        .unwrap_or(0);
+    best_jobs(ranked, count.min(cap))
+}
+
+/// The kept jobs of a later design, best first: the best `keep` over every family, with no
+/// one-per-family rule.
+#[must_use]
+pub(super) fn node_kept_jobs(ranked: &[Ranked], keep: usize) -> Vec<usize> {
+    best_jobs(ranked, keep)
+}
+
+/// The refinement solves of one later design: its probes, and the rest of the evaluations of every
+/// kept child.
+#[must_use]
+pub(super) fn node_solves(budget: &ExploreBudget) -> u32 {
+    let probes = budget
+        .later_probe_per_design
+        .saturating_mul(budget.probe_evaluations);
+    let rest = budget.later_keep_per_design.saturating_mul(
+        budget
+            .refine_evaluations
+            .saturating_sub(budget.probe_evaluations),
+    );
+    u32::try_from(probes.saturating_add(rest)).unwrap_or(u32::MAX)
+}
+
+/// The jobs whose stone hash in `hashes` (`None`: no stone) is already in `visited`.
+#[must_use]
+pub(super) fn seen_jobs(hashes: &[Option<u64>], visited: &BTreeSet<u64>) -> Vec<usize> {
+    hashes
+        .iter()
+        .enumerate()
+        .filter(|(_, hash)| hash.is_some_and(|value| visited.contains(&value)))
+        .map(|(job, _)| job)
+        .collect()
+}
+
+/// What a screening traces for both `a` and `b`: each trace either asks for.
+#[must_use]
+pub(super) const fn combined_kind(a: ScreenKind, b: ScreenKind) -> ScreenKind {
+    ScreenKind {
+        full_table_up: a.full_table_up || b.full_table_up,
+        region_lightness: a.region_lightness || b.region_lightness,
+    }
+}
+
+/// The sign of the change of the facet count from `base` to `now`: -1, 0 or 1.
+#[must_use]
+pub(super) fn facet_sign(base: usize, now: usize) -> i32 {
+    match now.cmp(&base) {
+        Compared::Less => -1,
+        Compared::Equal => 0,
+        Compared::Greater => 1,
     }
 }
 
@@ -737,16 +1198,19 @@ impl<'a> Search<'a> {
         let range = rating_range(run.config);
         let cancel = run.hooks.cancel;
         let (lanes, threads) = lane_plan(run.config.max_lanes);
+        let steps = run.config.budget.steps.clamp(1, MAX_STEPS);
         (run.hooks.on_progress)(ExploreProgress {
             stage: ExploreStage::Sensing,
             family: None,
             done: 0,
             total: 1,
+            step: 1,
+            steps,
         });
         let analysis = BaseAnalysis::build(design, material).ok_or(Early::Failed)?;
         let sensed = from.map_or_else(
             || sense_design(design, material, range, None, cancel),
-            |path| sense_stored(&analysis, path, material, range, cancel),
+            |path| sense_stored(&analysis, &path.figures, material, range, cancel),
         );
         let Some(sense) = sensed else {
             return Err(if cancel() {
@@ -774,6 +1238,8 @@ impl<'a> Search<'a> {
             family: None,
             done: 1,
             total: 1,
+            step: 1,
+            steps,
         });
         Ok(Self {
             material,
@@ -787,21 +1253,118 @@ impl<'a> Search<'a> {
             base_screen,
             prefix: from.map_or_default(|path| path.chain.clone()),
             parent: from.map(|path| path.id),
+            root: None,
+            step: 1,
+            steps,
         })
     }
 
+    /// The search of a design a multi-step run carries on, for its expansion in `step`.
+    ///
+    /// `stone` is the design as gated and `figures` its full figures, which it is sensed from as
+    /// "Explore Further" senses a path. Its screenings trace what the run's base and its own
+    /// weaknesses both ask for. `run` is the root's request with the design's own optimizer seed and
+    /// later-step seed count; `girdle_in_chain` says whether the chain so far holds a girdle move.
+    /// `None` when the design does not solve or the run was cancelled.
+    pub(super) fn begin_node(
+        root: &'a Self,
+        run: &'a ExploreRun<'a>,
+        stone: &GatedStone,
+        figures: &PathFigures,
+        girdle_in_chain: bool,
+        step: usize,
+    ) -> Option<Self> {
+        let cancel = run.hooks.cancel;
+        let analysis = BaseAnalysis::build(&stone.design, root.material)?;
+        let sense = sense_stored(&analysis, figures, root.material, root.range, cancel)?;
+        let kind = combined_kind(root.kind, screen_kind_for(&sense.weaknesses));
+        let screen = screen_design(
+            &analysis.design,
+            &analysis.solved,
+            root.material,
+            kind,
+            None,
+            cancel,
+        )?;
+        let facts = base_facts(&analysis, sense.inputs.figures.shape);
+        let base_screen = screening_inputs(
+            &sense.inputs,
+            &analysis.cut_meets,
+            &facts,
+            &screen,
+            root.range,
+        );
+        Some(Self {
+            material: root.material,
+            run,
+            range: root.range,
+            lanes: root.lanes,
+            threads: root.threads,
+            base: analysis.with_sense(sense.clone()),
+            sense,
+            kind,
+            base_screen,
+            prefix: Vec::new(),
+            parent: root.parent,
+            root: Some(Root {
+                base: &root.base,
+                girdle_in_chain,
+            }),
+            step,
+            steps: root.steps,
+        })
+    }
+
+    /// The screening inputs of this search's design at `kind`: its own when `kind` is its kind,
+    /// else a new screening. `None` when the run was cancelled.
+    pub(super) fn base_screen_as(&self, kind: ScreenKind) -> Option<SenseInputs> {
+        if kind == self.kind {
+            return Some(self.base_screen.clone());
+        }
+        let screen = screen_design(
+            &self.base.design,
+            &self.base.solved,
+            self.material,
+            kind,
+            None,
+            self.run.hooks.cancel,
+        )?;
+        let facts = base_facts(&self.base, self.sense.inputs.figures.shape);
+        Some(screening_inputs(
+            &self.sense.inputs,
+            &self.base.cut_meets,
+            &facts,
+            &screen,
+            self.range,
+        ))
+    }
+
     /// Whether the run was cancelled.
-    fn cancelled(&self) -> bool {
+    pub(super) fn cancelled(&self) -> bool {
         (self.run.hooks.cancel)()
     }
 
-    /// Reports counted progress.
+    /// Reports counted progress of this search's step.
     fn progress(&self, stage: ExploreStage, family: Option<MoveFamily>, done: usize, total: usize) {
+        self.progress_at(self.step, stage, family, done, total);
+    }
+
+    /// Reports counted progress of step `step`.
+    pub(super) fn progress_at(
+        &self,
+        step: usize,
+        stage: ExploreStage,
+        family: Option<MoveFamily>,
+        done: usize,
+        total: usize,
+    ) {
         (self.run.hooks.on_progress)(ExploreProgress {
             stage,
             family,
             done,
             total,
+            step,
+            steps: self.steps,
         });
     }
 
@@ -815,8 +1378,30 @@ impl<'a> Search<'a> {
             .collect()
     }
 
-    /// Stages 2 to 8.
+    /// Stages 2 to 8 of a run of one step.
     fn execute(&self) -> ExploreResult {
+        let Expansion {
+            mut state,
+            finalists,
+            cancelled,
+        } = self.expand(&mut BTreeSet::new());
+        if cancelled {
+            return self.finish(state, Vec::new(), true);
+        }
+        let (scores, place) = self.score_stage(&finalists);
+        state.scored_on = place;
+        let paths = self.choose(&state, &finalists, &scores);
+        let stopped = self.cancelled();
+        self.finish(state, paths, stopped)
+    }
+
+    /// Stages 2 to 6 of this search's design: plan, seeds, gate, screen, probe, keep, refine and
+    /// the robustness test.
+    ///
+    /// `visited` holds the stones the run has seen: a child whose gated stone is in it is not
+    /// screened ("same as earlier"); every screened stone and every finalist's stone is added. A
+    /// run of one step passes an empty set.
+    pub(super) fn expand(&self, visited: &mut BTreeSet<u64>) -> Expansion {
         let moves = builtin_moves();
         let plan = ExplorePlan::build_for(
             &self.sense.weaknesses,
@@ -835,27 +1420,54 @@ impl<'a> Search<'a> {
             jobs,
             gates: Vec::new(),
             fragile: Vec::new(),
+            same: BTreeSet::new(),
             scored_on: self.run.scorer.place(),
         };
         state.gates = self.gate_jobs(&state.jobs);
         if self.cancelled() {
-            return self.finish(state, Vec::new(), true);
+            return Expansion {
+                state,
+                finalists: Vec::new(),
+                cancelled: true,
+            };
         }
+        let hashes: Vec<Option<u64>> = (0..state.jobs.len())
+            .map(|job| state.stone(job).map(|stone| stone.gated.planes_hash))
+            .collect();
+        state.same = seen_jobs(&hashes, visited).into_iter().collect();
         let screened = self.screen_survivors(&state);
+        visited.extend(
+            screened
+                .iter()
+                .zip(&hashes)
+                .filter_map(|(entry, &hash)| entry.as_ref().and(hash)),
+        );
         if self.cancelled() {
-            return self.finish(state, Vec::new(), true);
+            return Expansion {
+                state,
+                finalists: Vec::new(),
+                cancelled: true,
+            };
         }
-        let kept = self.keep_set(&state, &screened);
-        let (finalists, fragile) = self.refine_stage(&state, &screened, &kept);
+        let (finalists, fragile) =
+            if self.root.is_none() && self.run.config.budget.probe_per_family == 0 {
+                // No probes (Quick): keep by screening utility and refine once, as a run always did.
+                let kept = self.keep_set(&state, &screened);
+                self.refine_stage(&state, &screened, &kept)
+            } else {
+                self.refine_probed(&state, &screened)
+            };
         state.fragile = fragile;
-        if self.cancelled() {
-            return self.finish(state, Vec::new(), true);
+        visited.extend(
+            finalists
+                .iter()
+                .map(|finalist| finalist.stone.gated.planes_hash),
+        );
+        Expansion {
+            state,
+            finalists,
+            cancelled: self.cancelled(),
         }
-        let (scores, place) = self.score_stage(&finalists);
-        state.scored_on = place;
-        let paths = self.choose(&state, &finalists, &scores);
-        let stopped = self.cancelled();
-        self.finish(state, paths, stopped)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -934,14 +1546,26 @@ impl<'a> Search<'a> {
     // Stage 4: the gate
     // -----------------------------------------------------------------------------------------
 
+    /// The gate of a child `design` made by `family`: the gate against this search's design, then,
+    /// for a later design of a multi-step run, the root guard against the run's base. A girdle move
+    /// in the chain so far or in this child lets the outline change.
+    fn gate(&self, design: &Design, family: MoveFamily) -> GateOutcome {
+        let rules = self.run.options.gate_rules();
+        let stone = check_stone(&self.base, design, family, rules)?;
+        if let Some(root) = self.root {
+            let girdle = root.girdle_in_chain || family.changes_outline();
+            root_guard(root.base, &stone, rules, girdle)?;
+        }
+        Ok(stone)
+    }
+
     /// Gates every seed. An entry is `None` for a seed the cancel hook kept from being gated.
     fn gate_jobs(&self, jobs: &[Job]) -> Vec<Option<GateOutcome>> {
         let done = AtomicUsize::new(0);
         let total = jobs.len();
-        let rules = self.run.options.gate_rules();
         run_indexed(total, self.lanes, self.run.hooks.cancel, &|at| {
             let job = &jobs[at];
-            let outcome = check_stone(&self.base, &job.seed.design, job.family, rules);
+            let outcome = self.gate(&job.seed.design, job.family);
             let count = done.fetch_add(1, Ordering::Relaxed) + 1;
             self.progress(ExploreStage::Trying, Some(job.family), count, total);
             outcome
@@ -962,6 +1586,23 @@ impl<'a> Search<'a> {
     ) -> Option<Screened> {
         let stone = state.stone(job)?;
         let target = state.plan.family(state.jobs[job].family).target;
+        let utility = self.screen_utility(target, stone, facts, screen);
+        Some(Screened {
+            facts: facts.clone(),
+            screen: screen.clone(),
+            utility,
+        })
+    }
+
+    /// The utility of a screened stone against the base's screening score, for the weakness
+    /// `target`: the same measure for a seed and for a refinement of it.
+    fn screen_utility(
+        &self,
+        target: WeaknessKind,
+        stone: &GatedStone,
+        facts: &CandidateFacts,
+        screen: &ScreenFigures,
+    ) -> f32 {
         let inputs = screening_inputs(
             &self.sense.inputs,
             &stone.gated.meets,
@@ -969,13 +1610,7 @@ impl<'a> Search<'a> {
             screen,
             self.range,
         );
-        let utility =
-            path_utility(&self.base_screen, &inputs, target, &self.others_of(target)).utility;
-        Some(Screened {
-            facts: facts.clone(),
-            screen: screen.clone(),
-            utility,
-        })
+        path_utility(&self.base_screen, &inputs, target, &self.others_of(target)).utility
     }
 
     /// Screens the survivors of the gate, as many as the screening budget pays for, in job order.
@@ -984,7 +1619,7 @@ impl<'a> Search<'a> {
         let budget = &self.run.config.budget;
         let cap = usize::try_from(budget.screening_units / SCREEN_UNITS).unwrap_or(usize::MAX);
         let chosen: Vec<usize> = (0..state.jobs.len())
-            .filter(|&job| state.stone(job).is_some())
+            .filter(|&job| state.stone(job).is_some() && !state.same.contains(&job))
             .take(cap)
             .collect();
         let hash_of = |job: usize| state.stone(job).map_or(0, |stone| stone.gated.planes_hash);
@@ -1030,37 +1665,13 @@ impl<'a> Search<'a> {
     // Stage 6: keep, refine, robustness
     // -----------------------------------------------------------------------------------------
 
-    /// The best seeds of each family by screening utility, never fewer than one per family that has
-    /// a screened seed, cut to what the final scoring budget pays for. Those first in line are the
-    /// ones refinement is paid for.
+    /// The kept seeds of a run without probes: the best of each family by screening utility, never
+    /// fewer than one per family that has a screened seed, cut to what the final scoring budget pays
+    /// for. Those first in line are the ones refinement is paid for.
     fn keep_set(&self, state: &Collected, screened: &[Option<Screened>]) -> Kept {
         let budget = &self.run.config.budget;
-        let keep = budget.keep_per_family.max(1);
-        let utility_of = |job: usize| {
-            screened[job]
-                .as_ref()
-                .map_or(f32::NEG_INFINITY, |s| s.utility)
-        };
-        let mut ranked: Vec<Vec<usize>> = vec![Vec::new(); MoveFamily::ALL.len()];
-        for (job, entry) in screened.iter().enumerate() {
-            if entry.is_some() {
-                ranked[state.jobs[job].family.index()].push(job);
-            }
-        }
-        for list in &mut ranked {
-            list.sort_by(|&a, &b| {
-                utility_of(b)
-                    .total_cmp(&utility_of(a))
-                    .then_with(|| a.cmp(&b))
-            });
-        }
-        let mut order: Vec<usize> = Vec::new();
-        for rank in 0..keep {
-            order.extend(ranked.iter().filter_map(|list| list.get(rank).copied()));
-        }
-        let finalist_cap =
-            usize::try_from(budget.final_scoring_units / FINAL_SCORE_UNITS).unwrap_or(usize::MAX);
-        order.truncate(finalist_cap);
+        let ranked = ranked_seeds(state, screened, |_| true);
+        let mut order = kept_jobs(&ranked, budget.keep_per_family, self.finalist_cap());
         let refine_cap = usize::try_from(budget.refinement_solves)
             .unwrap_or(usize::MAX)
             .checked_div(budget.refine_evaluations)
@@ -1073,13 +1684,44 @@ impl<'a> Search<'a> {
         }
     }
 
-    /// The options of a refinement of `input`: the tiers the seed names, anchored tiers varying
-    /// about their hinges, the girdle kept, the angles within a span of the seed's.
+    /// The most finalists the final scoring budget pays for.
+    pub(super) fn finalist_cap(&self) -> usize {
+        usize::try_from(self.run.config.budget.final_scoring_units / FINAL_SCORE_UNITS)
+            .unwrap_or(usize::MAX)
+    }
+
+    /// How stage 6 picks: per family for the run's base, over every family for a later design.
+    fn picking(&self) -> Picking {
+        let budget = &self.run.config.budget;
+        if self.root.is_some() {
+            Picking::PerNode {
+                probes: budget.later_probe_per_design,
+                keep: budget.later_keep_per_design,
+                solves: node_solves(budget),
+            }
+        } else {
+            Picking::PerFamily {
+                probes: budget.probe_per_family,
+                keep: budget.keep_per_family,
+                cap: self.finalist_cap(),
+                solves: budget.refinement_solves,
+            }
+        }
+    }
+
+    /// The options of a refinement of `input`: the tiers of the budget's scope (see
+    /// [`refine_tier_set`]), anchored tiers varying about their hinges, the girdle kept, the angles
+    /// within a span of the start's: [`REFINE_ANGLE_SPAN_DEG`] for the seed's `refine_tiers`,
+    /// [`REFINE_NEIGHBOUR_SPAN_DEG`] for the tiers the scope adds.
     fn refine_options(&self, input: &RefineInput<'_>) -> Option<OptimizeOptions> {
         let design = &input.stone.design;
         let reading = read_stone(design, &input.stone.solved)?;
         let hinges = tier_hinges_in(design, &input.stone.solved, &reading.planes, &reading.mesh);
-        let tiers = &input.job.seed.refine_tiers;
+        let tiers = refine_tier_set(
+            self.run.config.budget.refine_scope,
+            &self.base,
+            &input.job.seed,
+        );
         let mut options = OptimizeOptions {
             only_tiers: Some(tiers.clone()),
             vary_anchored: true,
@@ -1088,28 +1730,40 @@ impl<'a> Search<'a> {
             pattern_term: pattern_term_for(input.target),
             ..OptimizeOptions::default()
         };
-        for &tier in tiers {
+        for &tier in &tiers {
             if let Some(hinge) = hinges.get(&tier) {
                 options.anchor_hinges.insert(tier, hinge.point);
             }
             let angle = design.tiers.get(tier)?.angle_deg;
             if angle_is_variable(angle) {
+                let span = if input.job.seed.refine_tiers.contains(&tier) {
+                    REFINE_ANGLE_SPAN_DEG
+                } else {
+                    REFINE_NEIGHBOUR_SPAN_DEG
+                };
                 options.angle_bounds.insert(
                     tier,
-                    refine_bounds(angle, self.base.material.critical_angle_deg),
+                    refine_bounds(angle, self.base.material.critical_angle_deg, span),
                 );
             }
         }
         Some(options)
     }
 
-    /// The optimizer's request for a refinement of `job`.
-    fn refine_config(&self, job: &Job) -> OptimizeConfig {
+    /// The optimizer seed of the first refinement of `job` (the probe, or the only refinement of a
+    /// job without one).
+    fn first_seed(&self, job: &Job) -> u64 {
+        candidate_seed(self.run.config.seed, job.family.index(), job.ordinal)
+    }
+
+    /// The optimizer's request for a refinement of `evaluations` evaluations with the optimizer
+    /// seed `seed`.
+    fn refine_config(&self, evaluations: usize, seed: u64) -> OptimizeConfig {
         let config = self.run.config;
         OptimizeConfig {
             weights: ObjectivePreset::Balanced.weights(),
-            seed: candidate_seed(config.seed, job.family.index(), job.ordinal),
-            max_evaluations: config.budget.refine_evaluations,
+            seed,
+            max_evaluations: evaluations,
             polish_start_step_deg: None,
             lighting: config.lighting,
             starts: 1,
@@ -1118,15 +1772,17 @@ impl<'a> Search<'a> {
         }
     }
 
-    /// Refines a seed with a short optimizer run, gates the result again and measures it.
+    /// Refines the start `input.stone` with a short optimizer run of `evaluations` evaluations and
+    /// the optimizer seed `optimizer_seed`, gates the result again and measures it.
     ///
     /// `None` when there is nothing to refine, the optimizer found nothing better, the result does
-    /// not pass the gate (the seed stands), or the run was cancelled.
+    /// not pass the gate (the start stands), or the run was cancelled.
     fn try_refine(
         &self,
         input: &RefineInput<'_>,
-    ) -> Option<(GatedStone, CandidateFacts, ScreenFigures)> {
-        let evaluations = self.run.config.budget.refine_evaluations;
+        evaluations: usize,
+        optimizer_seed: u64,
+    ) -> Option<Measured> {
         if evaluations == 0 || input.job.seed.refine_tiers.is_empty() || self.cancelled() {
             return None;
         }
@@ -1145,20 +1801,14 @@ impl<'a> Search<'a> {
         let result = optimize_design_with(
             &input.stone.design,
             self.material,
-            &self.refine_config(input.job),
+            &self.refine_config(evaluations, optimizer_seed),
             &options,
             &hooks,
         )
         .ok()?;
         let (design, _, _) =
             materialize_candidate(&input.stone.design, result.best_candidate()?).ok()?;
-        let stone = check_stone(
-            &self.base,
-            &design,
-            input.job.family,
-            self.run.options.gate_rules(),
-        )
-        .ok()?;
+        let stone = self.gate(&design, input.job.family).ok()?;
         let facts = candidate_facts(&stone)?;
         let screen = screen_design(
             &stone.design,
@@ -1173,15 +1823,16 @@ impl<'a> Search<'a> {
 
     /// Whether the target gain of a finished candidate survives a cutting error (guard 4).
     ///
-    /// `Some(true)` when the gain keeps half its size at plus and minus 0.3 degrees on the changed
-    /// tiers, or there is nothing to test; `Some(false)` when it does not, or a moved design does
-    /// not solve, close or settle; `None` when the run was cancelled.
+    /// `Some(true)` when the gain keeps half its size at plus and minus 0.3 degrees on `tiers` (see
+    /// [`robustness_tiers`]), or there is nothing to test; `Some(false)` when it does not, or a
+    /// moved design does not solve, close or settle; `None` when the run was cancelled.
     fn robustness(
         &self,
         input: &RefineInput<'_>,
         stone: &GatedStone,
         facts: &CandidateFacts,
         screen: &ScreenFigures,
+        tiers: &BTreeSet<usize>,
     ) -> Option<bool> {
         let template = &self.sense.inputs;
         let held = screening_inputs(template, &stone.gated.meets, facts, screen, self.range);
@@ -1191,7 +1842,7 @@ impl<'a> Search<'a> {
         }
         let mut moved_gains: Vec<f32> = Vec::with_capacity(2);
         for step in [ROBUSTNESS_STEP_DEG, -ROBUSTNESS_STEP_DEG] {
-            let moved = match perturbed_design(&stone.design, &input.job.seed.refine_tiers, step) {
+            let moved = match perturbed_design(&stone.design, tiers, step) {
                 Perturbed::NoVariableTier => return Some(true),
                 Perturbed::Unsettled => return Some(false),
                 Perturbed::Design(moved) => moved,
@@ -1213,7 +1864,33 @@ impl<'a> Search<'a> {
         Some(gain_survives(gain, &moved_gains))
     }
 
-    /// Refines one kept seed when it may be, then tests its robustness.
+    /// Tests the robustness of the final state of a kept seed and turns it into its outcome.
+    ///
+    /// `refined` says the state is a refinement result and not the seed itself.
+    fn settle(
+        &self,
+        input: &RefineInput<'_>,
+        seed_stone: &GatedStone,
+        state: Measured,
+        refined: bool,
+    ) -> Refined {
+        let (stone, facts, screen) = state;
+        let scope = self.run.config.budget.refine_scope;
+        let tiers = robustness_tiers(scope, input.job, seed_stone, &stone, refined);
+        let job = input.number;
+        match self.robustness(input, &stone, &facts, &screen, &tiers) {
+            Some(true) => Refined::Finalist(Box::new(Finalist {
+                job,
+                stone,
+                facts,
+                screen,
+            })),
+            Some(false) => Refined::Fragile(job),
+            None => Refined::Dropped,
+        }
+    }
+
+    /// Refines one kept seed when it may be, then tests its robustness (a run without probes).
     fn refine_one(
         &self,
         state: &Collected,
@@ -1229,24 +1906,26 @@ impl<'a> Search<'a> {
             job: entry,
             stone: seed_stone,
             target: state.plan.family(entry.family).target,
+            number: job,
         };
         let refined = if refine {
-            self.try_refine(&input)
+            self.try_refine(
+                &input,
+                self.run.config.budget.refine_evaluations,
+                self.first_seed(entry),
+            )
         } else {
             None
         };
-        let (stone, facts, screen) = refined.unwrap_or_else(|| {
+        let ran = refined.is_some();
+        let measured = refined.unwrap_or_else(|| {
             (
                 seed_stone.clone(),
                 first.facts.clone(),
                 first.screen.clone(),
             )
         });
-        match self.robustness(&input, &stone, &facts, &screen) {
-            Some(true) => Refined::Finalist(Box::new(Finalist { job, stone, facts })),
-            Some(false) => Refined::Fragile(job),
-            None => Refined::Dropped,
-        }
+        self.settle(&input, seed_stone, measured, ran)
     }
 
     /// Refines the kept seeds over the lanes. The finalists are in job order; the second list holds
@@ -1271,37 +1950,201 @@ impl<'a> Search<'a> {
             );
             outcome
         });
-        let mut finalists = Vec::new();
-        let mut fragile = Vec::new();
-        for outcome in outcomes.into_iter().flatten() {
-            match outcome {
-                Refined::Finalist(finalist) => finalists.push(*finalist),
-                Refined::Fragile(job) => fragile.push(job),
-                Refined::Dropped => {}
-            }
+        collect_outcomes(outcomes)
+    }
+
+    /// The probe refinement of one pool job: `probe_evaluations` evaluations from the seed with the
+    /// optimizer seed of the job, measured and scored like a seed.
+    ///
+    /// `None` when the job has no stone, the refinement gave nothing or was refused by the gate, or
+    /// the run was cancelled.
+    fn probe_job(&self, state: &Collected, job: usize) -> Option<Probe> {
+        let seed_stone = state.stone(job)?;
+        let entry = &state.jobs[job];
+        let target = state.plan.family(entry.family).target;
+        let input = RefineInput {
+            job: entry,
+            stone: seed_stone,
+            target,
+            number: job,
+        };
+        let evaluations = self.run.config.budget.probe_evaluations;
+        let (stone, facts, screen) =
+            self.try_refine(&input, evaluations, self.first_seed(entry))?;
+        let utility = self.screen_utility(target, &stone, &facts, &screen);
+        Some(Probe {
+            stone,
+            facts,
+            screen,
+            utility,
+        })
+    }
+
+    /// Probes the jobs of `pool` over the lanes. The result holds the probes that finished, by job.
+    /// Progress counts from 0 of `total`.
+    fn run_probes(
+        &self,
+        state: &Collected,
+        pool: &[usize],
+        total: usize,
+        done: &AtomicUsize,
+    ) -> BTreeMap<usize, Probe> {
+        let results = run_indexed(pool.len(), self.lanes, self.run.hooks.cancel, &|at| {
+            let job = pool[at];
+            let probe = self.probe_job(state, job);
+            let count = done.fetch_add(1, Ordering::Relaxed) + 1;
+            self.progress(
+                ExploreStage::Refining,
+                Some(state.jobs[job].family),
+                count,
+                total,
+            );
+            probe
+        });
+        pool.iter()
+            .zip(results)
+            .filter_map(|(&job, result)| result.flatten().map(|probe| (job, probe)))
+            .collect()
+    }
+
+    /// Finishes one kept seed from its better state, then tests its robustness.
+    ///
+    /// The start is the probe when it scored above the seed, else the seed. The continuation runs
+    /// `finish.evaluations` evaluations (none: no continuation) with the optimizer seed
+    /// `splitmix64(candidate_seed)` when the job was probed, `candidate_seed` when this is its only
+    /// refinement. Its result replaces the start only when it scores above it.
+    fn finish_one(
+        &self,
+        state: &Collected,
+        screened: &[Option<Screened>],
+        job: usize,
+        finish: &Finish<'_>,
+    ) -> Refined {
+        let (Some(seed_stone), Some(first)) = (state.stone(job), screened[job].as_ref()) else {
+            return Refined::Dropped;
+        };
+        let entry = &state.jobs[job];
+        let target = state.plan.family(entry.family).target;
+        let unprobed = Held {
+            stone: seed_stone,
+            facts: &first.facts,
+            screen: &first.screen,
+            utility: first.utility,
+            refined: false,
+        };
+        let held = finish
+            .probe
+            .filter(|probe| probe.utility > first.utility)
+            .map_or(unprobed, |probe| Held {
+                stone: &probe.stone,
+                facts: &probe.facts,
+                screen: &probe.screen,
+                utility: probe.utility,
+                refined: true,
+            });
+        let input = RefineInput {
+            job: entry,
+            stone: held.stone,
+            target,
+            number: job,
+        };
+        let optimizer_seed = if finish.pooled {
+            splitmix64(self.first_seed(entry))
+        } else {
+            self.first_seed(entry)
+        };
+        let better = self
+            .try_refine(&input, finish.evaluations, optimizer_seed)
+            .filter(|(stone, facts, screen)| {
+                self.screen_utility(target, stone, facts, screen) > held.utility
+            });
+        let ran = better.is_some() || held.refined;
+        let measured =
+            better.unwrap_or_else(|| (held.stone.clone(), held.facts.clone(), held.screen.clone()));
+        self.settle(&input, seed_stone, measured, ran)
+    }
+
+    /// Stage 6 with probes: probe the best seeds, keep the best by the better of seed and probe
+    /// score, and finish the kept seeds from their better state. The run's base picks per family, a
+    /// later design over every family ([`Picking`]).
+    ///
+    /// The finalists are in job order; the second list holds the jobs that were too sensitive to
+    /// cutting error. Progress counts the probes and the kept seeds together.
+    fn refine_probed(
+        &self,
+        state: &Collected,
+        screened: &[Option<Screened>],
+    ) -> (Vec<Finalist>, Vec<usize>) {
+        let budget = &self.run.config.budget;
+        let picking = self.picking();
+        let seeds = ranked_seeds(state, screened, |_| true);
+        let refinable = ranked_seeds(state, screened, |job| {
+            !state.jobs[job].seed.refine_tiers.is_empty()
+        });
+        let pool = picking.pool(&refinable, budget.probe_evaluations);
+        let total = pool.len() + picking.kept(&seeds).len();
+        let done = AtomicUsize::new(0);
+        let probes = self.run_probes(state, &pool, total, &done);
+        if self.cancelled() {
+            return (Vec::new(), Vec::new());
         }
-        (finalists, fragile)
+        let utilities: BTreeMap<usize, f32> = probes
+            .iter()
+            .map(|(&job, probe)| (job, probe.utility))
+            .collect();
+        let order = picking.kept(&probed_ranking(&seeds, &utilities));
+        let pooled: BTreeSet<usize> = pool.iter().copied().collect();
+        let spent =
+            u32::try_from(pool.len().saturating_mul(budget.probe_evaluations)).unwrap_or(u32::MAX);
+        let evaluations = continuations(
+            &order,
+            &pooled,
+            picking.solves().saturating_sub(spent),
+            budget.refine_evaluations,
+            budget.probe_evaluations,
+        );
+        let mut jobs = order;
+        jobs.sort_unstable();
+        let outcomes = run_indexed(jobs.len(), self.lanes, self.run.hooks.cancel, &|at| {
+            let job = jobs[at];
+            let finish = Finish {
+                probe: probes.get(&job),
+                pooled: pooled.contains(&job),
+                evaluations: evaluations.get(&job).copied().unwrap_or(0),
+            };
+            let outcome = self.finish_one(state, screened, job, &finish);
+            let count = done.fetch_add(1, Ordering::Relaxed) + 1;
+            self.progress(
+                ExploreStage::Refining,
+                Some(state.jobs[job].family),
+                count,
+                total,
+            );
+            outcome
+        });
+        collect_outcomes(outcomes)
     }
 
     // -----------------------------------------------------------------------------------------
     // Stage 7: the final score
     // -----------------------------------------------------------------------------------------
 
-    /// Measures `stones` with `scorer` over the lanes, counting progress from 0.
+    /// Measures `stones` with `scorer` over the lanes, counting progress of step `step` from 0.
     ///
     /// The second value is whether the scorer said it is unavailable; the stage then stops handing
     /// out work. An entry is `None` for a stone that was not measured.
-    fn final_stage(
+    pub(super) fn final_stage(
         &self,
         scorer: &dyn FinalScorer,
         stones: &[&GatedStone],
+        step: usize,
     ) -> (Vec<Option<MeasuredFigures>>, bool) {
         let total = stones.len();
-        self.progress(ExploreStage::Scoring, None, 0, total);
+        self.progress_at(step, ExploreStage::Scoring, None, 0, total);
         let unavailable = AtomicBool::new(false);
         let done = AtomicUsize::new(0);
-        let stop = || self.cancelled() || unavailable.load(Ordering::Relaxed);
-        let results = run_indexed(total, self.lanes, &stop, &|at| {
+        let halted = || self.cancelled() || unavailable.load(Ordering::Relaxed);
+        let results = run_indexed(total, self.lanes, &halted, &|at| {
             let measured = scorer.measure_with_threads(
                 stones[at],
                 self.material,
@@ -1312,7 +2155,7 @@ impl<'a> Search<'a> {
             match measured {
                 Ok(figures) => {
                     let count = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    self.progress(ExploreStage::Scoring, None, count, total);
+                    self.progress_at(step, ExploreStage::Scoring, None, count, total);
                     Some(figures)
                 }
                 Err(ScoreFailure::Unavailable) => {
@@ -1334,7 +2177,7 @@ impl<'a> Search<'a> {
         let (unique, alias) = dedupe_by_hash(&all, |at| finalists[at].stone.gated.planes_hash);
         let stones: Vec<&GatedStone> = unique.iter().map(|&at| &finalists[at].stone).collect();
         let scorer = self.run.scorer;
-        let (mut figures, unavailable) = self.final_stage(scorer, &stones);
+        let (mut figures, unavailable) = self.final_stage(scorer, &stones, self.step);
         let mut place = scorer.place();
         if unavailable {
             scorer.gave_up();
@@ -1342,7 +2185,7 @@ impl<'a> Search<'a> {
             figures = if self.cancelled() {
                 vec![None; stones.len()]
             } else {
-                self.final_stage(&LocalScorer, &stones).0
+                self.final_stage(&LocalScorer, &stones, self.step).0
             };
         }
         let per_finalist = alias
@@ -1378,27 +2221,28 @@ impl<'a> Search<'a> {
         let family = state.jobs[finalist.job].family;
         let target = state.plan.family(family).target;
         let utility = path_utility(&self.sense.inputs, &inputs, target, &self.others_of(target));
-        let facet_change = match figures
-            .shape
-            .facet_count
-            .cmp(&self.sense.inputs.figures.shape.facet_count)
-        {
-            Compared::Less => -1,
-            Compared::Equal => 0,
-            Compared::Greater => 1,
-        };
+        let facet_change = facet_sign(
+            self.sense.inputs.figures.shape.facet_count,
+            figures.shape.facet_count,
+        );
+        let families = BTreeSet::from([family]);
+        let vector = descriptor(
+            &families,
+            touched_blocks(&self.base, &finalist.stone.design),
+            facet_change,
+            figure_deltas(&self.sense.inputs.figures, &figures),
+        );
         let contender = Contender {
             family,
+            lead_family: family,
+            chain_families: families,
+            steps: 1,
+            prefixes: Vec::new(),
             target,
             utility: utility.utility,
             gain: utility.gain,
             guards: utility.guards.clone(),
-            descriptor: descriptor(
-                family,
-                touched_blocks(&self.base, &finalist.stone.design),
-                facet_change,
-                figure_deltas(&self.sense.inputs.figures, &figures),
-            ),
+            descriptor: vector,
             planes_hash: finalist.stone.gated.planes_hash,
         };
         Some(Scored {
@@ -1420,6 +2264,14 @@ impl<'a> Search<'a> {
             family: job.family,
             params: job.seed.params.clone(),
             chain: extend_chain(&self.prefix, &job.seed.params),
+            steps: vec![PathStep {
+                family: job.family,
+                params: job.seed.params.clone(),
+                design: finalist.stone.design.clone(),
+                utility: item.utility.utility,
+                full_figures: true,
+                figures: Some(item.figures.clone()),
+            }],
             design: finalist.stone.design.clone(),
             addresses: item.contender.target,
             figures: item.figures.clone(),
@@ -1473,47 +2325,21 @@ impl<'a> Search<'a> {
         paths
     }
 
-    /// What the run tried, per family; it always adds up: every seed of a tried family is a gate
-    /// failure, too sensitive, a path shown, or counted under `worse` (every other way a seed ends
-    /// without a path: not screened, not kept, dropped by a guard or by the selection).
-    fn tried_summary(state: &Collected, paths: &[Path]) -> TriedSummary {
-        let families = MoveFamily::ALL
-            .iter()
-            .map(|&family| {
-                let entry = state.plan.family(family);
-                if let Some(reason) = entry.skipped {
-                    return FamilyTried::skipped(family, reason);
-                }
-                let mut tried = FamilyTried::tried(family);
-                for (at, _) in state
-                    .jobs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, job)| job.family == family)
-                {
-                    tried.seeds += 1;
-                    if let Some(Some(Err(failure))) = state.gates.get(at) {
-                        *tried.gate_failures.entry(failure.kind).or_insert(0) += 1;
-                    }
-                }
-                tried.too_sensitive = state
-                    .fragile
-                    .iter()
-                    .filter(|&&job| state.jobs[job].family == family)
-                    .count();
-                tried.shown = paths.iter().filter(|path| path.family == family).count();
-                tried.worse = tried
-                    .seeds
-                    .saturating_sub(tried.gate_failure_count() + tried.too_sensitive + tried.shown);
-                tried
-            })
-            .collect();
-        TriedSummary { families }
+    /// The result of a run of one step.
+    fn finish(&self, state: Collected, paths: Vec<Path>, stopped_early: bool) -> ExploreResult {
+        let tried = tried_summary(&state, &paths);
+        let place = state.scored_on;
+        self.result(tried, paths, stopped_early, place)
     }
 
-    /// The result of the run.
-    fn finish(&self, state: Collected, paths: Vec<Path>, stopped_early: bool) -> ExploreResult {
-        let tried = Self::tried_summary(&state, &paths);
+    /// The result of a run with this search's design as its base.
+    pub(super) fn result(
+        &self,
+        tried: TriedSummary,
+        paths: Vec<Path>,
+        stopped_early: bool,
+        scored_on: ScoredOn,
+    ) -> ExploreResult {
         ExploreResult {
             base: BaseSummary {
                 figures: self.sense.inputs.figures.clone(),
@@ -1528,7 +2354,74 @@ impl<'a> Search<'a> {
             stopped_early,
             model_version: EXPLORE_MODEL_VERSION,
             tilt_rating_range_deg: self.range,
-            scored_on: state.scored_on,
+            scored_on,
         }
     }
+}
+
+/// What one expansion tried, per family, without the paths: seeds, gate failures, too sensitive and
+/// same as earlier. `shown` and `worse` stay 0 until [`settle_tried`].
+#[must_use]
+pub(super) fn tried_counts(state: &Collected) -> TriedSummary {
+    let families = MoveFamily::ALL
+        .iter()
+        .map(|&family| {
+            let entry = state.plan.family(family);
+            if let Some(reason) = entry.skipped {
+                return FamilyTried::skipped(family, reason);
+            }
+            let mut tried = FamilyTried::tried(family);
+            for (at, _) in state
+                .jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, job)| job.family == family)
+            {
+                tried.seeds += 1;
+                if let Some(Some(Err(failure))) = state.gates.get(at) {
+                    *tried.gate_failures.entry(failure.kind).or_insert(0) += 1;
+                }
+            }
+            tried.too_sensitive = state
+                .fragile
+                .iter()
+                .filter(|&&job| state.jobs[job].family == family)
+                .count();
+            tried.same_as_earlier = state
+                .same
+                .iter()
+                .filter(|&&job| state.jobs[job].family == family)
+                .count();
+            tried
+        })
+        .collect();
+    TriedSummary { families }
+}
+
+/// Fills `shown` (the paths whose last move is of the family) and `worse` of every tried family.
+///
+/// The summary then adds up: every seed of a tried family is a gate failure, too sensitive, the
+/// same as an earlier stone, a path shown, or counted under `worse` (every other way a seed ends
+/// without a path: not screened, not kept, not carried on, dropped by a guard or by the selection).
+pub(super) fn settle_tried(summary: &mut TriedSummary, paths: &[Path]) {
+    for tried in summary
+        .families
+        .iter_mut()
+        .filter(|tried| tried.not_tried.is_none())
+    {
+        tried.shown = paths
+            .iter()
+            .filter(|path| path.family == tried.family)
+            .count();
+        tried.worse = tried.seeds.saturating_sub(
+            tried.gate_failure_count() + tried.too_sensitive + tried.same_as_earlier + tried.shown,
+        );
+    }
+}
+
+/// What a run of one step tried, per family; it adds up as [`settle_tried`] says.
+fn tried_summary(state: &Collected, paths: &[Path]) -> TriedSummary {
+    let mut summary = tried_counts(state);
+    settle_tried(&mut summary, paths);
+    summary
 }

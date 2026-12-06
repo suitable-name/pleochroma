@@ -9,44 +9,55 @@
 //! the finished, tone-mapped PNG of each picture (`pleochroma::render_setup::encode_preview_png`,
 //! the function the viewer's own preview path calls, so remote and local bytes match).
 //!
+//! # Credits and admission
+//!
+//! `WELCOME` grants the connection batch credits, and each picture is delivered the moment it
+//! is done. A connection may have that many items outstanding (sent, not yet answered by
+//! `BATCH_ITEM_DONE` or `BATCH_ITEM_FAILED`) across any number of batches; a batch that does
+//! not fit is refused with `VALIDATION_FAILED` (`pleochroma_net::messages::admits_items`).
+//!
 //! # Threads
 //!
 //! TLS state cannot be shared, so one thread (the caller's) owns the stream, exactly as
-//! in `stream_emit`'s emitter. Two helpers do the work:
+//! in `stream_emit`'s emitter. The helpers do the work.
+//!
+//! The streaming pipeline (`stream_impl`), per connection:
 //!
 //! ```text
-//!   connection thread            tracer thread                 encoder thread
-//!   -----------------            -------------                 --------------
-//!   reads CANCEL / batches  -->  per batch: validate items,
-//!   writes every event           GPU items: ONE batch call,
-//!   (heartbeat every 2 s)        CPU-only / declined items:
-//!        ^                       one CPU trace each       --->  tone-map + PNG each
-//!        |                                                      (FIFO: BatchDone is last)
-//!        +------------------------------------------------------+
+//!   connection thread       prep thread               stream hub (process-wide)
+//!   -----------------       -----------               -------------------------
+//!   reads CANCEL / batches  per item: check, pose,    fair round-robin over every
+//!   writes every event  --> tray (LRU of 8), scene -> connection's items, ONE GpuStream
+//!   (heartbeat every 2 s)   PreparedPicture --------> collector thread: Done -> encoder,
+//!        ^                  CPU items --> CPU thread  Declined / lost -> CPU thread
+//!        |                                    |                |
+//!        |                                    v                v
+//!        +------------------------------ encoder thread: tone-map + PNG per item
 //! ```
 //!
-//! The tracer takes batches in arrival order and starts the next the moment the previous
-//! one has been handed to the encoder, so PNG encoding of batch N overlaps the tracing of
-//! batch N + 1 and the GPU queue never waits on the network or the encoder.
+//! Each item is sent on the moment it is prepared, so the GPU starts on item 1 while item 2
+//! is still being prepared, and each picture is encoded and written the moment it is done
+//! (`BATCH_ITEM_DONE` per item; `BATCH_DONE` is the last event of its batch). The session
+//! stays up after its last batch until the socket closes or [`IDLE_LINGER`] passes with
+//! nothing in flight.
 //!
 //! # Routing per item
 //!
-//! `render_core::scene_uses_gpu` decides: a GPU-eligible item goes into the batch's one
-//! `GpuBackend::try_accumulate_batch_cancellable` call (the backend keeps its queue fed
-//! across item boundaries, concave items with their tools); a fluorescent, UV-lit,
-//! over-limit-tools or unsupported-material scene, and any
-//! item the GPU declines, is traced on the CPU by the plain CPU path. The hybrid
-//! CPU+GPU split is deliberately NOT used: a preview is small, and splitting it costs more
-//! than it saves. Results leave the tracer in completion order: the GPU items in input
-//! order first, then the CPU items in input order.
+//! `render_core::scene_uses_gpu` decides: a GPU-eligible item goes to the GPU (the stream hub;
+//! concave items with their tools); a fluorescent, UV-lit, over-limit-tools or
+//! unsupported-material scene, and any item the GPU declines or loses, is traced on the CPU by
+//! the plain CPU path. The hybrid CPU+GPU split is deliberately NOT used: a preview is small,
+//! and splitting it costs more than it saves. CPU items run on their own thread and never hold
+//! up GPU items.
 //!
 //! # Failure policy
 //!
 //! One bad item never sinks its batch: an invalid scene, a size mismatch, an HDR
 //! environment (previews are studio-lit; the asset round trip is not offered here), a
 //! tracer panic or an encode failure becomes `BATCH_ITEM_FAILED` for that item. A batch
-//! the connection cannot take (a third in flight, a duplicate id, an empty or oversized
-//! item list) is refused with `VALIDATION_FAILED` and the connection stays usable.
+//! the connection cannot take (more than its credits, a duplicate id, an empty or oversized
+//! item list) is refused with `VALIDATION_FAILED`
+//! and the connection stays usable.
 
 use super::{
     NO_RENDER_CAPACITY_CODE,
@@ -54,6 +65,7 @@ use super::{
 };
 use crate::{
     assets, render_core,
+    serve::stream_hub::{self, BatchSetup},
     stream_emit::{
         HEARTBEAT_INTERVAL, RawPoll, TimeoutCache, TimeoutRead, TimeoutWrite,
         poll_raw_client_message,
@@ -64,8 +76,8 @@ use glam::Vec3;
 use pleochroma::renderer::gpu_backend::GpuBackend;
 use pleochroma_net::messages::{
     BatchDone, BatchItem, BatchItemDoneHeader, BatchItemFailed, BatchItemProgress,
-    BatchRenderRequest, ClientMessage, ErrorMsg, MAX_BATCH_ITEMS, MAX_BATCHES_IN_FLIGHT, NetError,
-    Progress, StreamEvent, error_codes,
+    BatchRenderRequest, ClientMessage, ErrorMsg, MAX_BATCH_ITEMS, NetError, Progress, StreamEvent,
+    admits_items, error_codes,
 };
 use std::{
     io::{Read, Write},
@@ -90,6 +102,13 @@ const SOCKET_POLL: Duration = Duration::from_millis(5);
 /// instead of hanging it (the same bound `stream_emit` applies to a streaming request).
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a streaming session stays up with nothing in flight, so that the next batch of a
+/// busy client finds its threads and its hub registration ready. The unit tests shorten it.
+#[cfg(not(test))]
+const IDLE_LINGER: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const IDLE_LINGER: Duration = Duration::from_millis(150);
+
 /// One event for the wire, with its raw payload frame where it has one.
 type Outgoing = (StreamEvent, Option<Vec<u8>>);
 
@@ -106,6 +125,9 @@ struct Unfinished {
     request_id: u32,
     cancel: Arc<AtomicBool>,
     items: usize,
+    /// Items whose picture or failure has been written to the wire; the credits they held are
+    /// free again.
+    answered: usize,
     started: Instant,
 }
 
@@ -150,6 +172,8 @@ struct TraceEnv {
     out: mpsc::Sender<Outgoing>,
     /// To the encoder (pictures, failures, batch ends).
     stage: mpsc::Sender<StageJob>,
+    /// The per-batch answer counter, which ends each batch after its last item.
+    tracker: Arc<Tracker>,
 }
 
 impl TraceEnv {
@@ -161,6 +185,7 @@ impl TraceEnv {
             item_id,
             reason,
         });
+        self.settle(request_id);
     }
 
     /// Reports that `item` is traced (its picture is being encoded).
@@ -185,17 +210,21 @@ impl TraceEnv {
             height: item.height,
             accum,
         }));
+        self.settle(request_id);
     }
 }
 
-/// Why a batch the connection cannot take is refused, or `Ok` when it fits. `in_flight`
-/// holds the `request_id` of every unfinished batch.
-fn check_admission(request: &BatchRenderRequest, in_flight: &[u32]) -> Result<(), String> {
-    if in_flight.len() >= MAX_BATCHES_IN_FLIGHT {
-        return Err(format!(
-            "at most {MAX_BATCHES_IN_FLIGHT} batches may be in flight on one connection"
-        ));
-    }
+/// Why a batch the connection cannot take is refused, or `Ok` when it fits.
+///
+/// `in_flight` holds the `request_id` of every unfinished batch and `outstanding` counts the
+/// items sent but not yet answered. `credits` is what the handshake granted
+/// (`Welcome::batch_credits`): the outstanding items the connection may have.
+fn check_admission(
+    request: &BatchRenderRequest,
+    in_flight: &[u32],
+    outstanding: u32,
+    credits: u16,
+) -> Result<(), String> {
     if in_flight.contains(&request.request_id) {
         return Err(format!(
             "a batch with request_id {} is already in flight",
@@ -216,6 +245,13 @@ fn check_admission(request: &BatchRenderRequest, in_flight: &[u32]) -> Result<()
     if ids.windows(2).any(|pair| pair[0] == pair[1]) {
         return Err("item_id values must be unique within a batch".to_owned());
     }
+    let items = u32::try_from(request.items.len()).unwrap_or(u32::MAX);
+    if !admits_items(outstanding, items, credits) {
+        return Err(format!(
+            "this connection has {credits} batch credits and {outstanding} items are \
+             outstanding; a batch of {items} items does not fit"
+        ));
+    }
     Ok(())
 }
 
@@ -235,9 +271,14 @@ fn check_item(item: &BatchItem) -> Result<(), String> {
     validate::validate_request(&item.scene, item.first_sample, item.samples)
 }
 
+#[path = "batch_stream.rs"]
+mod stream_impl;
 #[path = "batch_trace.rs"]
 mod trace_impl;
-use trace_impl::trace_batch;
+#[path = "batch_tray.rs"]
+mod tray_cache;
+use stream_impl::{Tracker, spawn_stream};
+use trace_impl::trace_cpu_item;
 
 /// The encoder thread's body: turns each [`StageJob`] into its wire event, in order.
 fn encode_stage(stage: &mpsc::Receiver<StageJob>, out: &mpsc::Sender<Outgoing>) {
@@ -326,7 +367,9 @@ struct Pipeline {
 }
 
 impl Pipeline {
-    fn start(ctx: &RequestContext<'_>) -> Self {
+    /// Starts the threads of the connection's pipeline: the prep, CPU and collector threads (see
+    /// `stream_impl`) and the encoder. `credits` is what the handshake granted.
+    fn start(ctx: &RequestContext<'_>, setup: &BatchSetup, credits: u16) -> Self {
         let (work_tx, work_rx) = mpsc::channel::<QueuedBatch>();
         let (stage_tx, stage_rx) = mpsc::channel::<StageJob>();
         let (out_tx, out_rx) = mpsc::channel::<Outgoing>();
@@ -338,19 +381,16 @@ impl Pipeline {
             threads: ctx.threads,
             traced_total: Arc::clone(&traced_total),
             out: out_tx.clone(),
+            tracker: Arc::new(Tracker::new(stage_tx.clone())),
             stage: stage_tx,
         };
-        let tracer = thread::spawn(move || {
-            for batch in work_rx {
-                trace_batch(&env, &batch);
-            }
-        });
-        let encoder = thread::spawn(move || encode_stage(&stage_rx, &out_tx));
+        let mut threads = spawn_stream(env, work_rx, setup, credits);
+        threads.push(thread::spawn(move || encode_stage(&stage_rx, &out_tx)));
         Self {
             work: Some(work_tx),
             outgoing: out_rx,
             traced_total,
-            threads: vec![tracer, encoder],
+            threads,
         }
     }
 
@@ -368,15 +408,35 @@ impl Pipeline {
 }
 
 /// One serving session: the batches in flight on this connection, from the first request
-/// until none is unfinished.
+/// until the socket closes or the connection has been idle for [`IDLE_LINGER`].
 struct Session {
     pipeline: Pipeline,
     unfinished: Vec<Unfinished>,
     timeouts: TimeoutCache,
     last_write: Instant,
+    /// The credits the connection admits batches against.
+    credits: u16,
+    /// When the last unfinished batch was written, while none is unfinished.
+    idle_since: Option<Instant>,
 }
 
 impl Session {
+    /// The items sent and not yet answered, across every unfinished batch.
+    fn outstanding(&self) -> u32 {
+        let items: usize = self
+            .unfinished
+            .iter()
+            .map(|batch| batch.items.saturating_sub(batch.answered))
+            .sum();
+        u32::try_from(items).unwrap_or(u32::MAX)
+    }
+
+    /// Whether the session is still within its idle linger, with nothing unfinished.
+    fn within_linger(&self) -> bool {
+        self.idle_since
+            .is_some_and(|since| since.elapsed() < IDLE_LINGER)
+    }
+
     /// Validates `request`; on success queues it for the tracer, on failure answers
     /// `VALIDATION_FAILED` and carries on.
     fn admit<S: Write>(
@@ -385,7 +445,9 @@ impl Session {
         request: BatchRenderRequest,
     ) -> Result<(), NetError> {
         let in_flight: Vec<u32> = self.unfinished.iter().map(|b| b.request_id).collect();
-        if let Err(message) = check_admission(&request, &in_flight) {
+        if let Err(message) =
+            check_admission(&request, &in_flight, self.outstanding(), self.credits)
+        {
             tracing::info!(request_id = request.request_id, %message, "refusing a batch");
             return write_error(stream, VALIDATION_FAILED_CODE, message, request.request_id);
         }
@@ -405,8 +467,10 @@ impl Session {
             request_id: request.request_id,
             cancel: Arc::clone(&cancel),
             items: request.items.len(),
+            answered: 0,
             started: Instant::now(),
         });
+        self.idle_since = None;
         let queued = QueuedBatch { request, cancel };
         if let Some(work) = &self.pipeline.work {
             let _ = work.send(queued);
@@ -422,22 +486,45 @@ impl Session {
     ) -> Result<(), NetError> {
         pleochroma_net::messages::write_stream_event(stream, &event, payload.as_deref())?;
         self.last_write = Instant::now();
-        if let StreamEvent::BatchDone(done) = &event
-            && let Some(position) = self
-                .unfinished
-                .iter()
-                .position(|batch| batch.request_id == done.request_id)
-        {
-            let batch = self.unfinished.remove(position);
-            tracing::info!(
-                request_id = batch.request_id,
-                items = batch.items,
-                cancelled = done.cancelled,
-                elapsed = ?batch.started.elapsed(),
-                "worker: served a preview batch"
-            );
+        match &event {
+            // An answered item gives its credit back.
+            StreamEvent::BatchItemDone(BatchItemDoneHeader { request_id, .. })
+            | StreamEvent::BatchItemFailed(BatchItemFailed { request_id, .. }) => {
+                if let Some(batch) = self
+                    .unfinished
+                    .iter_mut()
+                    .find(|batch| batch.request_id == *request_id)
+                {
+                    batch.answered += 1;
+                }
+            }
+            StreamEvent::BatchDone(done) => self.finish_batch(*done),
+            _ => {}
         }
         Ok(())
+    }
+
+    /// Forgets a batch whose `BATCH_DONE` was just written; its unanswered items (a cancelled
+    /// batch) return their credits with it.
+    fn finish_batch(&mut self, done: BatchDone) {
+        let Some(position) = self
+            .unfinished
+            .iter()
+            .position(|batch| batch.request_id == done.request_id)
+        else {
+            return;
+        };
+        let batch = self.unfinished.remove(position);
+        if self.unfinished.is_empty() {
+            self.idle_since = Some(Instant::now());
+        }
+        tracing::info!(
+            request_id = batch.request_id,
+            items = batch.items,
+            cancelled = done.cancelled,
+            elapsed = ?batch.started.elapsed(),
+            "worker: served a preview batch"
+        );
     }
 
     /// A bare `PROGRESS` when nothing else went out for [`HEARTBEAT_INTERVAL`], so the
@@ -544,7 +631,7 @@ impl Session {
     }
 
     /// The session loop: write what the helpers produce, heartbeat, look at the socket,
-    /// until no batch is unfinished.
+    /// until no batch is unfinished and the idle linger has run out.
     fn run<S: Read + Write + TimeoutRead>(
         &mut self,
         stream: &mut S,
@@ -552,7 +639,7 @@ impl Session {
     ) -> Result<(), NetError> {
         self.admit(stream, first)?;
         loop {
-            if self.unfinished.is_empty() {
+            if self.unfinished.is_empty() && !self.within_linger() {
                 return Ok(());
             }
             match self.pipeline.outgoing.recv_timeout(EVENT_WAIT) {
@@ -565,7 +652,7 @@ impl Session {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return self.helpers_lost(stream),
             }
-            if self.unfinished.is_empty() {
+            if self.unfinished.is_empty() && !self.within_linger() {
                 return Ok(());
             }
             self.heartbeat(stream)?;
@@ -650,11 +737,16 @@ pub(super) fn serve_batches<S: Read + Write + TimeoutRead + TimeoutWrite>(
     }
 
     let _ = stream.set_write_timeout(Some(WRITE_TIMEOUT));
+    let default_setup = BatchSetup::default();
+    let setup = ctx.batch.unwrap_or(&default_setup);
+    let credits = stream_hub::session_credits(setup, ctx.granted_credits);
     let mut session = Session {
-        pipeline: Pipeline::start(ctx),
+        pipeline: Pipeline::start(ctx, setup, credits),
         unfinished: Vec::new(),
         timeouts: TimeoutCache::new(),
         last_write: Instant::now(),
+        credits,
+        idle_since: None,
     };
     let result = session.run(stream, first);
     // However it ended, nothing still running is wanted any more.

@@ -278,17 +278,46 @@ mod tests {
         }
     }
 
+    /// The size of `PcbParams` and the offset of each member it shares with the host struct: a
+    /// reordered field would keep the size and still feed the shader the wrong words.
     #[test]
-    fn the_pass_parameters_have_the_size_the_host_struct_has() {
+    fn the_pass_parameters_have_the_size_and_member_offsets_the_host_struct_has() {
+        use std::mem::offset_of;
+
+        use crate::renderer::gpu::frame::GpuPhaseBParams;
+
         let (module, _) = validated();
-        let span = module
+        let (members, span) = module
             .types
             .iter()
             .find_map(|(_, ty)| match (&ty.name, &ty.inner) {
-                (Some(name), TypeInner::Struct { span, .. }) if name == "PcbParams" => Some(*span),
+                (Some(name), TypeInner::Struct { members, span }) if name == "PcbParams" => {
+                    Some((members.clone(), *span))
+                }
                 _ => None,
-            });
-        assert_eq!(span, Some(32));
+            })
+            .expect("PcbParams is declared in phase_b.wgsl");
+        assert_eq!(span, 32);
+        let host: [(&str, usize); 6] = [
+            ("tile", offset_of!(GpuPhaseBParams, tile)),
+            ("tiles_x", offset_of!(GpuPhaseBParams, tiles_x)),
+            ("width", offset_of!(GpuPhaseBParams, width)),
+            ("first_tile", offset_of!(GpuPhaseBParams, first_tile)),
+            ("fire_enabled", offset_of!(GpuPhaseBParams, fire_enabled)),
+            (
+                "fired_capacity",
+                offset_of!(GpuPhaseBParams, fired_capacity),
+            ),
+        ];
+        for (index, (name, offset)) in host.into_iter().enumerate() {
+            let member = &members[index];
+            assert_eq!(member.name.as_deref(), Some(name), "member {index}");
+            assert_eq!(
+                usize::try_from(member.offset).expect("an offset fits usize"),
+                offset,
+                "{name}"
+            );
+        }
     }
 
     #[test]

@@ -92,8 +92,16 @@ pub use rig::aset_zone_amplitudes;
 pub(crate) use rig::horizon_blend;
 pub(crate) use rig::{
     sample_environment_channel, sample_environment_channel_at, sample_environment_channels,
-    sample_environment_channels_at,
 };
+// The one-shot lookup is the tests' reference: production goes through
+// `sample_environment_channels_at_with_bases`.
+#[cfg(test)]
+pub(crate) use rig::sample_environment_channels_at;
+// `sample_environment_channels_with_bases` has no production caller: only the `_at` variant is
+// used (by the transport); the other is called by `_at_with_bases` and the tests.
+pub(crate) use rig::sample_environment_channels_at_with_bases;
+#[cfg(test)]
+pub(crate) use rig::sample_environment_channels_with_bases;
 // The sun disc's constants, for the beam tracer's exact disc integration (beam guide §11.4);
 // the beam tracer is its only user, so the re-export exists only with the `beam` feature.
 #[cfg(feature = "beam")]

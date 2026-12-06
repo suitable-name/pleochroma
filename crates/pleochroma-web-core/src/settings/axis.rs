@@ -20,15 +20,35 @@ pub fn render_material_is_biaxial(
     design: Option<&Design>,
     custom_materials: &[GemMaterial],
 ) -> bool {
-    let Ok(material) = render_material(settings, design, custom_materials) else {
-        return false;
-    };
+    render_gem(settings, design, custom_materials)
+        .is_some_and(|gem| gem.biaxial_delta_beta_alpha.is_some())
+}
+
+/// The Render panel's line for a biaxial material ([`pleochroma_cut_core::biaxial_axes_text`]:
+/// which direction each axis sets, and 2V); empty for any other material.
+#[must_use]
+pub fn render_material_biaxial_text(
+    settings: &RenderSettings,
+    design: Option<&Design>,
+    custom_materials: &[GemMaterial],
+) -> String {
+    render_gem(settings, design, custom_materials)
+        .and_then(|gem| pleochroma_cut_core::biaxial_axes_text(&gem))
+        .unwrap_or_default()
+}
+
+/// The gem a render traces: a custom material of that name first, else the built-in one.
+fn render_gem(
+    settings: &RenderSettings,
+    design: Option<&Design>,
+    custom_materials: &[GemMaterial],
+) -> Option<GemMaterial> {
+    let material = render_material(settings, design, custom_materials).ok()?;
     custom_materials
         .iter()
         .find(|custom| custom.name.eq_ignore_ascii_case(&material.name))
         .cloned()
         .or_else(|| GemMaterial::by_name(&material.name))
-        .is_some_and(|gem| gem.biaxial_delta_beta_alpha.is_some())
 }
 
 /// The `(Crystal Axis, Second Axis)` override pair of a render: the axis when `on`, else none;

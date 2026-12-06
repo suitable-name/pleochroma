@@ -110,7 +110,7 @@ pub struct ColorVariant {
 ///   `width / 7`.
 /// * [`AbsorptionUnit::PerMm`]: the face-up path in millimetres, `MODEL_UNIT_FACE_UP_PATH` model
 ///   units of a `REFERENCE_MODEL_WIDTH`-wide stone, i.e. `2.83 x width / 2.0` (9.905 mm at
-///   7 mm).
+///   7 mm; 9.904999733 in f64, since `MODEL_UNIT_FACE_UP_PATH` is the f32 2.83).
 ///
 /// A variant's `reference_path_mm` is the stone width its numbers are calibrated for, not this
 /// path: pass it here as `stone_width_mm`.

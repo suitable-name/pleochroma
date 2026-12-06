@@ -2,7 +2,8 @@
 //!
 //! Files are picked with `rfd` dialogs on a background thread (so the UI never
 //! blocks), saved with `std::fs`, and "shared" or "printed" by writing the file to
-//! `<cache>/share/` and logging its path -- a desktop has no share sheet. An e-mail with an
+//! `<cache>/share/` and logging its path -- a desktop has no share sheet. The kept copy of
+//! an exported picture goes to `<files>/Pictures/`, under a name of its own. An e-mail with an
 //! attachment does the same and also logs its recipient, subject and body. The
 //! clipboard, keep-screen-on and open-URL services are log lines. Thermal headroom is
 //! not reported, and the incoming handler is stored but never called. There is no
@@ -124,6 +125,19 @@ impl Platform for DesktopPlatform {
         Ok(())
     }
 
+    fn keep_picture_copy(&self, file: &OutgoingFile) -> Result<String, PlatformError> {
+        let dir = self.dirs.files.join("Pictures");
+        fs::create_dir_all(&dir).map_err(|error| {
+            PlatformError::new(format!("Could not create the pictures folder: {error}"))
+        })?;
+        let path = free_path(&dir, &safe_file_name(&file.suggested_name, "picture.png"));
+        fs::write(&path, &file.bytes).map_err(|error| {
+            PlatformError::new(format!("Could not write {}: {error}", path.display()))
+        })?;
+        tracing::info!(path = %path.display(), "picture copy: kept here");
+        Ok(dir.display().to_string())
+    }
+
     fn print_html(&self, title: &str, html: &str) -> Result<(), PlatformError> {
         let path = self.write_to_share(&format!("{title}.html"), html.as_bytes())?;
         tracing::info!(
@@ -227,6 +241,30 @@ fn safe_file_name(name: &str, fallback: &str) -> String {
     } else {
         trimmed.to_owned()
     }
+}
+
+/// `dir/name`, or `dir/<stem> (2).<ext>`, `(3)` and so on when that file exists already, so
+/// a kept copy never replaces an earlier one.
+fn free_path(dir: &Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let as_path = Path::new(name);
+    let stem = as_path.file_stem().map_or_else(
+        || name.to_owned(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    let extension = as_path
+        .extension()
+        .map(|extension| extension.to_string_lossy().into_owned());
+    (2_u32..=9_999)
+        .map(|n| match &extension {
+            Some(extension) => dir.join(format!("{stem} ({n}).{extension}")),
+            None => dir.join(format!("{stem} ({n})")),
+        })
+        .find(|path| !path.exists())
+        .unwrap_or(first)
 }
 
 /// Runs the dialog for `request` and reads what the user picked.
@@ -410,6 +448,41 @@ mod tests {
             vec![1, 2, 3]
         );
         assert_eq!(platform.device_facts().fingerprint, "desktop-preview");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_kept_picture_copy_never_replaces_an_earlier_one() {
+        let root = pleochroma_mobile_core::platform_mock::unique_temp_dir("desktop-pictures");
+        let platform = DesktopPlatform::new(AppDirs {
+            files: root.join("files"),
+            cache: root.join("cache"),
+        });
+        let picture = |byte| OutgoingFile {
+            suggested_name: "Barion.png".to_owned(),
+            mime: "image/png".to_owned(),
+            bytes: vec![byte],
+        };
+        let pictures = root.join("files").join("Pictures");
+        assert_eq!(
+            platform.keep_picture_copy(&picture(1)).as_deref(),
+            Ok(pictures.display().to_string().as_str())
+        );
+        platform
+            .keep_picture_copy(&picture(2))
+            .expect("second copy");
+        assert_eq!(
+            fs::read(pictures.join("Barion.png")).expect("first"),
+            vec![1]
+        );
+        assert_eq!(
+            fs::read(pictures.join("Barion (2).png")).expect("second"),
+            vec![2]
+        );
+        assert!(
+            !root.join("cache").join("share").exists(),
+            "a kept copy is not a share"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -7,6 +7,15 @@ use crate::{
     types::{AscRow, DesignResult, TierResult, thread_count},
 };
 
+/// Solves one design; a panic becomes a parse failure (the default result) and `true`, so it does
+/// not cost every other design's result.
+fn solve_guarded(solve_fn: fn(&AscRow) -> DesignResult, row: &AscRow) -> (DesignResult, bool) {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| solve_fn(row))).map_or_else(
+        |_| (DesignResult::default(), true),
+        |result| (result, false),
+    )
+}
+
 /// Runs `solve_fn` across every design in `rows` on [`thread_count`] scoped worker threads and
 /// prints the aggregate report under the given header.
 ///
@@ -29,14 +38,17 @@ pub fn run_and_report(
     let mut slots: Vec<Option<DesignResult>> = Vec::with_capacity(total);
     slots.resize_with(total, || None);
     let threads = thread_count();
+    let mut panics = 0_usize;
+    let mut first_panic: Option<usize> = None;
     std::thread::scope(|s| {
         let handles: Vec<_> = (0..threads)
             .map(|w| {
                 s.spawn(move || {
-                    let mut mine: Vec<(usize, DesignResult)> = Vec::new();
+                    let mut mine: Vec<(usize, DesignResult, bool)> = Vec::new();
                     let mut idx = w;
                     while idx < total {
-                        mine.push((idx, solve_fn(&rows[idx])));
+                        let (result, panicked) = solve_guarded(solve_fn, &rows[idx]);
+                        mine.push((idx, result, panicked));
                         idx += threads;
                     }
                     mine
@@ -44,11 +56,21 @@ pub fn run_and_report(
             })
             .collect();
         for h in handles {
-            for (idx, result) in h.join().expect("solver worker thread panicked") {
+            for (idx, result, panicked) in h.join().expect("solver worker thread panicked") {
+                if panicked {
+                    panics += 1;
+                    first_panic = Some(first_panic.map_or(idx, |first: usize| first.min(idx)));
+                }
                 slots[idx] = Some(result);
             }
         }
     });
+    if let Some(idx) = first_panic {
+        println!(
+            "{panics} designs panicked (counted as parse failures), first detail_id {}",
+            rows[idx].detail_id
+        );
+    }
     let design_results: Vec<DesignResult> = slots
         .into_iter()
         .map(|slot| slot.expect("every design slot filled"))

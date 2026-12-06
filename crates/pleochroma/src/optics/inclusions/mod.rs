@@ -239,6 +239,16 @@ impl TryFrom<InclusionSetRaw> for InclusionSet {
         }
         let mut families = [ResolvedFamily::EMPTY; MAX_FAMILIES];
         families[..len].copy_from_slice(&raw.families[..len]);
+        // `is_sanitised` accepts a direction within 1e-3 of unit length in `length_squared`;
+        // renormalise one that is off by more than rounding, so a stored set and a
+        // constructor-built set agree. A stored exact-unit direction keeps its bits.
+        for family in &mut families[..len] {
+            if family.kind != FamilyKind::RandomNeedle
+                && (family.dir.length_squared() - 1.0).abs() > 1e-6
+            {
+                family.dir = family.dir.normalize();
+            }
+        }
         Ok(Self {
             families,
             len: raw.len,

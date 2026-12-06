@@ -12,11 +12,11 @@ use pleochroma::{
     optics::{
         birefringence::{AbsorptionTensor3, BirefringenceParams},
         materials::GemMaterial,
-        raytracer::{
-            LightingPreset, Ray, cie_1931_cmf, hash_u32, spectral_absorption, trace_spectral_ray,
-        },
+        raytracer::{LightingPreset, Ray, cie_1931_cmf, spectral_absorption},
     },
 };
+
+use crate::fixtures::fixed_ray_mean_xyz;
 
 /// Average CIE Y of `material` through a fixed ray under `lighting_preset`, over `samples`
 /// spectral samples. Used where the signal is overall brightness (how much a `c_axis` choice
@@ -29,22 +29,7 @@ fn average_luminance(
     samples: u32,
     seed_salt: u32,
 ) -> f32 {
-    let mut y_sum = 0.0f32;
-    for i in 0..samples {
-        let seed = hash_u32(seed_salt ^ hash_u32(i ^ 0x9E37_79B9));
-        let xyz = trace_spectral_ray(
-            ray,
-            planes,
-            material,
-            12,
-            lighting_preset.studio(1.0, 0.85, 0.95),
-            seed,
-            (hash_u32(seed) as f32) / 4_294_967_295.0,
-            None,
-        );
-        y_sum += xyz.y;
-    }
-    y_sum / samples as f32
+    fixed_ray_mean_xyz(material, planes, ray, lighting_preset, samples, seed_salt).y
 }
 
 /// Tourmaline's `c_axis` is `Vec3::X` (in the table plane), unlike the `Vec3::Y` default (see

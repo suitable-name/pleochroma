@@ -128,9 +128,10 @@ impl<'a> SolveContext<'a> {
             .iter()
             .map(|t| matches!(t.constraint, MeetConstraint::ScaleReference(_)))
             .collect();
-        // A plain `.fold(0.0, f64::max)` would drop a NaN anchor, since `max` returns
-        // the other argument. Propagate the NaN so it stays visible in `scale_prior`.
-        // Callers already reject non-finite input (`first_non_finite_tier`).
+        // A plain `.fold(0.0, f64::max)` would drop a NaN anchor. Propagating it makes
+        // `scale_prior > 1e-9` false below, so a NaN falls back to
+        // `DEFAULT_PLAUSIBLE_SCALE`. Unreachable: callers reject non-finite input
+        // (`first_non_finite_tier`).
         let scale_prior = tiers
             .iter()
             .filter_map(|t| match &t.constraint {

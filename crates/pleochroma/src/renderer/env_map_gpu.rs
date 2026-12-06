@@ -166,6 +166,27 @@ fn flatten_distribution(
     (func_buf, cdf_buf, dims_buf)
 }
 
+/// Byte counts of the texel, `dist_func` and `dist_cdf` storage buffers of a `width x height` map.
+///
+/// The counts are `16wh`, `4(wh + h + TABLE_LEN)` and `4(h(w + 1) + h + 1)`, saturating at `u64::MAX`.
+#[must_use]
+pub(crate) const fn hdr_env_storage_bytes(width: u64, height: u64) -> [u64; 3] {
+    let texels = width.saturating_mul(height);
+    let texel_bytes = texels.saturating_mul(16);
+    let func_entries = texels
+        .saturating_add(height)
+        .saturating_add(crate::optics::raytracer::surface::compensation::TABLE_LEN as u64);
+    let cdf_entries = height
+        .saturating_mul(width.saturating_add(1))
+        .saturating_add(height)
+        .saturating_add(1);
+    [
+        texel_bytes,
+        func_entries.saturating_mul(4),
+        cdf_entries.saturating_mul(4),
+    ]
+}
+
 impl HdrEnvGpuData {
     /// Uploads `map`'s texels (row-major RGB, see [`EnvironmentMap::pixels`]) as a
     /// `vec4<f32>`-padded storage buffer (alpha channel `0.0`, unread by
@@ -227,9 +248,11 @@ impl HdrEnvGpuData {
     pub(crate) fn fits_storage_binding(device: &wgpu::Device, map: &EnvironmentMap) -> bool {
         let width = u64::try_from(map.width()).unwrap_or(u64::MAX);
         let height = u64::try_from(map.height()).unwrap_or(u64::MAX);
-        let texel_bytes = width.saturating_mul(height).saturating_mul(16);
         let max_binding_bytes = device.limits().max_storage_buffer_binding_size;
+        let [texel_bytes, func_bytes, cdf_bytes] = hdr_env_storage_bytes(width, height);
         texel_bytes <= max_binding_bytes
+            && func_bytes <= max_binding_bytes
+            && cdf_bytes <= max_binding_bytes
     }
 
     /// A single black (`0,0,0,0`) texel at `1x1` -- the always-valid placeholder bound
@@ -274,5 +297,38 @@ impl HdrEnvGpuData {
             dist_cdf,
             dist_dims,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hdr_env_storage_bytes;
+
+    /// The WebGPU baseline `max_storage_buffer_binding_size`.
+    const BASELINE_BINDING_BYTES: u64 = 128 * 1024 * 1024;
+
+    #[test]
+    fn the_distribution_buffers_never_exceed_the_texel_buffer_or_the_baseline() {
+        for (width, height) in [(1_u64, 1_u64), (2, 1), (64, 32), (8192, 4096)] {
+            let [texels, func, cdf] = hdr_env_storage_bytes(width, height);
+            assert_eq!(texels, 16 * width * height);
+            let bound = texels.max(BASELINE_BINDING_BYTES);
+            assert!(func <= bound, "func {func} > {bound} at {width}x{height}");
+            assert!(cdf <= bound, "cdf {cdf} > {bound} at {width}x{height}");
+        }
+    }
+
+    #[test]
+    fn the_byte_counts_match_the_documented_formulas() {
+        let table = crate::optics::raytracer::surface::compensation::TABLE_LEN as u64;
+        let [_, func, cdf] = hdr_env_storage_bytes(64, 32);
+        assert_eq!(func, 4 * (64 * 32 + 32 + table));
+        assert_eq!(cdf, 4 * (32 * 65 + 32 + 1));
+    }
+
+    #[test]
+    fn an_absurd_map_size_saturates_instead_of_wrapping() {
+        let [texels, func, cdf] = hdr_env_storage_bytes(u64::MAX, u64::MAX);
+        assert_eq!([texels, func, cdf], [u64::MAX; 3]);
     }
 }

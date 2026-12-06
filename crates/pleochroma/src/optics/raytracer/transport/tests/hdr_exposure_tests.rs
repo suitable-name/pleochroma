@@ -113,6 +113,34 @@ fn an_hdr_scene_at_exposure_two_returns_twice_the_radiance() {
     }
 }
 
+/// Exposure zero darkens an HDR scene completely, on every path the exposure test covers
+/// (`EnvironmentSource::hdr_at` applies no clamp, so the scale reaches every lookup).
+#[test]
+fn an_hdr_scene_at_exposure_zero_is_black() {
+    let polished: [FacetFinish; 0] = [];
+    let frosted = vec![FacetFinish::Frosted; StandardGemCuts::standard_round_brilliant().len()];
+    let diamond = GemMaterial::diamond();
+    let hazy = GemMaterial::new_custom("haze probe", 1.6, 0.0, 0.0, [0.0, 0.0, 0.0])
+        .with_scattering(1.0, 0.2);
+    for (label, material, finishes) in [
+        ("polished diamond", &diamond, &polished[..]),
+        ("scattering stone (HG NEE)", &hazy, &polished[..]),
+        ("frosted diamond (frosted NEE)", &diamond, &frosted[..]),
+    ] {
+        let lit = samples(material, finishes, 1.0)
+            .iter()
+            .filter(|s| s.max_element() > 0.0)
+            .count();
+        assert!(
+            lit > (SAMPLES / 4) as usize,
+            "{label}: only {lit} lit samples at exposure 1"
+        );
+        for (i, s) in samples(material, finishes, 0.0).iter().enumerate() {
+            assert_eq!(*s, Vec3::ZERO, "{label}: sample {i} is lit at exposure 0");
+        }
+    }
+}
+
 /// `hdr(map)` and `hdr_at(map, 1.0)` are the same source, so the default traces bit for bit
 /// like an explicit exposure of one.
 #[test]

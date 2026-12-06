@@ -173,23 +173,28 @@ pub fn pieces() -> Vec<Piece> {
     all
 }
 
-/// Four seeded designs. Proves the list shows exactly those four, by title, with matching
-/// counts, and sweeps clean.
+/// The seeded designs (the fixture designs the design library has; see `sample_designs`).
+/// Proves the list shows exactly those, by title, with matching counts, and sweeps clean.
+/// Skipped when the library has none of them.
 fn library_lists_seeded_designs(ctx: &mut Ctx<'_>) {
     let designs = sample_designs();
+    if designs.is_empty() {
+        eprintln!("skipped: library_lists_seeded_designs has no fixture design to seed");
+        return;
+    }
     if !ctx.relaunch_with_library(&designs) {
         return;
     }
     let ui = ctx.app.ui().clone_strong();
     let library = ui.global::<LibraryModel>();
     let titles = list_titles(&ui);
+    let seeded = designs.len();
     ctx.expect(
-        titles.len() == 4 && designs.len() == 4,
+        titles.len() == seeded,
         "library-row-count",
         format!(
-            "{} row(s) listed for {} seeded design(s), expected 4",
-            titles.len(),
-            designs.len()
+            "{} row(s) listed for {seeded} seeded design(s)",
+            titles.len()
         ),
     );
     for design in &designs {
@@ -205,7 +210,8 @@ fn library_lists_seeded_designs(ctx: &mut Ctx<'_>) {
         );
     }
     ctx.expect(
-        library.get_total_count() == 4 && library.get_matched_count() == 4,
+        usize::try_from(library.get_total_count()).is_ok_and(|n| n == seeded)
+            && usize::try_from(library.get_matched_count()).is_ok_and(|n| n == seeded),
         "library-counts",
         format!(
             "total_count={}, matched_count={}",

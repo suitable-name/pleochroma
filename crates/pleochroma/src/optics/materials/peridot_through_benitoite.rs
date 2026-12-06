@@ -50,7 +50,7 @@ impl GemMaterial {
             // Peridot (Forsterite-rich olivine, (Mg,Fe)2SiO4): n_beta(D) = 1.669 (the
             // base curve IS n_beta by the biaxial convention; alpha 1.654 and gamma
             // 1.690 follow from the spreads below); B-G 0.020 -> Delta n(F-C) =
-            // 0.01158, B = 0.006062, A = 1.669 - B/0.5893^2 = 1.651549.
+            // 0.01158, B = 0.006062, A = 1.669 - B/0.5893^2 = 1.651544.
             // Abbe V_d~56.49. No primary Sellmeier fit available; LOWER CONFIDENCE
             // Cauchy fallback, same convention as the garnet entries.
             Self {
@@ -58,7 +58,7 @@ impl GemMaterial {
                 crystal_system: CrystalSystem::Orthorhombic,
                 optical_character: OpticalCharacter::BiaxialPositive,
                 dispersion: DispersionModel::Cauchy {
-                    a: 1.651_549,
+                    a: 1.651_544,
                     b: 0.006_062,
                     c: 0.0,
                 },
@@ -197,9 +197,9 @@ impl GemMaterial {
             // Fraunhofer B-G dispersion 0.039 (o-ray) and 0.046 (e-ray) (the latter two
             // are Payne's 1939 figures). With the B-G factor 3.268 and the F-C factor
             // 1.9097 (both computed for this wavelength pair):
-            //   o-ray: B = 0.039/3.268 = 0.011934, A = 1.757 - B/0.5893^2 = 1.722634
+            //   o-ray: B = 0.039/3.268 = 0.011934, A = 1.757 - B/0.5893^2 = 1.722635
             //          (Delta n(F-C) = 0.02279, Abbe V_d = 33.2)
-            //   e-ray: B = 0.046/3.268 = 0.014076, A = 1.804 - B/0.5893^2 = 1.763466
+            //   e-ray: B = 0.046/3.268 = 0.014076, A = 1.804 - B/0.5893^2 = 1.763467
             //          (Delta n(F-C) = 0.02688, Abbe V_d = 29.9)
             // so n_e - n_o at D is 0.047, the stored birefringence_delta. SECONDARY
             // confidence (a gemological table, no primary Sellmeier fit).
@@ -208,7 +208,7 @@ impl GemMaterial {
                 crystal_system: CrystalSystem::Hexagonal,
                 optical_character: OpticalCharacter::UniaxialPositive,
                 dispersion: DispersionModel::Cauchy {
-                    a: 1.722_634,
+                    a: 1.722_635,
                     b: 0.011_934,
                     c: 0.0,
                 },
@@ -265,7 +265,7 @@ impl GemMaterial {
                 inclusions: None,
                 // e-ray (n_epsilon): the Cauchy fit described in the comment above.
                 uniaxial_extraordinary_dispersion: Some(DispersionModel::Cauchy {
-                    a: 1.763_466,
+                    a: 1.763_467,
                     b: 0.014_076,
                     c: 0.0,
                 }),

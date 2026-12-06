@@ -71,9 +71,10 @@ fn is_hg_phase_near_degenerate(case: &HgPhaseCase) -> bool {
 }
 
 /// Merges the near-degenerate accumulator's [`UlpCheckResult`] into the ordinary one, so
-/// [`run_hg_phase`] still reports one result. `primary` supplies the label, budget and floor.
+/// [`run_hg_phase`] still reports one result. `primary` supplies the label.
 /// Counts are summed. The worst case comes from the group that failed its own budget if only
-/// one did, else from the group with the larger `max_ulp`.
+/// one did, else from the group with the larger `max_ulp`. Budget and floor follow the winning
+/// group, so `budget`, `max_ulp` and `argmax` can be read together.
 fn merge_hg_phase_results(
     mut primary: UlpCheckResult<HgPhaseCase>,
     secondary: UlpCheckResult<HgPhaseCase>,
@@ -93,6 +94,8 @@ fn merge_hg_phase_results(
     if secondary_wins {
         primary.max_ulp = secondary.max_ulp;
         primary.argmax = secondary.argmax;
+        primary.budget = secondary.budget;
+        primary.abs_floor = secondary.abs_floor;
     }
     primary
         .over_budget_samples
@@ -580,4 +583,22 @@ pub fn run_scatter_or_extinguish(
         }
     }
     acc.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scatter_bank_has_both_outcomes() {
+        // Anti-vacuous guard: the bank must hold scattered and unscattered cases, so a GPU
+        // that always answers one branch cannot pass.
+        let cases = build_scatter_cases();
+        let scattered = cases
+            .iter()
+            .filter(|case| cpu_scatter_or_extinguish(case).0)
+            .count();
+        assert!(scattered > 0, "no case scatters");
+        assert!(scattered < cases.len(), "every case scatters");
+    }
 }

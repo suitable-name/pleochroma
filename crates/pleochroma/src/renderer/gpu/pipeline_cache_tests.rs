@@ -1,4 +1,4 @@
-use super::{needs_write, shard_key, write_atomic, write_if_changed};
+use super::{needs_write, read_blob, shard_key, write_atomic, write_if_changed};
 use std::{
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
@@ -33,6 +33,31 @@ fn shard_identity_includes_shader_entry_and_exact_overrides() {
         shard_key("s", "m", &[("A", 0.0)]),
         shard_key("s", "m", &[("A", -0.0)])
     );
+}
+
+#[test]
+fn a_shard_key_has_a_known_answer() {
+    assert_eq!(
+        shard_key("shader", "main", &[("A", 1.0)]),
+        "9e57ab5453827b9da47b12b1dee96c56",
+        "changing this invalidates every stored cache: bump the `wgpu30-v2` folder / version \
+         prefix on purpose"
+    );
+}
+
+#[test]
+fn a_blob_is_read_within_its_bounds_only() {
+    let dir = scratch_dir();
+    let path = dir.join("blob.bin");
+    std::fs::write(&path, b"").unwrap();
+    assert!(read_blob(&path, 8).is_err(), "an empty file is a miss");
+    std::fs::write(&path, [7u8; 8]).unwrap();
+    assert_eq!(read_blob(&path, 8).unwrap(), vec![7u8; 8]);
+    std::fs::write(&path, [7u8; 9]).unwrap();
+    assert!(read_blob(&path, 8).is_err(), "an oversized file is a miss");
+    assert!(read_blob(&dir.join("missing.bin"), 8).is_err());
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
 
 #[test]

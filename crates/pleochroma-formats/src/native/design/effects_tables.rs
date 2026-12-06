@@ -5,6 +5,9 @@
 //! them to and from its own types, since only it can see both sides. Each table is written only
 //! when its feature is on, so a design without the feature keeps its bytes. Every key has a serde
 //! default and unknown keys are kept, so a table from an older or newer revision still loads.
+//!
+//! Ranges and finiteness are not enforced here; `pleochroma-cut-core` brings values into range
+//! on load and writes an unread table back as read.
 
 /// The default density of an inclusion preset (the catalogue strengths apply unchanged).
 const DEFAULT_DENSITY: f64 = 0.35;

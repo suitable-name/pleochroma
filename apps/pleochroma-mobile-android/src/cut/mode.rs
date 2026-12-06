@@ -263,6 +263,11 @@ fn write_view(window: &AppWindow, state: &AppState) {
             .as_ref()
             .map_or_else(Default::default, |p| p.axis.as_str().into()),
     );
+    cut.set_mode_axis_optic(
+        picture
+            .as_ref()
+            .map_or_else(Default::default, |p| p.optic.as_str().into()),
+    );
     cut.set_mode_axis_description(
         picture
             .as_ref()

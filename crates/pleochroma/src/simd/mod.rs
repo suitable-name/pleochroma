@@ -61,18 +61,26 @@ static LEVEL: OnceLock<SimdLevel> = OnceLock::new();
 /// kernels on an AVX-capable machine, and so a level can be A/B-timed in place.
 pub fn simd_level() -> SimdLevel {
     *LEVEL.get_or_init(|| {
-        let detected = detect_level();
-        let cap = match std::env::var("PLEOCHROMA_SIMD").as_deref() {
-            Ok("scalar") => SimdLevel::Scalar,
-            Ok("avx2") => SimdLevel::Avx2,
-            _ => SimdLevel::Avx512,
-        };
-        if rank(cap) < rank(detected) {
-            cap
-        } else {
-            detected
-        }
+        capped_level(
+            std::env::var("PLEOCHROMA_SIMD").ok().as_deref(),
+            detect_level(),
+        )
     })
+}
+
+/// The `PLEOCHROMA_SIMD` cap applied to the detected level: `scalar`, `avx2` or `avx512`
+/// (anything else, or no variable, means no cap); never raises the level.
+fn capped_level(env: Option<&str>, detected: SimdLevel) -> SimdLevel {
+    let cap = match env {
+        Some("scalar") => SimdLevel::Scalar,
+        Some("avx2") => SimdLevel::Avx2,
+        _ => SimdLevel::Avx512,
+    };
+    if rank(cap) < rank(detected) {
+        cap
+    } else {
+        detected
+    }
 }
 
 const fn rank(level: SimdLevel) -> u8 {
@@ -103,4 +111,42 @@ fn detect_level() -> SimdLevel {
 #[cfg(not(target_arch = "x86_64"))]
 const fn detect_level() -> SimdLevel {
     SimdLevel::Scalar
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LEVELS: [SimdLevel; 3] = [SimdLevel::Scalar, SimdLevel::Avx2, SimdLevel::Avx512];
+
+    /// The cap table: a named level caps, anything else leaves the detected level, and the
+    /// result never exceeds the detected level.
+    #[test]
+    fn the_simd_cap_never_raises_the_level() {
+        for detected in LEVELS {
+            assert_eq!(capped_level(None, detected), detected);
+            assert_eq!(capped_level(Some("garbage"), detected), detected);
+            assert_eq!(capped_level(Some(""), detected), detected);
+            assert_eq!(capped_level(Some("avx512"), detected), detected);
+            assert_eq!(capped_level(Some("scalar"), detected), SimdLevel::Scalar);
+            let avx2 = capped_level(Some("avx2"), detected);
+            assert_eq!(
+                avx2,
+                if detected == SimdLevel::Scalar {
+                    SimdLevel::Scalar
+                } else {
+                    SimdLevel::Avx2
+                }
+            );
+            for env in [
+                None,
+                Some("scalar"),
+                Some("avx2"),
+                Some("avx512"),
+                Some("x"),
+            ] {
+                assert!(rank(capped_level(env, detected)) <= rank(detected));
+            }
+        }
+    }
 }

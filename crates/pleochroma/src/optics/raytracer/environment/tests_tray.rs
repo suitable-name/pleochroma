@@ -364,6 +364,39 @@ fn the_metering_factor_is_the_exact_inverse_of_the_meter() {
     }
 }
 
+/// A rig whose paper reading is unusable (not finite, or `E / pi` times the paper albedo at most
+/// `1e-4`) is not metered: the factor is exactly 1. Poses with the key below the horizon and a NaN
+/// pose reach that branch for the presets that have no ambient light.
+/// The UV lamps are never metered.
+#[test]
+fn an_unusable_reading_is_not_metered() {
+    for preset in LightingPreset::ALL {
+        for (yaw, pitch) in [
+            (0.84f32, -1.2f32),
+            (0.84, -0.3),
+            (0.84, 72.0f32.to_radians()),
+            (0.0, f32::NAN),
+        ] {
+            let paper = TRAY_ALBEDO_WHITE * rig_irradiance_over_pi(preset, yaw, pitch);
+            // The UV lamps are never metered (the factor is 1 for every pose).
+            let uv = matches!(
+                preset,
+                LightingPreset::UvLamp365 | LightingPreset::UvLamp395
+            );
+            let expected = if !uv && paper.is_finite() && paper > 1e-4 {
+                METERED_PAPER_RADIANCE / paper
+            } else {
+                1.0
+            };
+            assert_eq!(
+                metered_exposure_factor(preset, yaw, pitch).to_bits(),
+                expected.to_bits(),
+                "{preset:?} at ({yaw}, {pitch})"
+            );
+        }
+    }
+}
+
 /// Dragging the light by a degree must not make the surround flicker.
 #[test]
 fn tray_resolve_does_not_wobble() {

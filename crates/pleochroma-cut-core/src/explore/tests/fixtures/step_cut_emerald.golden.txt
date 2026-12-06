@@ -1,6 +1,6 @@
 golden: Design Paths; floats have three decimals
 fixture: step_cut_emerald
-explore_model_version: 1
+explore_model_version: 2
 pattern_model_version: 1
 tilt_rating_range_deg: 30
 scored_on: this computer
@@ -10,19 +10,19 @@ base.facet_count: 57
 base.girdle: Level
 base.floating: []
 base.figure.table_up.brilliance_pct: 28.182
-base.figure.table_up.fire_index: 6.564
+base.figure.table_up.fire_index: 6.550
 base.figure.table_up.scintillation_pct: 38.930
 base.figure.table_up.windowing_pct: 27.273
 base.figure.table_up.extinction_pct: 44.545
-base.figure.table_up.doubling_arcmin: 0.540
+base.figure.table_up.doubling_arcmin: 0.541
 base.figure.table_up.contrast: 15.090
 base.figure.table_up.fire_and_scintillation_measured: true
-base.figure.pattern.center: lit=79.268 observer=20.732 dark=0.000 zone=[79.268, 0.000, 20.732] evenness=0.368 static=0.000 flip=6.911 grain=3.905 edge=4.381 spread_deg=2.043 virtual_facets=3 overhead_contrast=5.825
-base.figure.pattern.mid: lit=14.072 observer=85.501 dark=0.426 zone=[12.616, 0.000, 87.384] evenness=0.285 static=46.482 flip=8.760 grain=0.878 edge=9.307 spread_deg=1.458 virtual_facets=38 overhead_contrast=11.008
-base.figure.pattern.rim: lit=33.377 observer=23.598 dark=43.025 zone=[27.400, 32.997, 39.604] evenness=0.935 static=47.718 flip=6.117 grain=0.143 edge=4.802 spread_deg=15.042 virtual_facets=218 overhead_contrast=7.810
-base.figure.pattern.face: lit=32.286 observer=44.000 dark=23.714 zone=[28.900, 13.501, 57.598] evenness=0.911 static=41.714 flip=7.095 grain=0.358 edge=6.384 spread_deg=9.464 virtual_facets=213 overhead_contrast=8.757
-base.figure.pattern_second_grid.center: lit=69.055 observer=24.756 dark=6.189 zone=[73.611, 0.000, 26.389] evenness=0.558 static=0.000 flip=7.546 grain=1.511 edge=8.470 spread_deg=0.672 virtual_facets=7 overhead_contrast=6.620
-base.figure.pattern_second_grid.mid: lit=19.957 observer=79.176 dark=0.868 zone=[17.420, 0.000, 82.580] evenness=0.362 static=49.675 flip=10.756 grain=0.839 edge=8.171 spread_deg=0.985 virtual_facets=40 overhead_contrast=9.410
+base.figure.pattern.center: lit=79.268 observer=20.732 dark=0.000 zone=[79.268, 0.000, 20.732] evenness=0.368 static=0.000 flip=6.911 grain=3.905 edge=4.381 spread_deg=2.041 virtual_facets=3 overhead_contrast=5.825
+base.figure.pattern.mid: lit=14.072 observer=85.501 dark=0.426 zone=[12.616, 0.000, 87.384] evenness=0.285 static=46.482 flip=8.760 grain=0.878 edge=9.307 spread_deg=1.456 virtual_facets=38 overhead_contrast=11.009
+base.figure.pattern.rim: lit=33.377 observer=23.598 dark=43.025 zone=[27.400, 32.997, 39.603] evenness=0.935 static=47.718 flip=6.117 grain=0.143 edge=4.802 spread_deg=15.043 virtual_facets=218 overhead_contrast=7.810
+base.figure.pattern.face: lit=32.286 observer=44.000 dark=23.714 zone=[28.900, 13.501, 57.598] evenness=0.911 static=41.714 flip=7.095 grain=0.358 edge=6.384 spread_deg=9.463 virtual_facets=213 overhead_contrast=8.757
+base.figure.pattern_second_grid.center: lit=69.055 observer=24.756 dark=6.189 zone=[73.611, 0.000, 26.389] evenness=0.558 static=0.000 flip=7.546 grain=1.511 edge=8.470 spread_deg=0.671 virtual_facets=7 overhead_contrast=6.620
+base.figure.pattern_second_grid.mid: lit=19.957 observer=79.176 dark=0.868 zone=[17.421, 0.000, 82.579] evenness=0.362 static=49.675 flip=10.756 grain=0.839 edge=8.171 spread_deg=0.984 virtual_facets=40 overhead_contrast=9.410
 base.figure.pattern_second_grid.rim: lit=32.129 observer=30.522 dark=37.349 zone=[25.307, 27.778, 46.915] evenness=0.946 static=46.319 flip=7.129 grain=0.189 edge=4.970 spread_deg=15.023 virtual_facets=182 overhead_contrast=8.190
 base.figure.pattern_second_grid.face: lit=32.170 observer=46.346 dark=21.484 zone=[28.442, 12.161, 59.397] evenness=0.892 static=42.233 flip=8.404 grain=0.424 edge=6.865 spread_deg=8.962 virtual_facets=185 overhead_contrast=8.884
 base.figure.dark_pocket_pct: 0.000

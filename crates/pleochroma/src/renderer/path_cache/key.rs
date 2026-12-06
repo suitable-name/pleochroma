@@ -69,11 +69,11 @@ pub const CODE_VERSION: &str = concat!(
 const MAGIC: &[u8; 6] = b"PCKEY1";
 
 /// FNV-1a 64-bit offset basis, lane A.
-const FNV_OFFSET_A: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_OFFSET_A: u64 = crate::fnv::FNV1A_OFFSET;
 /// A second, unrelated offset basis for lane B.
 const FNV_OFFSET_B: u64 = 0x9e37_79b9_7f4a_7c15;
 /// FNV-1a 64-bit prime.
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+const FNV_PRIME: u64 = crate::fnv::FNV1A_PRIME;
 /// An odd multiplier (the 64-bit golden ratio) for lane B.
 const LANE_B_PRIME: u64 = 0xff51_afd7_ed55_8ccd;
 
@@ -328,6 +328,10 @@ fn encode_scene(out: &mut Encoder, inputs: &CacheKeyInputs<'_>) {
         }
         None => out.u8(0),
     }
+    // The `Debug` text of the material is part of the key contract. Two facts make that safe: any
+    // source change re-keys through `CODE_VERSION`, and `f32` `Debug` output round-trips exactly, so
+    // distinct values give distinct bytes. A toolchain that changes the `Debug` format costs only a
+    // rebuild of the caches.
     out.text(&format!("{material:?}"));
 
     let camera = inputs.camera;

@@ -1,6 +1,7 @@
 //! Tests of the printed instruction text: centerpoint cuts, depth placements and the template wording.
 
 use super::*;
+use pleochroma_vault::test_designs::{self, TestDesign};
 
 /// A small explicit-depth stone: 8 girdle facets, 8 pavilion mains meeting in one point (no
 /// culet), 8 crown mains and the table, with the girdle stored first or after the pavilion.
@@ -231,26 +232,11 @@ a 0 0.3662153277 n Table
 ";
 
 /// Cam's Portuguese (PC 45.140, by Greg Ninedorf, public domain by its own header), a true
-/// meet-point design that records its own notes. Inlined verbatim.
-const CAMS_PORTUGUESE: &str = "\
-GemCad 5.0_2017
-g 96 0.0
-y 12 y
-I 2.16
-H PC 45.140  Cam's Portuguese
-H by Greg Ninedorf, 2014
-H Copyright assigned to the public domain.
-a -90.00000 1.07325 96 n 1 88 80 72 64 56 48 40 32 24 16 8 G Set the size and shape
-a -61.71792 0.79638 96 n 2 88 80 72 64 56 48 40 32 24 16 8 G Set the girdle line
-a -51.97569 0.68189 92 n 3 84 76 68 60 52 44 36 28 20 12 4 G Meet the girdle line
-a -47.01841 0.65290 96 n 4 88 80 72 64 56 48 40 32 24 16 8 G Meet 2
-a -42.00000 0.64937 92 n 5 84 76 68 60 52 44 36 28 20 12 4 G Meet 3
-a 32.00000 0.88823 96 n a 8 16 24 32 40 48 56 64 72 80 88 G Set the girdle width
-a 28.00000 0.85428 4 n b 12 20 28 36 44 52 60 68 76 84 92 G Meet the girdle
-a 23.00000 0.83175 96 n c 8 16 24 32 40 48 56 64 72 80 88 G Meet a
-a 0.00000 0.68812 96 n t G Meet b
-F This design works for R.I. 1.76 - 2.16
-";
+/// meet-point design that records its own notes. Read from the design library
+/// (`pleochroma_vault::test_designs`); `None` when it is missing, and the test skips itself.
+fn cams_portuguese() -> Option<String> {
+    test_designs::asc(TestDesign::CamsPortuguese)
+}
 
 /// A design read from `.asc` text the way the app opens a bare `.asc` file: every tier pinned to
 /// its recorded depth, the recorded notes kept.
@@ -300,7 +286,10 @@ fn pentalume_prints_the_cutters_wording() {
 /// (`Meet 2`) prints the codes the sheet gives those tiers, so no row names another row's code.
 #[test]
 fn cams_portuguese_keeps_its_own_words() {
-    let design = design_from_asc(CAMS_PORTUGUESE);
+    let Some(text) = cams_portuguese() else {
+        return;
+    };
+    let design = design_from_asc(&text);
     let solved = design.solve().expect("every imported tier is pinned");
     let sheet = design
         .try_cutting_sheet(&solved)

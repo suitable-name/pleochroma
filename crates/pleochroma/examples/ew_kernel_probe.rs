@@ -279,6 +279,9 @@ fn main() {
         }
     }
 
+    // The sizes are bracketing probes (a 4 KiB and a 32 KiB private array, 1000 and 4000
+    // straight-line steps), not derived from the shipped kernels' resource use; they show which
+    // side of a driver limit this device is on.
     println!("synthetic limits:");
     for vec4s in [256, 2048] {
         let label = format!("private array {} KiB", vec4s * 16 / 1024);

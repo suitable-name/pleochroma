@@ -22,8 +22,9 @@ import { SliderRow } from "parameters_panel/parts.slint";
 // With `LiveComputeTarget::Both`, the local lanes (`batch_queue::local_lane_count`) and the
 // remote dispatchers run at once and pull items from one shared queue. So `design_index` counts
 // completed designs, not a current item: no single design or image is "the" current one.
-// `local_active` / `local_lane_total` are therefore a busy count, and `remote_*` describe the
-// items in flight on the remote. See `gui::batch::preview` for the progress model.
+// `local_active` / `local_lane_total` are therefore a busy count (Legacy lanes) or the pictures in
+// flight on the GPU stream with its busy share (Stream, see `stream_mode`), and `remote_*`
+// describe the items in flight on the remote. See `gui::batch::preview` for the progress model.
 export component PreviewBatchDialog inherits Rectangle {
     in property <bool> confirming: BatchModel.preview_confirming;
     in property <int> offer_count: BatchModel.preview_offer_count;
@@ -33,6 +34,8 @@ export component PreviewBatchDialog inherits Rectangle {
     in property <string> eta: BatchModel.preview_eta;
     in property <int> local_active: BatchModel.preview_local_active;
     in property <int> local_lane_total: BatchModel.preview_local_lane_total;
+    in property <bool> stream_mode: BatchModel.preview_stream_mode;
+    in property <int> gpu_busy_percent: BatchModel.preview_gpu_busy_percent;
     in property <string> remote_title: BatchModel.preview_remote_title;
     in property <bool> remote_active: BatchModel.preview_remote_active;
     in property <int> remote_in_flight: BatchModel.preview_remote_in_flight;
@@ -76,10 +79,15 @@ export component PreviewBatchDialog inherits Rectangle {
     property <float> design_fraction: root.design_total > 0
         ? (root.design_index * 1.0) / root.design_total
         : 0.0;
+    // The local side runs either the Legacy lanes or the Stream pipeline. In Stream mode
+    // `local_active` is the number of pictures in flight on the GPU and the bar shows its busy
+    // share; `local_lane_total` 0 is no local side (`RemoteOnly`).
     // `* 1.0` forces float division rather than Slint's integer division truncating.
-    property <float> local_fraction: root.local_lane_total > 0
-        ? (root.local_active * 1.0) / root.local_lane_total
-        : 0.0;
+    property <float> local_fraction: root.stream_mode
+        ? (root.gpu_busy_percent * 1.0) / 100.0
+        : (root.local_lane_total > 0
+            ? (root.local_active * 1.0) / root.local_lane_total
+            : 0.0);
 
     background: Theme.overlay-backdrop;
 
@@ -361,8 +369,10 @@ export component PreviewBatchDialog inherits Rectangle {
 
                             // Busy count of the local lanes; several lanes have no single title.
                             // Hidden under `RemoteOnly`, which runs no local lane.
-                            if root.local_lane_total > 0: Text {
-                                text: "Local: " + root.local_active + " / " + root.local_lane_total + " lane(s) busy";
+                            if root.local_lane_total != 0: Text {
+                                text: root.stream_mode
+                                    ? "Local GPU: " + root.local_active + " in flight · " + root.gpu_busy_percent + "% busy"
+                                    : "Local: " + root.local_active + " / " + root.local_lane_total + " lane(s) busy";
                                 font-size: 12px;
                                 color: Theme.text-secondary;
                                 overflow: elide;
@@ -422,12 +432,14 @@ export component PreviewBatchDialog inherits Rectangle {
 
                             // Busy local lanes, not a fraction of one design. Hidden under
                             // `RemoteOnly`, like the "Local:" row above.
-                            if root.local_lane_total > 0: VerticalLayout {
+                            if root.local_lane_total != 0: VerticalLayout {
                                 spacing: 4px;
                                 HorizontalLayout {
                                     alignment: space-between;
                                     Text {
-                                        text: "Local lanes " + root.local_active + " / " + root.local_lane_total;
+                                        text: root.stream_mode
+                                            ? "GPU busy " + root.gpu_busy_percent + "%"
+                                            : "Local lanes " + root.local_active + " / " + root.local_lane_total;
                                         font-size: 10px;
                                         color: Theme.text-muted;
                                     }

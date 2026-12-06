@@ -291,6 +291,81 @@ fn xyz_integration_applies_the_shared_weight_once() {
     );
 }
 
+/// With every family the full set, [`integrate_channels_to_xyz_families`] reduces to
+/// [`integrate_channels_to_xyz`].
+#[test]
+fn the_families_integral_with_full_families_equals_the_plain_integral() {
+    let lambdas: [f32; 8] = wrapped_hero_wavelengths(0.3);
+    let radiance = [0.5f32, 0.25, 1.0, 2.0, 0.125, 0.75, 1.5, 0.375];
+    let path_pdf = [0.2f32, 0.6, 0.35, 0.5, 0.25, 0.45, 0.3, 0.55];
+    for hero in 0..8 {
+        let plain = integrate_channels_to_xyz(&radiance, &lambdas, &path_pdf, hero);
+        let families =
+            integrate_channels_to_xyz_families(&radiance, &lambdas, &path_pdf, hero, [u8::MAX; 8]);
+        for (a, b) in plain.to_array().into_iter().zip(families.to_array()) {
+            assert!(
+                (a - b).abs() <= 1e-6 * a.abs().max(1e-6),
+                "hero {hero}: {plain:?} vs {families:?}"
+            );
+        }
+    }
+}
+
+/// Two channel families (channels 0 to 3 and 4 to 7): the weights a channel receives, summed over
+/// the heroes of its own family, add up to exactly `N = 8`, so the estimator is unbiased.
+#[test]
+fn the_family_weights_of_a_channel_sum_to_n_over_the_heroes_of_its_family() {
+    let lambdas: [f32; 8] = wrapped_hero_wavelengths(0.3);
+    let path_pdf = [0.2f32, 0.6, 0.35, 0.5, 0.25, 0.45, 0.3, 0.55];
+    let mut compat = [0x0Fu8; 8];
+    for mask in &mut compat[4..] {
+        *mask = 0xF0;
+    }
+    for k in 0..8 {
+        // A one-hot radiance exposes channel k's own weight: the result is `cmf_k * norm * w_k`,
+        // and the same one-hot through the plain comb sum is `cmf_k * norm`.
+        let mut one_hot = [0.0f32; 8];
+        one_hot[k] = 1.0;
+        let unit = integrate_collected_to_xyz(&one_hot, &lambdas);
+        let mut total = 0.0f32;
+        for hero in 0..8 {
+            if compat[k] & (1u8 << hero) == 0 {
+                continue;
+            }
+            let weighted =
+                integrate_channels_to_xyz_families(&one_hot, &lambdas, &path_pdf, hero, compat);
+            total += weighted.dot(unit) / unit.dot(unit);
+        }
+        assert!(
+            (total - 8.0).abs() < 1e-3,
+            "channel {k}: weights sum to {total}"
+        );
+    }
+}
+
+/// The documented asymmetry of the dead-density fallback (`physics.md` section 10): the
+/// comb-sum sites weigh 1.0 when the density sum is at most `1e-12`, while the leaf weight of an
+/// exit split weighs 0.0 on a dead family.
+#[test]
+fn a_zero_density_sum_gives_the_unit_fallback_weight_at_the_comb_sum_sites() {
+    assert_eq!(spectral_mis_weight(&[0.0; 8], 0), 1.0);
+    // The other side of the asymmetry (`physics.md` section 10): a leaf whose whole family has
+    // zero density carries no sample, so its weight is 0.0, not the comb-sum sites' 1.0.
+    assert_eq!(
+        crate::optics::raytracer::refraction::leaf_mis_weight(u8::MAX, &[0.0; 8], 0, u8::MAX),
+        0.0
+    );
+    let lambdas: [f32; 8] = wrapped_hero_wavelengths(0.3);
+    let radiance = [0.5f32, 0.25, 1.0, 2.0, 0.125, 0.75, 1.5, 0.375];
+    let bits = |v: glam::Vec3| v.to_array().map(f32::to_bits);
+    let families =
+        integrate_channels_to_xyz_families(&radiance, &lambdas, &[0.0; 8], 0, [u8::MAX; 8]);
+    assert_eq!(
+        bits(families),
+        bits(integrate_collected_to_xyz(&radiance, &lambdas))
+    );
+}
+
 /// Monte Carlo regression for chromatic termination under dispersive refraction. The hero
 /// alternates between the two channels with probability 1/2 per trial, because the combined
 /// weight is biased under a fixed hero. On transmission the companion's `path_pdf` and

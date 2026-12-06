@@ -633,19 +633,20 @@ mod tests {
         assert_eq!(rasterizer_render.pick, rasterizer_prepared.pick);
     }
 
-    /// `pleochroma-cut-core`'s `tests/data/optimize_cost_probe_crackotto_step.asc` fixture; mirrors
-    /// `raster/tests.rs`'s `crackotto_step_planes` helper (one `ScaleReference` bootstrap per
-    /// block, since every tier in this design is meet-derived).
+    /// The CrackOtto-Step design, read from the design library (`pleochroma_vault::test_designs`;
+    /// `None` when it is missing, and the test skips); mirrors `raster/tests.rs`'s
+    /// `crackotto_step_planes` helper (one `ScaleReference` bootstrap per block, since every
+    /// tier in this design is meet-derived).
     ///
     /// `#[cfg(not(target_arch = "wasm32"))]`: its only caller
     /// (`timing_cache_build_and_render_prepared_103_tier`) is gated the same way.
     #[cfg(not(target_arch = "wasm32"))]
-    fn crackotto_step_planes() -> Vec<(DVec3, f64)> {
+    fn crackotto_step_planes() -> Option<Vec<(DVec3, f64)>> {
         use pleochroma::geometry::meet_solver;
-        const TEXT: &str = include_str!(
-            "../../pleochroma-cut-core/tests/data/optimize_cost_probe_crackotto_step.asc"
-        );
-        let schedule = pleochroma_formats::asc::parse_asc(TEXT).expect("fixture must parse");
+        let text = pleochroma_vault::test_designs::asc(
+            pleochroma_vault::test_designs::TestDesign::CrackOttoStep,
+        )?;
+        let schedule = pleochroma_formats::asc::parse_asc(&text).expect("fixture must parse");
         let mut inputs = meet_solver::meet_tier_inputs_from_asc(&schedule);
         let blocks = meet_solver::classify_blocks(&inputs);
         for block in [
@@ -666,11 +667,13 @@ mod tests {
         }
         let normals = meet_solver::tier_instance_normals(schedule.gear_teeth_abs(), &inputs);
         let solved = meet_solver::solve_meet_points(schedule.gear_teeth_abs(), &inputs);
-        normals
-            .iter()
-            .zip(solved.iter().map(|s| s.mast))
-            .flat_map(|(ns, m)| ns.iter().map(move |&n| (n, m)))
-            .collect()
+        Some(
+            normals
+                .iter()
+                .zip(solved.iter().map(|s| s.mast))
+                .flat_map(|(ns, m)| ns.iter().map(move |&n| (n, m)))
+                .collect(),
+        )
     }
 
     /// Timing measurement, not a correctness check. Gated off `wasm32` (on top of
@@ -681,7 +684,9 @@ mod tests {
     #[ignore = "timing measurement, not a correctness check -- run with \
                 --release --ignored --nocapture"]
     fn timing_cache_build_and_render_prepared_103_tier() {
-        let planes = crackotto_step_planes();
+        let Some(planes) = crackotto_step_planes() else {
+            return;
+        };
         let mesh = match build_solid_mesh(&planes) {
             SolidStatus::Closed(mesh) => mesh,
             other => panic!("CrackOtto-Step must close: {other:?}"),

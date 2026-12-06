@@ -1,9 +1,11 @@
-//! Tests of the search: determinism, diversity, the rating range, cancel, the tried summary, the
-//! one-place rule of the final scoring and "Explore Further".
+//! Tests of the run of one step: determinism, diversity, the rating range, cancel, the tried
+//! summary, the one-place rule of the final scoring and "Explore Further".
 //!
 //! The runs are Quick sized on the standard round brilliant, restricted to the two angle families
 //! that every run includes, with two seeds each and no refinement. A run is traced once and shared
-//! through [`quick`], so most tests read a finished result. No test pins a traced number.
+//! through [`quick`], so most tests read a finished result. A second tiny run adds probes and the
+//! `Blocks` scope ([`probing`]); with `steps = 1` and every later-step number set it is still the
+//! run of one step. No test pins a traced number. The multi-step run is tested in `deep.rs`.
 
 use super::{brilliant, brilliant_base, diamond};
 use crate::explore::{
@@ -17,7 +19,8 @@ use crate::explore::{
     sense::MeasuredFigures,
     types::{
         ExploreConfig, ExploreHooks, ExploreOptions, ExploreProgress, ExploreResult, ExploreStage,
-        GateRules, GatedStone, MoveFamily, MoveParams, NotTried, Path, PathId, ScoredOn,
+        GateRules, GatedStone, MoveFamily, MoveParams, NotTried, Path, PathId, PathStep,
+        RefineScope, ScoredOn,
     },
 };
 use pleochroma::{color::metrics::tilt_window_means, optics::materials::GemMaterial};
@@ -73,8 +76,9 @@ fn quick() -> &'static ExploreResult {
 }
 
 /// The tried summary of `result` adds up: every seed of a tried family is a gate failure, too
-/// sensitive, shown or worse, and what is shown is what the paths hold.
-fn assert_adds_up(result: &ExploreResult) {
+/// sensitive, the same as an earlier stone, shown or worse, and what is shown is what the paths
+/// hold.
+pub(super) fn assert_adds_up(result: &ExploreResult) {
     assert_eq!(result.tried.families.len(), MoveFamily::ALL.len());
     for (entry, family) in result.tried.families.iter().zip(MoveFamily::ALL) {
         assert_eq!(entry.family, family);
@@ -84,7 +88,11 @@ fn assert_adds_up(result: &ExploreResult) {
         }
         assert_eq!(
             entry.seeds,
-            entry.gate_failure_count() + entry.too_sensitive + entry.worse + entry.shown,
+            entry.gate_failure_count()
+                + entry.too_sensitive
+                + entry.same_as_earlier
+                + entry.worse
+                + entry.shown,
             "{family:?}"
         );
         let held = result
@@ -453,7 +461,15 @@ fn stored_path(earlier: &ExploreResult) -> Path {
         parent: None,
         family: MoveFamily::Pavilion,
         params: params.clone(),
-        chain: vec![params],
+        chain: vec![params.clone()],
+        steps: vec![PathStep {
+            family: MoveFamily::Pavilion,
+            params,
+            design: brilliant(),
+            utility: 0.1,
+            full_figures: true,
+            figures: Some(earlier.base.figures.clone()),
+        }],
         design: brilliant(),
         addresses: crate::explore::types::WeaknessKind::ViewerReflection,
         figures: earlier.base.figures.clone(),
@@ -559,4 +575,129 @@ fn a_chain_is_the_parents_chain_and_the_last_move() {
         extend_chain(std::slice::from_ref(&first), &second),
         vec![first, second]
     );
+}
+
+/// A tiny request with probes: two seeds a family, one probe of 3 evaluations per family, 6
+/// evaluations per kept seed, the `Blocks` scope, `lanes` lanes.
+fn probing_config(lanes: usize) -> ExploreConfig {
+    let mut config = quick_config(lanes);
+    config.budget.probe_per_family = 1;
+    config.budget.probe_evaluations = 3;
+    config.budget.refine_evaluations = 6;
+    config.budget.refine_scope = RefineScope::Blocks;
+    config.budget.refinement_solves = 100;
+    config
+}
+
+/// A run of [`probing_config`] on the brilliant, with `hooks`.
+fn run_probing_with(lanes: usize, hooks: &ExploreHooks<'_>) -> ExploreResult {
+    explore_design_with(
+        &brilliant(),
+        &diamond(),
+        &probing_config(lanes),
+        &quick_options(),
+        &[],
+        hooks,
+    )
+}
+
+/// A run with probes on `lanes` lanes.
+fn run_probing(lanes: usize) -> ExploreResult {
+    run_probing_with(lanes, &ExploreHooks::none())
+}
+
+/// The shared run with probes on one lane.
+fn probing() -> &'static ExploreResult {
+    static RESULT: OnceLock<ExploreResult> = OnceLock::new();
+    RESULT.get_or_init(|| run_probing(1))
+}
+
+#[test]
+fn a_run_with_probes_gives_the_same_result_twice() {
+    assert_eq!(probing(), &run_probing(1));
+}
+
+#[test]
+fn the_lane_count_does_not_change_a_run_with_probes() {
+    assert_eq!(probing(), &run_probing(4));
+}
+
+#[test]
+fn the_tried_summary_of_a_run_with_probes_adds_up() {
+    let result = probing();
+    assert!(!result.stopped_early);
+    assert_adds_up(result);
+}
+
+#[test]
+fn the_refining_stage_counts_the_probes_and_the_kept_seeds_together() {
+    let events: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+    let on_progress = |progress: ExploreProgress| {
+        if progress.stage == ExploreStage::Refining {
+            events
+                .lock()
+                .expect("the lock is not poisoned")
+                .push((progress.done, progress.total));
+        }
+    };
+    let hooks = ExploreHooks {
+        on_progress: &on_progress,
+        ..ExploreHooks::none()
+    };
+    let result = run_probing_with(1, &hooks);
+    assert!(!result.stopped_early);
+    let seen = events.lock().expect("the lock is not poisoned");
+    if let Some(&(_, total)) = seen.first() {
+        assert!(seen.iter().all(|&(_, held)| held == total));
+        assert_eq!(seen.iter().map(|&(done, _)| done).max(), Some(total));
+        assert_eq!(seen.len(), total, "one report per probe and per kept seed");
+    }
+}
+
+#[test]
+fn a_run_of_one_step_with_probes_is_the_single_step_run() {
+    let mut config = probing_config(1);
+    config.budget.steps = 1;
+    config.budget.carry = [2, 1, 0, 0];
+    config.budget.later_seeds_per_family = 2;
+    config.budget.later_probe_per_design = 1;
+    config.budget.later_keep_per_design = 1;
+    let events: Mutex<Vec<ExploreProgress>> = Mutex::new(Vec::new());
+    let on_progress = |progress: ExploreProgress| {
+        events
+            .lock()
+            .expect("the lock is not poisoned")
+            .push(progress);
+    };
+    let hooks = ExploreHooks {
+        on_progress: &on_progress,
+        ..ExploreHooks::none()
+    };
+    let result = explore_design_with(
+        &brilliant(),
+        &diamond(),
+        &config,
+        &quick_options(),
+        &[],
+        &hooks,
+    );
+    assert_eq!(&result, probing(), "the later-step numbers are not read");
+    let events = events.into_inner().expect("the lock is not poisoned");
+    assert_ne!(events, [] as [ExploreProgress; 0]);
+    assert!(
+        events
+            .iter()
+            .all(|event| event.step == 1 && event.steps == 1),
+        "a run of one step reports step 1 of 1"
+    );
+    for path in &result.paths {
+        assert_eq!(path.steps.len(), 1, "one step per path");
+        let step = &path.steps[0];
+        assert_eq!(step.family, path.family);
+        assert_eq!(step.params, path.params);
+        assert_eq!(step.design, path.design);
+        assert_eq!(step.utility, path.utility);
+        assert!(step.full_figures);
+        assert_eq!(step.figures.as_ref(), Some(&path.figures));
+    }
 }

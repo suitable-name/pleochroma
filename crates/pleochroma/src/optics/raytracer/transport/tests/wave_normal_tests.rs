@@ -105,6 +105,7 @@ fn trace_forced_extraordinary_slab(
         compat: [u8::MAX; NUM_CHANNELS],
         split_mis_weight: 1.0,
         direction_match: crate::optics::raytracer::refraction::DirectionMatch::default(),
+        spectral_bases: lambdas.map(crate::renderer::env_map::SpectralBasis::at),
     };
 
     for seed in 0..SEED_SEARCH_LIMIT {
@@ -173,6 +174,11 @@ fn trace_forced_extraordinary_slab(
         let Some(exit_hit) = intersect_polyhedron(exit_ray, &planes) else {
             continue;
         };
+        assert!(
+            (exit_hit.normal - Vec3::NEG_Y).length() < 1e-6,
+            "seed {seed}: exit is not the slab's -Y face ({:?})",
+            exit_hit.normal
+        );
         let exit_point = post_entry_origin + exit_hit.t * s1;
         // `intersect_polyhedron`'s hit normal is outward-facing; flip it to match
         // `apply_interior_segment`'s convention.

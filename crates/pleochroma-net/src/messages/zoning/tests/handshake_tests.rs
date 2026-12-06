@@ -19,6 +19,7 @@ fn welcome_with(zoning: bool) -> Welcome {
         tilt_curves: false,
         registration: None,
         payload_encoding: PayloadEncoding::Raw,
+        batch_credits: 0,
         zoning,
     }
 }

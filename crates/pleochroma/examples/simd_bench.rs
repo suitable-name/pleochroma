@@ -1,4 +1,4 @@
-//! Bit-identity and timing micro-benchmark for the two CPU hot paths: the spectral
+//! Checksum-regression and timing micro-benchmark for the two CPU hot paths: the spectral
 //! tracer (a fixed ray set through a Tourmaline round brilliant, 24 bounces) and the
 //! meet-point solver (repeated full solves of one mid-size design). Prints wall
 //! times, the detected SIMD dispatch level, and two CHECKSUMS that must never change
@@ -12,7 +12,8 @@
 //!
 //! Each checksum is compared with its pinned value, and the run exits with status 1 when one
 //! differs. After a deliberate numerical change, run with `--rebaseline` to print the new values
-//! (the run then exits 0) and update the constants.
+//! (the run then exits 0) and update the constants. The tracer checksum is compared to 1e-6
+//! relative and the solver's to 1e-8 relative, so a drift below those tolerances is not detected.
 //!
 //! Run before and after any change to `optics::raytracer`, `simd`, or
 //! `geometry::meet_solver`. The timings are single runs, so use an otherwise idle machine.
@@ -100,20 +101,20 @@ fn main() {
     );
 
     // ---- Solver benchmark: repeated full solves of a mid-size design. ----
-    let schedule = pleochroma_formats::asc::parse_asc(
-        "GemCad 5.0\n\
-         g 96 0.0\n\
-         y 6 y\n\
-         I 1.72\n\
-         H Bench design\n\
-         a -41.000000 0.64991234 92 n 1 84 76 68 60 52 44 36 28 20 12 4\n\
-         a -90.000000 1.07325092 92 n 2 84 76 68 60 52 44 36 28 20 12 4\n\
-         a 29.730000 0.65249790 4 n A 12 20 28 36 44 52 60 68 76 84 92\n\
-         a 25.000000 0.59508784 96 n B 16 32 48 64 80\n\
-         a 10.000000 0.48799664 96 n C 16 32 48 64 80\n\
-         a 0.000000 0.44000000 n T\n",
-    )
-    .expect("bench schedule parses");
+    let Some(bench) = bench_design() else {
+        println!(
+            "solver: skipped (its design, Round Trichecker-12, comes from the design library)"
+        );
+        if !rebaseline && !tracer_matches(checksum) {
+            eprintln!(
+                "simd_bench: CHECKSUM MISMATCH (tracer CHANGED): expected tracer {TRACER_CHECKSUM:?}. \
+                 A numerical change that is deliberate is re-baselined with --rebaseline."
+            );
+            std::process::exit(1);
+        }
+        return;
+    };
+    let schedule = pleochroma_formats::asc::parse_asc(&bench).expect("bench schedule parses");
     let mut tiers = pleochroma::geometry::meet_solver::meet_tier_inputs_from_asc(&schedule);
     for i in [0usize, 1, 2] {
         tiers[i].constraint = pleochroma::geometry::meet_solver::MeetConstraint::ScaleReference(
@@ -151,4 +152,25 @@ fn main() {
         );
         std::process::exit(1);
     }
+}
+
+/// The "Bench design" design: the five tiers of PC 45.149 Round Trichecker-12 (Fred W. Van Sant,
+/// facetdiagrams.org), read from the design library, under its own header and with a table
+/// tier added. `None` without the library (see `pleochroma_vault::test_designs`).
+fn bench_design() -> Option<String> {
+    use pleochroma_vault::test_designs::{self, TestDesign};
+    let text = test_designs::asc(TestDesign::RoundTrichecker12)?;
+    let tiers = test_designs::pick_lines(
+        &text,
+        &[
+            "a -41.000000",
+            "a -90.000000",
+            "a 29.730000",
+            "a 25.000000",
+            "a 10.000000",
+        ],
+    )?;
+    Some(format!(
+        "GemCad 5.0\ng 96 0.0\ny 6 y\nI 1.72\nH Bench design\n{tiers}a 0.000000 0.44000000 n T\n"
+    ))
 }

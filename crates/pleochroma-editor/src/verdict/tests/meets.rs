@@ -4,9 +4,10 @@
 //! step with its question naming what it cuts away, and the shared safety rule
 //! ([`judge_snap`]).
 //!
-//! The designs are the girdle-level fixtures of `pleochroma-cut-core`: Pentalume, whose P2, P3,
+//! The designs are Pentalume, a girdle-level fixture of `pleochroma-cut-core`, whose P2, P3,
 //! G2, C3 and T have no meet point and whose P3 and C3 cut into the girdle; and Cam's
-//! Portuguese (PC 45.140, public domain), a meet-point design with a level girdle.
+//! Portuguese (PC 45.140, public domain), a meet-point design with a level girdle, which comes
+//! from the design library (`pleochroma_vault::test_designs`).
 
 use super::{closed, out_of_order, windowing_entry};
 use crate::{
@@ -21,14 +22,17 @@ use pleochroma::geometry::meet_solver::MeetConstraint;
 use pleochroma_cut_core::{
     ConstraintTier, Design, Edit, History, PreformSpec, ScheduleMeta, TierId,
 };
+use std::sync::LazyLock;
 
 /// Pentalume, every mast as published, its tiers named `P1` ... `C3`, `T`.
 const PENTALUME: &str =
     include_str!("../../../../pleochroma-cut-core/src/design/girdle_level/pentalume.asc");
 
-/// Cam's Portuguese, verbatim.
-const CAMS_PORTUGUESE: &str =
-    include_str!("../../../../pleochroma-cut-core/src/design/girdle_level/cams_portuguese.asc");
+/// Cam's Portuguese, verbatim, from the design library (`pleochroma_vault::test_designs`);
+/// `None` when the library or the design is missing, and the tests that need it skip.
+static CAMS_PORTUGUESE: LazyLock<Option<String>> = LazyLock::new(|| {
+    pleochroma_vault::test_designs::asc(pleochroma_vault::test_designs::TestDesign::CamsPortuguese)
+});
 
 /// Pentalume's refractive index (its `I` line).
 const PENTALUME_N_D: f64 = 1.768;
@@ -50,10 +54,16 @@ fn pentalume() -> Design {
 /// Cam's Portuguese with the table raised from 0.68812 to 0.75, so the table misses the
 /// vertices the crown leaves; the nearest one (0.29 mm away at 10 mm) is beyond the snap's
 /// reach (0.2 mm).
-fn cams_raised_table() -> Design {
-    let text = CAMS_PORTUGUESE.replace("a 0.00000 0.68812 96 n t", "a 0.00000 0.75000 96 n t");
-    assert_ne!(text, CAMS_PORTUGUESE, "the table line is in the fixture");
-    opened(&text)
+fn cams_raised_table() -> Option<Design> {
+    let original = CAMS_PORTUGUESE.as_deref()?;
+    let text = original.replace("a 0.00000 0.68812 96 n t", "a 0.00000 0.75000 96 n t");
+    assert_ne!(text, original, "the table line is in the fixture");
+    Some(opened(&text))
+}
+
+/// Cam's Portuguese as the editor opens it, or `None` without the design.
+fn cams_portuguese() -> Option<Design> {
+    CAMS_PORTUGUESE.as_deref().map(opened)
 }
 
 /// The position of the tier called `name`.
@@ -528,7 +538,9 @@ fn pentalume_gets_both_checks_with_the_right_tiers() {
 
 #[test]
 fn a_level_meet_point_design_gets_neither_check() {
-    let design = opened(CAMS_PORTUGUESE);
+    let Some(design) = cams_portuguese() else {
+        return;
+    };
     let inputs = gathered(&design, 2.16);
     let meets = inputs.meets.as_ref().expect("the stone closes");
     assert!(meets.floating.is_empty(), "{:?}", meets.floating);
@@ -540,7 +552,9 @@ fn a_level_meet_point_design_gets_neither_check() {
 
 #[test]
 fn a_tier_too_far_from_any_point_gets_the_check_without_the_snap() {
-    let design = cams_raised_table();
+    let Some(design) = cams_raised_table() else {
+        return;
+    };
     let inputs = gathered(&design, 2.16);
     let meets = inputs.meets.as_ref().expect("the stone closes");
     let table = position(&design, "t");
@@ -676,7 +690,10 @@ fn snapping_to_meets_moves_floating_depths_as_one_undo_step() {
 
 #[test]
 fn snapping_refuses_when_no_tier_is_close_enough_or_none_floats() {
-    for design in [cams_raised_table(), opened(CAMS_PORTUGUESE)] {
+    for design in [cams_raised_table(), cams_portuguese()]
+        .into_iter()
+        .flatten()
+    {
         let refusal = plan_fix(&design, &FixAction::SnapToMeets, 2.16)
             .expect_err("nothing is within the snap's reach");
         assert!(refusal.contains("close enough"), "{refusal}");

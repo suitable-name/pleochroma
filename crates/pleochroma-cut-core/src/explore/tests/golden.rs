@@ -1,14 +1,20 @@
-//! Golden fixtures of the search: five designs, one Quick run each, and the text a run is pinned by.
+//! Golden fixtures of the search: six runs on five designs, and the text a run is pinned by.
 //!
 //! The fixtures are the published Pentalume Sapphire (a copy of its `.psdd` in `fixtures/`), the
 //! standard round brilliant, the built-in Emerald Step Cut in two materials (the step-cut template
 //! is the only step cut the crate builds in), and an earlier Pentalume whose tiers float. Each run
 //! is Quick sized at the default rating range, with one fixed seed, `ExploreOptions::default()` and
-//! the local scorer.
+//! the local scorer. The sixth fixture runs the Pentalume whose tiers float again, with Quick taken
+//! to three steps (`carry` [3, 2]): the multi-step run. It is the one fixture whose Quick run finds
+//! a path, so its step 1 has a design to carry; on the published Pentalume no design of step 1 is
+//! carried, and its run of three steps is its run of one.
 //!
 //! The text form of a result holds one line per fact: the model versions, the range, the weaknesses
 //! with their severities, and per path its family, parameters, addressed weakness, utility, the
-//! gate's facts, its costs, the tiers of its design and every figure. Floats are printed with three
+//! gate's facts, its costs, the tiers of its design and every figure. A path of more than one step
+//! adds one line per step (family, ordinal, tier codes, utility), and a family's tried line names
+//! the children that were the same as an earlier stone only when there were any, so a run of one
+//! step prints what it always printed. Floats are printed with three
 //! decimals: the figures are `f32` with a last bit near 1e-5 at 100, so three decimals ignore the
 //! last bit and still show a change of a thousandth of a point. A figure that sits exactly on a
 //! rounding edge can still flip; if it does, the re-pin below settles it. The hash of the planes is
@@ -69,7 +75,7 @@ a 33 0.6346315320439263 76 n C3_Ten_shoulder_facets 4 12 20 28 36 44 52 60 68
 a 0 0.35 n Table
 ";
 
-/// The five designs of the golden runs.
+/// The six golden runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fixture {
     /// The published Pentalume Sapphire: every tier meets a point, the girdle is level.
@@ -82,16 +88,19 @@ enum Fixture {
     StepSapphire,
     /// An earlier Pentalume in sapphire with tiers that float.
     FloatingTier,
+    /// The Pentalume whose tiers float again, with a run of three steps.
+    FloatingTierSteps,
 }
 
 impl Fixture {
     /// Every fixture, in the order of the golden files.
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Pentalume,
         Self::RoundBrilliant,
         Self::StepEmerald,
         Self::StepSapphire,
         Self::FloatingTier,
+        Self::FloatingTierSteps,
     ];
 
     /// The name the golden file and its first line carry.
@@ -102,6 +111,19 @@ impl Fixture {
             Self::StepEmerald => "step_cut_emerald",
             Self::StepSapphire => "step_cut_sapphire",
             Self::FloatingTier => "floating_tier",
+            Self::FloatingTierSteps => "floating_tier_steps",
+        }
+    }
+
+    /// The request of the fixture's run.
+    const fn config(self) -> ExploreConfig {
+        match self {
+            Self::FloatingTierSteps => steps_config(),
+            Self::Pentalume
+            | Self::RoundBrilliant
+            | Self::StepEmerald
+            | Self::StepSapphire
+            | Self::FloatingTier => golden_config(),
         }
     }
 
@@ -125,14 +147,14 @@ impl Fixture {
             }
             Self::RoundBrilliant => brilliant(),
             Self::StepEmerald | Self::StepSapphire => template_design("Emerald Step Cut"),
-            Self::FloatingTier => design_from_asc(PENTALUME_FREED),
+            Self::FloatingTier | Self::FloatingTierSteps => floating_pentalume(),
         }
     }
 
     /// The material the fixture is rated in.
     fn material(self) -> GemMaterial {
         match self {
-            Self::Pentalume | Self::StepSapphire | Self::FloatingTier => {
+            Self::Pentalume | Self::StepSapphire | Self::FloatingTier | Self::FloatingTierSteps => {
                 GemMaterial::by_name("Sapphire").expect("sapphire is built in")
             }
             Self::RoundBrilliant => diamond(),
@@ -150,6 +172,13 @@ fn template_design(name: &str) -> Design {
     Design::new(spec.preform.clone(), spec.schedule_meta(), spec.tiers())
 }
 
+/// The earlier Pentalume whose tiers float, read as the app opens a bare `.asc` file. Its Quick run
+/// finds a path, so a run of several steps on it carries a design into step 2; the tests of the
+/// multi-step search run on it for that reason.
+pub(super) fn floating_pentalume() -> Design {
+    design_from_asc(PENTALUME_FREED)
+}
+
 /// A design read from `.asc` text the way the app opens a bare `.asc` file: every tier pinned to
 /// its recorded depth.
 fn design_from_asc(text: &str) -> Design {
@@ -163,12 +192,20 @@ const fn golden_config() -> ExploreConfig {
     ExploreConfig::quick(GOLDEN_SEED)
 }
 
-/// A fresh Quick run on `fixture`, under the local scorer.
+/// The request of the multi-step fixture: Quick taken to three steps, carrying 3 then 2 designs.
+const fn steps_config() -> ExploreConfig {
+    let mut config = golden_config();
+    config.budget = config.budget.with_steps(3);
+    config.budget.carry = [3, 2, 0, 0];
+    config
+}
+
+/// A fresh run on `fixture`, under the local scorer.
 fn run(fixture: Fixture) -> ExploreResult {
     explore_design_with(
         &fixture.design(),
         &fixture.material(),
-        &golden_config(),
+        &fixture.config(),
         &ExploreOptions::default(),
         &[],
         &ExploreHooks::none(),
@@ -177,7 +214,7 @@ fn run(fixture: Fixture) -> ExploreResult {
 
 /// The first run on `fixture`, shared by the tests of this file.
 fn first_run(fixture: Fixture) -> &'static ExploreResult {
-    static RUNS: [OnceLock<ExploreResult>; 5] = [const { OnceLock::new() }; 5];
+    static RUNS: [OnceLock<ExploreResult>; 6] = [const { OnceLock::new() }; 6];
     RUNS[fixture.slot()].get_or_init(|| run(fixture))
 }
 
@@ -478,6 +515,21 @@ fn path_facts(out: &mut Golden, place: usize, path: &crate::explore::Path) {
     for (step, params) in path.chain.iter().enumerate() {
         out.fact(&format!("{prefix}chain.{step}"), &params_text(params));
     }
+    if path.steps.len() > 1 {
+        for (step, held) in path.steps.iter().enumerate() {
+            out.fact(
+                &format!("{prefix}step.{step}"),
+                &format!(
+                    "family={:?} ordinal={} codes={:?} utility={} full_figures={}",
+                    held.family,
+                    held.params.ordinal,
+                    held.params.tier_codes,
+                    num32(held.utility),
+                    held.full_figures
+                ),
+            );
+        }
+    }
     gate_facts(out, &prefix, &path.gated);
     for (step, cost) in path.costs.iter().enumerate() {
         out.fact(
@@ -513,11 +565,16 @@ fn tried_facts(out: &mut Golden, result: &ExploreResult) {
             .map(|(kind, count)| format!("{kind:?}={count}"))
             .collect::<Vec<_>>()
             .join(", ");
+        let same = if tried.same_as_earlier > 0 {
+            format!(" same_as_earlier={}", tried.same_as_earlier)
+        } else {
+            String::new()
+        };
         out.fact(
             &format!("tried.{:?}", tried.family),
             &format!(
                 "not_tried={:?} seeds={} gate_failures=[{failures}] too_sensitive={} worse={} \
-                 shown={}",
+                 shown={}{same}",
                 tried.not_tried, tried.seeds, tried.too_sensitive, tried.worse, tried.shown
             ),
         );
@@ -652,6 +709,11 @@ fn golden_floating_tier() {
 }
 
 #[test]
+fn golden_floating_tier_steps() {
+    check_golden(Fixture::FloatingTierSteps);
+}
+
+#[test]
 fn a_run_is_the_same_twice_on_every_fixture() {
     for fixture in Fixture::ALL {
         let first = first_run(fixture);
@@ -701,5 +763,26 @@ fn the_fixtures_are_what_their_names_say() {
     assert_eq!(
         first_run(Fixture::StepEmerald).base.tier_count,
         Fixture::StepEmerald.design().tiers.len()
+    );
+    let steps = first_run(Fixture::FloatingTierSteps);
+    let one_step = first_run(Fixture::FloatingTier);
+    assert_eq!(steps.base, one_step.base, "one design, one base");
+    assert!(
+        !one_step.paths.is_empty(),
+        "the Quick run finds a path, so step 1 has a design to carry"
+    );
+    assert!(
+        steps.tried.designs_tried() > one_step.tried.designs_tried(),
+        "the run of three steps reaches step 2: it tries the children of a carried design too \
+         ({} designs against {})",
+        steps.tried.designs_tried(),
+        one_step.tried.designs_tried()
+    );
+    assert!(
+        steps
+            .paths
+            .iter()
+            .all(|path| (1..=3).contains(&path.steps.len())),
+        "at most three steps"
     );
 }

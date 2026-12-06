@@ -528,7 +528,9 @@ mod tests {
 
     #[test]
     fn the_columns_are_the_same_bit_for_bit_with_and_without_helpers() {
-        let original = rbc_445();
+        let Some(original) = rbc_445() else {
+            return;
+        };
         let options = OptimizeOptions::default();
         let (feasible, space) = spaces(&original, &options);
         let control = SolveControl::default();
@@ -593,7 +595,9 @@ mod tests {
 
     #[test]
     fn a_stop_during_the_probes_gives_no_columns_with_or_without_helpers() {
-        let original = rbc_445();
+        let Some(original) = rbc_445() else {
+            return;
+        };
         let options = OptimizeOptions::default();
         let (feasible, space) = spaces(&original, &options);
         let seed = feasible.seeded(&original).expect("the seed settles");

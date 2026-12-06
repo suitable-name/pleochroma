@@ -9,10 +9,15 @@
 //! `format = "pleochroma-design"` and `version = 1`, so a reader can judge a file from its
 //! first two lines (see [`super::codec`]). A file of another kind, or one written by a newer
 //! major version, is refused with its own typed error before any other key is looked at.
-//! Unknown keys (top level, `[preform]`, `[meta]`, `[material]`, `[schedule]`, every
-//! `[[tiers]]` and every `[[attachments]]` entry) are kept in the matching `unknown` table
-//! and written back unchanged, so a build never degrades a file a newer minor revision
-//! wrote. Output is deterministic: the same document always serialises to the same bytes
+//! Unknown keys (top level, `[preform]`, `[meta]`, `[material]`, `[schedule]`, `[source]`,
+//! `[history]`, every `[[tiers]]` and every `[[attachments]]` entry, and the leaf tables
+//! `meet_pick`, `surface_facets`, the color variant's bands and the custom material's
+//! ray bands) are kept in the matching `unknown` table and written back unchanged, so a
+//! build never degrades a file a newer minor revision wrote. A custom material's dispersion
+//! and color-recipe tables with a key this build does not know are kept whole under the
+//! material's own `unknown`. The `[f64; 3]` and `[f64; 4]` rows (`absorption_bands_per_mm`,
+//! `body_color_bands_override`, `planes`, the ray-band rows) are frozen shapes: a new column
+//! needs a new key. Output is deterministic: the same document always serialises to the same bytes
 //! (struct fields in declaration order, maps in key order, no clock or host data).
 //!
 //! # Tables
@@ -59,7 +64,12 @@
 //! Nothing about a tier lives anywhere else in the file, so no value is matched to a tier
 //! by its array position: reordering the entries moves each tier's note, offset and target
 //! with it. `angle_deg` and `indices` are required; `tier_id` is expected and unique (a
-//! missing id is assigned on load, a repeated one is refused).
+//! missing id is assigned on load, a repeated one among the flat tiers is refused).
+//!
+//! Adding a variant to any internally tagged enum (`NativeMeetConstraint`,
+//! `NativeTierTarget`, `NativePreformShape`) needs a new `DESIGN_VERSION_*` and a
+//! `needed_version()` arm, so an older build refuses with `UnsupportedVersion` instead of a
+//! parse error.
 //!
 //! `angle_relation` is canonical relation text such as `"@3 - 2"`: the tier's angle is
 //! that expression over other tiers' angle magnitudes, named by `tier_id`. The text
@@ -479,12 +489,13 @@ pub struct DesignFile {
     pub girdle_diameter_mm: Option<f64>,
     /// `true` when the design did not solve when the file was saved. Informational:
     /// every tier carries its full geometry either way.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "crate::native::schema::is_false")]
     pub draft: bool,
     /// The frame convention the concave tiers are expressed in: [`CONCAVE_FRAME_V0`] or
     /// [`CONCAVE_FRAME_V1`] when [`Self::concave_tiers`] is non-empty, empty otherwise. Declared
     /// ahead of every table: a TOML scalar written after a table header would
-    /// belong to that table.
+    /// belong to that table. The reader tolerates a frame without concave tiers; the writer
+    /// refuses one.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub concave_frame: String,
     /// Descriptive metadata; nothing is written when it is empty.

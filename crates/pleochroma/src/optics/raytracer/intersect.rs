@@ -5,6 +5,11 @@ use super::camera::{HitRecord, Ray};
 use crate::geometry::plane::GpuFacetPlane;
 use glam::Vec3;
 
+/// `|denom|` at or below this treats a ray as parallel to a slab plane.
+///
+/// The WGSL twins and the SIMD kernels carry the same literal; a test pins the WGSL copies.
+pub(crate) const SLAB_PARALLEL_EPS: f32 = 1e-7;
+
 /// A convex solid's slab interval along a ray, with the planes that bound it.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Slab {
@@ -20,6 +25,9 @@ pub(super) struct Slab {
 
 /// The slab loop of the scalar intersection, returning both ends and both planes instead of
 /// choosing between them. `None` when the ray misses.
+///
+/// `ray.dir` must be unit length: the `1e-7` parallel threshold and the `1e-4` self-hit
+/// offsets are distances along a unit direction.
 pub(super) fn slab_interval(ray: Ray, planes: &[GpuFacetPlane]) -> Option<Slab> {
     let mut slab = Slab {
         t_near: -1e30,
@@ -33,7 +41,7 @@ pub(super) fn slab_interval(ray: Ray, planes: &[GpuFacetPlane]) -> Option<Slab> 
         let side = p.d + n.dot(ray.origin);
         let numer = -side;
 
-        if denom.abs() > 1e-7 {
+        if denom.abs() > SLAB_PARALLEL_EPS {
             let t = numer / denom;
             if denom < 0.0 {
                 if t > slab.t_near {
@@ -57,6 +65,9 @@ pub(super) fn slab_interval(ray: Ray, planes: &[GpuFacetPlane]) -> Option<Slab> 
 }
 
 /// Intersects a ray with the convex solid bounded by `planes`, returning the entry hit.
+///
+/// `ray.dir` must be unit length: the `1e-7` parallel threshold and the `1e-4` self-hit
+/// offsets are distances along a unit direction.
 #[must_use]
 pub fn intersect_polyhedron(ray: Ray, planes: &[GpuFacetPlane]) -> Option<HitRecord> {
     let slab = slab_interval(ray, planes)?;
@@ -145,8 +156,8 @@ pub(crate) fn intersect_polyhedron_soa(
 /// The bisector is the shared value at the edge: evaluated from either facet, the result
 /// converges to the same `normalize(A + B)`, so the shading has no seam.
 ///
-/// `rounding_radius <= 0.0` (the default of every built-in material) returns `hit_normal`
-/// unchanged before any work, so existing scenes stay bit-identical.
+/// `rounding_radius <= 0.0` or NaN (the default of every built-in material is 0) returns
+/// `hit_normal` unchanged before any work, so existing scenes stay bit-identical.
 ///
 /// `pub(crate)` for the GPU check `renderer::gpu::shading_normal_check`, which compares the
 /// WGSL twin `shaders/shading_normal.wgsl` against this function.
@@ -158,7 +169,9 @@ pub(crate) fn shading_normal_near_edge(
     hit_normal: Vec3,
     rounding_radius: f32,
 ) -> Vec3 {
-    if rounding_radius <= 0.0 {
+    // A NaN radius is off like a non-positive one: it would turn the blend into NaN and the
+    // normal into zero. The WGSL twin gates with `!(rounding_radius > 0.0)`.
+    if rounding_radius.is_nan() || rounding_radius <= 0.0 {
         return hit_normal;
     }
     let mut nearest_dist = f32::INFINITY;
@@ -304,6 +317,43 @@ mod edge_rounding_tests {
                  unchanged"
             );
         }
+    }
+
+    /// A NaN radius is "off" like a non-positive one: the flat normal comes back bit for bit.
+    #[test]
+    fn a_nan_radius_returns_the_flat_normal() {
+        let planes = corner_planes();
+        let hit_normal = Vec3::new(0.0, 1.0, 0.0);
+        let out =
+            shading_normal_near_edge(&planes, Vec3::new(0.0, 0.0, 5.0), 0, hit_normal, f32::NAN);
+        assert_eq!(
+            out.to_array().map(f32::to_bits),
+            hit_normal.to_array().map(f32::to_bits)
+        );
+    }
+
+    /// An antiparallel neighbour farther away than the radius leaves the flat normal, and a
+    /// facet index past the plane list does not panic and gives a unit normal.
+    #[test]
+    fn degenerate_neighbours_and_indices_stay_well_defined() {
+        let planes = [
+            GpuFacetPlane {
+                normal: [0.0, 1.0, 0.0],
+                d: 0.0,
+            },
+            GpuFacetPlane {
+                normal: [0.0, -1.0, 0.0],
+                d: -1.0,
+            },
+        ];
+        let hit_normal = Vec3::new(0.0, 1.0, 0.0);
+        let out = shading_normal_near_edge(&planes, Vec3::new(0.0, 0.0, 5.0), 0, hit_normal, 0.5);
+        assert_eq!(out, hit_normal);
+        let out = shading_normal_near_edge(&planes, Vec3::new(0.0, 0.0, 5.0), 99, hit_normal, 0.5);
+        assert!(
+            (out.length() - 1.0).abs() < 1e-5 || out == hit_normal,
+            "{out:?}"
+        );
     }
 
     /// Evaluated from either facet, a hit point on their shared edge gives the same shading

@@ -23,7 +23,10 @@ use crate::{
         buffers::GpuSurfaceScene,
         gpu::{
             GpuFrameError, GpuFrameRenderer,
-            frame::{BatchState, ChunkCursor, ChunkTurnOutcome, TurnRequest, classify_material},
+            frame::{
+                BatchState, ChunkCursor, ChunkTurnOutcome, DECLINE_INVALID, DECLINE_TOO_MANY_TOOLS,
+                DECLINE_UNSUPPORTED, TurnRequest, classify_material,
+            },
             timing::{self, PassSlot, TurnSlot},
         },
     },
@@ -42,8 +45,6 @@ mod warmup;
 use batch_output::BatchOutput;
 pub use resident::GpuResidentRun;
 
-/// Decline reason: the picture has more concave tools than the GPU holds.
-const DECLINE_TOO_MANY_TOOLS: &str = "The stone has more concave tools than the GPU holds";
 /// Decline reason: the device was lost and has not been re-acquired.
 const DECLINE_DEVICE_LOST: &str = "The GPU device was lost";
 /// Decline reason: no adapter was acquired.
@@ -52,13 +53,9 @@ const DECLINE_NO_ADAPTER: &str = "No GPU adapter is in use";
 const DECLINE_REJECTED: &str = "The GPU rejected this request";
 /// Decline reason: a batch is not run on a backend with work limits.
 const DECLINE_BATCH_WITH_LIMITS: &str = "A batch is not run on a GPU backend with work limits";
-/// Decline reason: the request is malformed for the GPU (sizes, planes, samples).
-const DECLINE_INVALID: &str = "The request is not valid for the GPU";
-/// Decline reason: the scene is outside what the GPU kernels trace.
-const DECLINE_UNSUPPORTED: &str = "The scene is not supported by the GPU kernels";
 
 /// The fixed reason a `GpuFrameError` stands for.
-const fn error_reason(error: &GpuFrameError) -> &'static str {
+pub(super) const fn error_reason(error: &GpuFrameError) -> &'static str {
     match error {
         GpuFrameError::DeviceLost(_) => DECLINE_DEVICE_LOST,
         GpuFrameError::Declined(_) => DECLINE_REJECTED,
@@ -83,8 +80,8 @@ pub struct GpuBackend {
     pub(super) renderer: Option<Mutex<GpuFrameRenderer>>,
     /// FIFO admission for each turn of [`Self::try_accumulate_cancellable`]; see the parent
     /// module's "Concurrency" section. Always present, even with no `renderer`, so the
-    /// struct needs no `Option` around it.
-    turnstile: Turnstile,
+    /// struct needs no `Option` around it. `pub(super)` so the stream feeder takes the same turns.
+    pub(super) turnstile: Turnstile,
     /// Set when a dispatch reports [`GpuFrameError::DeviceLost`] or finds the renderer mutex
     /// poisoned; cleared only by a successful [`Self::try_recover`]. While set, calls decline
     /// without touching the renderer, since every dispatch on the same device would fail the
@@ -116,6 +113,10 @@ pub struct GpuBackend {
     /// The largest slab, in bytes, the current renderer's device can bind, as last read from it
     /// (see `tray_support`); `0` before any renderer was read.
     slab_limit: AtomicU64,
+    /// The ring depth a stream uses on the current renderer's adapter when nothing overrides it, as
+    /// last read from it (see `tray_support`); `0` before any renderer was read.
+    #[cfg(not(target_arch = "wasm32"))]
+    stream_ring: std::sync::atomic::AtomicU8,
     /// Cool-down and attempt budget for [`Self::try_recover`]; see [`RecoveryPolicy`].
     /// `pub(super)` so tests can age a loss without sleeping.
     pub(super) recovery: Mutex<RecoveryPolicy>,
@@ -134,6 +135,10 @@ pub struct GpuBackend {
     /// by an injected [`GpuFrameError::DeviceLost`] (`0` = never). Clears itself when it fires.
     #[cfg(test)]
     pub(super) fail_on_turn: std::sync::atomic::AtomicUsize,
+    /// Test seam: the next [`Self::reacquire`] fails before it asks for a device, and clears
+    /// this flag.
+    #[cfg(test)]
+    pub(super) fail_next_acquire: AtomicBool,
 }
 
 /// The claim on a re-acquisition attempt ([`GpuBackend::try_recover`]); dropping it releases the
@@ -198,12 +203,16 @@ impl GpuBackend {
             tray_support: AtomicBool::new(false),
             pipelines_persist: AtomicBool::new(false),
             slab_limit: AtomicU64::new(0),
+            #[cfg(not(target_arch = "wasm32"))]
+            stream_ring: std::sync::atomic::AtomicU8::new(0),
             recovery: Mutex::new(RecoveryPolicy::new()),
             recovering: AtomicBool::new(false),
             scratch_pool: Mutex::new(Vec::new()),
             ended_runs: Mutex::new(Vec::new()),
             #[cfg(test)]
             fail_on_turn: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            fail_next_acquire: AtomicBool::new(false),
         }
     }
 
@@ -312,6 +321,29 @@ impl GpuBackend {
         self.pipelines_persist.store(persists, Ordering::Relaxed);
         self.slab_limit
             .store(renderer.storage_binding_limit(), Ordering::Relaxed);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.stream_ring
+            .store(renderer.stream_default_ring(), Ordering::Relaxed);
+    }
+
+    /// The ring depth a stream uses when nothing overrides it: the current adapter's choice, three
+    /// before any renderer was read.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn stream_ring_default(&self) -> u8 {
+        match self.stream_ring.load(Ordering::Relaxed) {
+            0 => 3,
+            ring => ring,
+        }
+    }
+
+    /// The ring depth a stream on this backend uses.
+    ///
+    /// `PLEOCHROMA_STREAM_RING` (2 to 4) if set, else the adapter's default: 3 on a discrete
+    /// adapter, 2 on an integrated one, 3 before any renderer was read.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[must_use]
+    pub fn stream_ring(&self) -> u8 {
+        super::stream::env_ring().unwrap_or_else(|| self.stream_ring_default())
     }
 
     /// Selects the kernel used for every later chunk; see [`GpuPipelineKind`]. A no-op
@@ -679,7 +711,7 @@ impl GpuBackend {
                     chunks_this_turn = 0;
                     continue;
                 }
-                // Somebody is waiting: drain our one in-flight chunk so the renderer is idle
+                // Somebody is waiting: drain our in-flight chunks so the renderer is idle
                 // for them, then rejoin the back of the queue.
                 let Some(mut renderer) = self.lock_renderer(mutex) else {
                     output.finish_rest(self, GpuAccumulate::Declined);
@@ -726,7 +758,7 @@ impl GpuBackend {
     ///
     /// Every lock first frees the buffers of the resident runs that ended while the renderer was
     /// busy ([`Self::defer_resident_release`]).
-    fn lock_renderer<'m>(
+    pub(super) fn lock_renderer<'m>(
         &self,
         mutex: &'m Mutex<GpuFrameRenderer>,
     ) -> Option<MutexGuard<'m, GpuFrameRenderer>> {
@@ -798,7 +830,7 @@ impl GpuBackend {
 
     /// Logs a batch step's failure like `run_turns` does: a lost device marks the backend
     /// lost, anything else is an ordinary decline.
-    fn note_error(&self, error: GpuFrameError) {
+    pub(super) fn note_error(&self, error: GpuFrameError) {
         self.record_decline(error_reason(&error));
         match error {
             GpuFrameError::DeviceLost(why) => {
@@ -824,7 +856,7 @@ impl GpuBackend {
     /// Records a device loss: remembers `reason`, starts the recovery cool-down, and
     /// only then raises [`Self::lost`], so a thread that sees the flag also finds the
     /// cool-down already running.
-    fn mark_lost(&self, reason: String) {
+    pub(super) fn mark_lost(&self, reason: String) {
         *self
             .last_lost_reason
             .lock()
@@ -885,7 +917,17 @@ impl GpuBackend {
         self.policy().record_attempt(Instant::now());
         let reason = self.last_lost_reason().unwrap_or_default();
         tracing::info!("GPU device was lost ({reason}); trying to acquire a fresh one");
-        let mut fresh = match GpuFrameRenderer::new() {
+        #[cfg(test)]
+        let acquired = if self.fail_next_acquire.swap(false, Ordering::Relaxed) {
+            Err(GpuFrameError::Declined(
+                "injected acquisition failure (test seam)".to_string(),
+            ))
+        } else {
+            GpuFrameRenderer::new()
+        };
+        #[cfg(not(test))]
+        let acquired = GpuFrameRenderer::new();
+        let mut fresh = match acquired {
             Ok(fresh) => fresh,
             Err(e) => {
                 tracing::info!(
@@ -914,7 +956,7 @@ impl GpuBackend {
     }
 
     /// A zeroed buffer of `len` pixels from the pool (or a new one).
-    fn take_scratch(&self, len: usize) -> Vec<Vec3> {
+    pub(super) fn take_scratch(&self, len: usize) -> Vec<Vec3> {
         let mut buffer = self
             .scratch_pool
             .lock()
@@ -927,7 +969,7 @@ impl GpuBackend {
     }
 
     /// Hands `buffer` back for the next request, unless the pool is already full.
-    fn return_scratch(&self, buffer: Vec<Vec3>) {
+    pub(super) fn return_scratch(&self, buffer: Vec<Vec3>) {
         if buffer.capacity() == 0 {
             return;
         }

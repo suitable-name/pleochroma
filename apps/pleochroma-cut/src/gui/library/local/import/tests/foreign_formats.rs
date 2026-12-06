@@ -9,44 +9,39 @@ use crate::gui::library::local::helpers::test_support::{
 };
 use pleochroma_cut_core::{ConstraintTier, Design, PreformSpec, ScheduleMeta};
 use pleochroma_formats::gcs::{GcsTierFrosting, to_gcs_string_with_frosting};
-use pleochroma_vault::model::{entry::FullDiagramRecord, frosting::StoredTierFrosting};
+use pleochroma_vault::{
+    model::{entry::FullDiagramRecord, frosting::StoredTierFrosting},
+    test_designs::{self, TestDesign},
+};
 
 // --- .gem / .gcs import ---
 
-/// A real `.gcs` excerpt, copied from the `pleochroma_formats::gcs` tests.
+/// The excerpt of the Octabar-X `.gcs` text `text` (line ends as `\n`): the root, `<index>`,
+/// the first `<tier>` with only its first 2 facets (each unchanged), then `<render>` and
+/// `<info>` to the end.
+fn octabar_x_excerpt_of(text: &str) -> Option<String> {
+    let first_tier = text.find("<tier ")?;
+    let mut end = first_tier + text[first_tier..].find("<facet")?;
+    for _ in 0..2 {
+        end += text[end..].find("</facet>")? + "</facet>".len();
+    }
+    let render = text.find("<render")?;
+    Some(format!("{}\n</tier>\n{}", &text[..end], &text[render..]))
+}
+
+/// A real `.gcs` excerpt of "FVS-044 Octabar-X PC 21.086F" by Fred W. Van Sant, built from the
+/// design library (`pleochroma_vault::test_designs`; `None`, skip the test, without it).
 ///
-/// It has one pavilion tier with two facets, a `<render>` and a multi-line `<info>`.
-const GCS_OCTABAR_X_EXCERPT: &str = r#"<GemCutStudio version="1000">
-<index gear="64" base="0" symmetry="4" mirror="0"/>
-<tier angle="126.38999938964842" depth="0.6664250328253426" name="P1" instructions="" visible="true" guide="false">
-    <facet nx="-0" ny="-0.8049973625502862" nz="-0.59327838852184989" index_angle="0">
-        <vertex x="-0.082702055286700479" y="-0.81860733222343418" z="-0.012554459365542562"/>
-        <vertex x="-0.24803731741144758" y="-0.87723469910015384" z="0.066994832538740542"/>
-        <vertex x="-0.41421356237309492" y="-0.99999999999999944" z="0.23357049979554395"/>
-        <vertex x="0.41421356237309509" y="-1" z="0.23357049979554453"/>
-        <vertex x="0.24803731773169496" y="-0.87723469921371255" z="0.066994832692824094"/>
-        <vertex x="0.082702055286700812" y="-0.81860733222343418" z="-0.012554459365542562"/>
-    </facet>
-    <facet nx="-0.56921909389659309" ny="-0.56921909389659309" nz="-0.59327838852184989" index_angle="45">
-        <vertex x="-0.99999999999999944" y="-0.41421356237309503" z="0.23357049979554412"/>
-        <vertex x="-0.41421356237309492" y="-0.99999999999999944" z="0.23357049979554395"/>
-        <vertex x="-0.57116930351496131" y="-0.5711693029784638" z="-0.027279076108571262"/>
-    </facet>
-</tier>
-<render material="176 Corundum" refractive_index="1.76" dispersion="0.017999999" clarity="100" density="1.4" lighting_model="Random">
-    <color r="0.70980394" g="0.73333335" b="0.94901967"/>
-</render>
-<info title="FVS-044 Octabar-X PC 21.086F" author="Van Sant, Fred W" date="Star Cuts 1 1998
-
-" header2="This design released into the public domain
-
-" header3="by Keith Wyman in memory of Charles L. Moon
-
-" ri_min="1.7" ri_max="2.1500001" shape="Octagon" footer1="Entered into GCS, filename, shapename, cut sequence and meetpoints revised by Kevin Kane kane2002@telus.net
-
-" footer2="L1000 h0724 f085 i064 b83 ri170-215 Octagon pc21086F FVS-044 Octabar-X by Van Sant, Fred W"/>
-</GemCutStudio>
-"#;
+/// It has one pavilion tier with two facets, a `<render>` and a multi-line `<info>`; the tier
+/// keeps only its first 2 facets, each unchanged.
+fn gcs_octabar_x_excerpt() -> Option<String> {
+    let text = test_designs::asc(TestDesign::OctabarXGcs)?.replace("\r\n", "\n");
+    let excerpt = octabar_x_excerpt_of(&text);
+    if excerpt.is_none() {
+        eprintln!("skipped: the Octabar-X .gcs in the library has an unexpected layout");
+    }
+    excerpt
+}
 
 /// A `.gem` goes through the same `.asc` import path.
 ///
@@ -105,8 +100,11 @@ fn import_path_imports_a_synthetic_gem_through_the_asc_path() {
 /// listed in the summary and keep the popup open.
 #[test]
 fn import_path_imports_a_gcs_and_lists_its_converter_notes() {
+    let Some(excerpt) = gcs_octabar_x_excerpt() else {
+        return;
+    };
     let dir = temp_dir_for_test("gcs_import");
-    let hidden = GCS_OCTABAR_X_EXCERPT.replace("visible=\"true\"", "visible=\"false\"");
+    let hidden = excerpt.replace("visible=\"true\"", "visible=\"false\"");
     std::fs::write(dir.join("octabar.gcs"), hidden).expect("write octabar.gcs");
 
     let db_path = temp_db_path_for_test("gcs_import");

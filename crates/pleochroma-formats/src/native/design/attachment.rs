@@ -47,7 +47,9 @@ pub enum AttachmentRole {
 /// One attachment with its bytes, the plain-data form the vault and apps handle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachmentBlob {
-    /// File name, unique within a design (e.g. `"design.pdf"`).
+    /// File name, unique within a design (e.g. `"design.pdf"`). The reader keeps looser rules
+    /// than the writer, so a name read from a file may be unsafe as a path: check it with
+    /// [`is_extraction_safe_name`] before using it as one.
     pub name: String,
     /// What the file is for.
     pub role: AttachmentRole,
@@ -342,13 +344,10 @@ impl AttachmentTable {
         if !encoded.is_multiple_of(4) {
             return Err(AttachmentProblem::BadEncoding);
         }
-        let padding = self
-            .data
-            .bytes()
-            .rev()
-            .take(2)
-            .take_while(|&b| b == b'=')
-            .count();
+        let padding = self.data.bytes().rev().take_while(|&b| b == b'=').count();
+        if padding > 2 {
+            return Err(AttachmentProblem::BadEncoding);
+        }
         let decoded = (encoded / 4 * 3).saturating_sub(padding);
         Err(AttachmentProblem::SizeMismatch {
             declared: self.size,
@@ -440,6 +439,15 @@ fn check_name(name: &str, rules: NameRules) -> Result<(), AttachmentProblem> {
     } else {
         Ok(())
     }
+}
+
+/// Whether `name` passes the writer's name rules, so it is safe as a file name anywhere.
+///
+/// The rules: no path separator, colon or control character, not `.` or `..`, no trailing dot
+/// or space, not a Windows device name.
+#[must_use]
+pub fn is_extraction_safe_name(name: &str) -> bool {
+    check_name(name, NameRules::Write).is_ok()
 }
 
 /// Whether `name` is a Windows device name (`NUL`, `CON.pdf`, `COM1`, ...), which names the

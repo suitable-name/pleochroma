@@ -100,33 +100,108 @@ fn duplicate_planes_do_not_double_count() {
     assert!((m.volume - 4.8).abs() < 1e-9, "volume {}", m.volume);
 }
 
-/// Two parallel planes whose offsets differ by more than the plane dedup's `1e-9` and less
-/// than the face tolerance are one plane (the smaller offset): the face is counted once.
+/// Two parallel planes whose offsets differ by more than the plane dedup's relative `1e-9` and
+/// less than the face tolerance are one plane (the smaller offset): the face is counted once,
+/// at every design scale and in either list order.
 #[test]
 fn parallel_planes_closer_than_the_face_tolerance_do_not_double_count() {
-    for outer in [1.000_000_005, 1.000_005, 1.000_015] {
-        for outer_first in [false, true] {
-            let mut x_planes = vec![(DVec3::X, 1.0), (DVec3::X, outer)];
-            if outer_first {
-                x_planes.reverse();
+    for scale in [1.0, 1e-8] {
+        for outer in [1.000_000_005, 1.000_005, 1.000_015] {
+            for outer_first in [false, true] {
+                let mut x_planes = vec![(DVec3::X, scale), (DVec3::X, outer * scale)];
+                if outer_first {
+                    x_planes.reverse();
+                }
+                let mut planes = x_planes;
+                planes.extend([
+                    (DVec3::NEG_X, scale),
+                    (DVec3::Y, 0.6 * scale),
+                    (DVec3::NEG_Y, 0.6 * scale),
+                    (DVec3::Z, scale),
+                    (DVec3::NEG_Z, scale),
+                ]);
+                let m = measure_solid(&planes).expect("box must measure");
+                let want = 4.8 * scale.powi(3);
+                assert!(
+                    (m.volume - want).abs() <= 1e-9 * want,
+                    "scale {scale} outer {outer} first {outer_first}: volume {} vs {want}",
+                    m.volume
+                );
+                assert_eq!(
+                    m.vertex_count, 8,
+                    "scale {scale} outer {outer} first {outer_first}"
+                );
             }
-            let mut planes = x_planes;
-            planes.extend([
-                (DVec3::NEG_X, 1.0),
-                (DVec3::Y, 0.6),
-                (DVec3::NEG_Y, 0.6),
-                (DVec3::Z, 1.0),
-                (DVec3::NEG_Z, 1.0),
-            ]);
-            let m = measure_solid(&planes).expect("box must measure");
-            assert!(
-                (m.volume - 4.8).abs() < 1e-9,
-                "outer {outer} first {outer_first}: volume {}",
-                m.volume
-            );
-            assert_eq!(m.vertex_count, 8, "outer {outer} first {outer_first}");
         }
     }
+}
+
+/// Exact repeats merge at every scale: a duplicated plane at a tiny offset is not counted
+/// twice.
+#[test]
+fn exact_repeats_merge_below_the_old_absolute_threshold() {
+    let scale = 1e-8;
+    let planes = vec![
+        (DVec3::X, scale),
+        (DVec3::X, scale),
+        (DVec3::NEG_X, scale),
+        (DVec3::Y, 0.6 * scale),
+        (DVec3::NEG_Y, 0.6 * scale),
+        (DVec3::Z, scale),
+        (DVec3::NEG_Z, scale),
+    ];
+    let m = measure_solid(&planes).expect("box must measure");
+    let want = 4.8 * scale.powi(3);
+    assert!(
+        (m.volume - want).abs() <= 1e-9 * want,
+        "volume {}",
+        m.volume
+    );
+    assert_eq!(m.vertex_count, 8);
+}
+
+/// `combined_deviation` is the mean relative deviation over the figures both sides carry.
+#[test]
+fn combined_deviation_averages_the_overlapping_figures() {
+    use crate::geometry::stone_metrics::ExternalProportions;
+
+    // The 2 x 1.2 x 2 box: Vol/W^3 0.6, L/W 1, H/W 0.6.
+    let planes = vec![
+        (DVec3::X, 1.0),
+        (DVec3::NEG_X, 1.0),
+        (DVec3::Y, 0.6),
+        (DVec3::NEG_Y, 0.6),
+        (DVec3::Z, 1.0),
+        (DVec3::NEG_Z, 1.0),
+    ];
+    let m = measure_solid(&planes).expect("box must measure");
+
+    let exact = ExternalProportions {
+        vol_w3: Some(0.6),
+        lw: Some(1.0),
+        hw: Some(0.6),
+        ..Default::default()
+    };
+    let deviation = exact.combined_deviation(&m).expect("figures overlap");
+    assert!(deviation.abs() < 1e-12, "deviation {deviation}");
+
+    // H/W printed as 0.5 against a measured 0.6: |0.6 - 0.5| / 0.5 = 0.2, over three figures.
+    let off = ExternalProportions {
+        hw: Some(0.5),
+        ..exact
+    };
+    let deviation = off.combined_deviation(&m).expect("figures overlap");
+    assert!(
+        (deviation - 0.2 / 3.0).abs() < 1e-12,
+        "deviation {deviation}"
+    );
+
+    assert!(
+        ExternalProportions::default()
+            .combined_deviation(&m)
+            .is_none(),
+        "nothing printed means nothing to compare"
+    );
 }
 
 /// A 45-degree-rotated square girdle: axis extents see the diagonal
@@ -189,7 +264,7 @@ fn measure_solid_scales_every_figure_with_the_arrangements_own_scale() {
         .map(GpuFacetPlane::to_halfspace_f64)
         .collect();
     let baseline = measure_solid(&base).expect("k=1 must measure");
-    for &k in &[1e-4, 1e-3, 0.01, 0.1, 10.0, 30.0, 60.0, 100.0] {
+    for &k in &[1e-8, 1e-6, 1e-4, 1e-3, 0.01, 0.1, 10.0, 30.0, 60.0, 100.0] {
         let scaled: Vec<(DVec3, f64)> = base.iter().map(|&(n, m)| (n, m * k)).collect();
         let m = measure_solid(&scaled).unwrap_or_else(|| panic!("k={k} must still measure"));
         assert_eq!(

@@ -76,6 +76,12 @@ struct EwHit {               // 240 bytes
 // next: the host dispatches a kernel with the count of its flag record, so a kernel no ray waits
 // for runs over nothing (`chunk.rs`, `dispatch_chunk_rounds`). Every invocation that sets a flag
 // stores the same value.
+//
+// The flag store is a same-value write race by design: the stored value depends only on the
+// uniform `ew` (never on the ray or the tag), so every writer stores identical bits. No atomic is
+// used because `ray_meta` is a `vec4<u32>` field and a separate atomic buffer would cost one more
+// storage binding against the 8-buffer limit. The host clears the flag records before each
+// dispatch (`chunk.rs`, `write_flag_records` and `clear_buffer`).
 fn ew_set_tag(i: u32, tag: u32) {
     ray_core[i].ray_meta.z = tag;
     ray_core[ew.chunk_rays + tag].ray_meta.x = (ew.chunk_rays + 63u) / 64u;

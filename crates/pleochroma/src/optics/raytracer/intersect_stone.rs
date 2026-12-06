@@ -20,7 +20,7 @@ use crate::{
 use glam::Vec3;
 
 /// Hits at or before this parameter are the ray's own origin surface.
-const T_FLOOR: f32 = 1e-4;
+pub(crate) const T_FLOOR: f32 = 1e-4;
 
 /// One boundary on the ray. `key` orders ties: plane entry `0`, plane exit
 /// `1`, then tool `k` as `2 + 2k` (entry) and `3 + 2k` (exit), i.e. a plane

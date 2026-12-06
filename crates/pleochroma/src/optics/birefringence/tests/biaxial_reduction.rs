@@ -56,6 +56,52 @@ mod biaxial_reduction_tests {
         }
     }
 
+    /// At normal incidence the refracted wave normal is the incident direction, and the converged
+    /// index is that direction's own root of `wave_indices`.
+    #[test]
+    fn resolve_entry_mode_at_normal_incidence_keeps_the_direction() {
+        let indicatrix = BiaxialIndicatrix::new(1.60, 1.62, 1.66, Mat3::IDENTITY);
+        let (incident, normal) = (Vec3::NEG_Z, Vec3::Z);
+        let (n_slow, n_fast) = indicatrix.wave_indices(incident);
+        for (want_slow, expected) in [(true, n_slow), (false, n_fast)] {
+            let (n, wave_dir) =
+                indicatrix.resolve_entry_mode(incident, normal, 1.0, 1.62, want_slow);
+            assert!((wave_dir - incident).length() < 1e-5, "{wave_dir:?}");
+            assert!((n - expected).abs() < 1e-5, "n {n} expected {expected}");
+        }
+    }
+
+    /// A uniaxial pair just either side of the 1e-5 degeneracy threshold both give a finite
+    /// index within 1e-5 of `n_o`.
+    #[test]
+    fn the_uniaxial_index_is_continuous_across_the_degeneracy_threshold() {
+        let n_o = 1.6_f32;
+        for delta in [0.99e-5_f32, 1.01e-5] {
+            let n = BirefringenceParams::effective_extraordinary_index(n_o, n_o + delta, 0.7);
+            assert!(
+                n.is_finite() && (n - n_o).abs() < 1e-5,
+                "delta {delta}: {n}"
+            );
+        }
+    }
+
+    /// The eigenvector sign canonicalisation is stable when two components tie in magnitude.
+    #[test]
+    fn the_eigenvector_sign_is_stable_under_negation_on_a_tie() {
+        use crate::optics::birefringence::helpers::canonicalize_eigenvector_sign;
+        for v in [
+            Vec3::new(0.5, 0.5, 0.1),
+            Vec3::new(0.5, -0.5, 0.1),
+            Vec3::new(0.1, 0.5, -0.5),
+        ] {
+            assert_eq!(
+                canonicalize_eigenvector_sign(v),
+                canonicalize_eigenvector_sign(-v),
+                "{v:?}"
+            );
+        }
+    }
+
     /// Isotropic special case (all three principal indices equal): both roots must
     /// equal that single index for every direction.
     #[test]

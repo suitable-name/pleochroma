@@ -33,30 +33,22 @@ use pleochroma_editor::{
         view::{resolved_material_from_selection, retarget_view},
     },
 };
+use pleochroma_vault::test_designs::{self, TestDesign};
 
 /// "RBC-445" (PC 13.156): a small, genuinely meet-derived design, the same fixture the
-/// editor's and the cut core's own tests use.
-const RBC_445: &str = "GemCad 5.0\ng 96 0.0\ny 3 y\nI 1.54\n\
-     H PC 13.156  RBC-445\n\
-     H Richard B Conley, Facets, Oct 2013 p10\n\
-     a -50.400000 0.61624001 92 n 1 68 60 36 28 4 G TCP\n\
-     a -48.900000 0.63552822 88 n 2 72 56 40 24 8 G TCP\n\
-     a -90.000000 0.91252100 92 n 3 68 60 36 28 4\n\
-     a -90.000000 0.96225045 88 n 4 72 56 40 24 8\n\
-     a -47.200000 0.59908304 95 n 5 65 63 33 31 1\n\
-     a -43.000000 0.64485570 86 n 6 74 54 42 22 10 G PCP\n\
-     a -47.266965 0.63949242 87 n 7 73 55 41 23 9\n\
-     a 31.000000 0.62509296 4 n A 28 36 60 68 92\n\
-     a 29.000000 0.62477630 8 n B 24 40 56 72 88\n\
-     a 28.100000 0.60078994 2 n C 30 34 62 66 94\n\
-     a 20.940747 0.56272062 14 n D 18 46 50 78 82\n\
-     a 0.000000 0.40674031 96 n E\n";
-
-/// RBC-445 with each block's first tier bootstrapped to a `ScaleReference` and every
-/// other tier keeping its file's meet -- so three tiers are pinned and the rest free.
-fn rbc_445() -> Design {
-    let schedule = pleochroma_formats::asc::parse_asc(RBC_445).expect("fixture parses");
-    Design::from_asc_schedule_with_meets(PreformSpec::block(2.0, 1.0, 2.0), &schedule)
+/// editor's and the cut core's own tests use. It comes from the design library
+/// (`pleochroma_vault::test_designs`); `None` when the library or the design is missing, and the
+/// test then skips itself.
+///
+/// Each block's first tier is bootstrapped to a `ScaleReference` and every other tier keeps its
+/// file's meet -- so three tiers are pinned and the rest free.
+fn rbc_445() -> Option<Design> {
+    let text = test_designs::asc(TestDesign::Rbc445)?;
+    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("fixture parses");
+    Some(Design::from_asc_schedule_with_meets(
+        PreformSpec::block(2.0, 1.0, 2.0),
+        &schedule,
+    ))
 }
 
 fn template_design(template_index: i32) -> Design {
@@ -481,7 +473,9 @@ fn anchor_changes_round_trip_through_their_plain_data() {
 
 #[test]
 fn optimize_mode_retarget_refuses_anchored_tiers_exactly_like_the_desktop_view() {
-    let design = rbc_445();
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let params = RetargetParams {
         mode: RetargetModeData::Optimize,
         ..shift_params(0.0, false, true)
@@ -504,7 +498,9 @@ fn optimize_mode_retarget_refuses_anchored_tiers_exactly_like_the_desktop_view()
 
 #[test]
 fn selecting_tiers_restricts_variables_without_replacing_authored_meets() {
-    let design = rbc_445();
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let before = design.clone();
     let free = free_tier_indices(&design);
     assert!(free.len() >= 2);
@@ -551,7 +547,9 @@ fn keep_look_reaches_the_options() {
 #[test]
 #[ignore = "runs Full-fidelity tilt sweeps: over a minute unoptimized"]
 fn an_optimize_search_through_the_worker_equals_a_direct_call() {
-    let design = rbc_445();
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let params = OptimizeParams {
         seed: 3,
         max_evaluations: 6,

@@ -16,7 +16,7 @@ use super::{
 };
 use crate::{
     EditorModel, MainWindow, PathsBaseTile, PathsCard, PathsFigureGroup, PathsModel,
-    PathsRegionBar, PathsSheetRow, PathsTriedRow, PathsWeaknessRow, PathsWindow,
+    PathsRegionBar, PathsSheetRow, PathsStepRow, PathsTriedRow, PathsWeaknessRow, PathsWindow,
 };
 use pleochroma_cut_core::explore::{ExploreResult, SenseResult};
 use pleochroma_editor::explore_view::{
@@ -80,6 +80,7 @@ pub(super) fn read_form(model: &PathsModel<'_>) -> FormValues {
         max_paths: model.get_max_paths(),
         seeds_text: model.get_seeds_text().to_string(),
         refine_text: model.get_refine_text().to_string(),
+        steps_text: model.get_steps_text().to_string(),
         seed_text: model.get_seed_text().to_string(),
     }
 }
@@ -97,6 +98,7 @@ pub(super) fn write_form(model: &PathsModel<'_>, form: &FormValues) {
     model.set_max_paths(form.max_paths);
     model.set_seeds_text(form.seeds_text.as_str().into());
     model.set_refine_text(form.refine_text.as_str().into());
+    model.set_steps_text(form.steps_text.as_str().into());
     model.set_seed_text(form.seed_text.as_str().into());
 }
 
@@ -128,6 +130,7 @@ fn copy_inputs(from: &PathsModel<'_>, to: &PathsModel<'_>) {
     to.set_detail_regions_open(from.get_detail_regions_open());
     to.set_detail_maps_open(from.get_detail_maps_open());
     to.set_detail_sheet_open(from.get_detail_sheet_open());
+    to.set_detail_steps_open(from.get_detail_steps_open());
     to.set_gallery_open(from.get_gallery_open());
     to.set_preview_alone(from.get_preview_alone());
 }
@@ -204,8 +207,8 @@ struct FormPart {
 #[must_use]
 pub(super) fn run_card_summary(form: &RunForm) -> String {
     format!(
-        "{} paths \u{b7} {} seeds per move \u{b7} {} refine steps \u{b7} seed {}",
-        form.max_paths, form.seeds_per_family, form.refine_evaluations, form.seed
+        "{} paths \u{b7} {} seeds per move \u{b7} {} refine steps \u{b7} {} steps \u{b7} seed {}",
+        form.max_paths, form.seeds_per_family, form.refine_evaluations, form.steps, form.seed
     )
 }
 
@@ -381,7 +384,11 @@ fn result_part(panel: &PanelState) -> (ResultPart, Option<ResultView>) {
 fn form_part(panel: &PanelState, form: Option<&RunForm>) -> FormPart {
     FormPart {
         estimate_text: form.map_or_else(String::new, |form| {
-            estimate_text(&form.budget(), form.tilt_rating.degrees(), panel.rate)
+            estimate_text(
+                &form.priced_budget(),
+                form.tilt_rating.degrees(),
+                panel.rate,
+            )
         }),
         hidden_in_use: form.is_some_and(RunForm::hidden_in_use),
         changes_summary: form.map_or_else(String::new, RunForm::changes_summary),
@@ -521,6 +528,8 @@ pub(super) struct DetailData {
     pub regions: ModelRc<PathsRegionBar>,
     /// The sheet rows.
     pub sheet: ModelRc<PathsSheetRow>,
+    /// The Steps section: one row per step of the path.
+    pub steps: ModelRc<PathsStepRow>,
     /// The four maps: base static, path static, base reflection, path reflection.
     pub maps: [Image; 4],
     /// The pair's right-hand caption.
@@ -536,6 +545,7 @@ pub(super) fn push_detail(ui: &MainWindow, data: &DetailData) {
         model.set_detail_groups(data.groups.clone());
         model.set_detail_regions(data.regions.clone());
         model.set_detail_sheet(data.sheet.clone());
+        model.set_detail_steps(data.steps.clone());
         model.set_map_base_static(data.maps[0].clone());
         model.set_map_path_static(data.maps[1].clone());
         model.set_map_base_reflection(data.maps[2].clone());

@@ -54,6 +54,7 @@ fn an_angle_above_ninety_degrees_is_a_girdle_plane() {
     for angle in ["95.00", "-95.00"] {
         for plane in last_row_planes(row("", angle, FOUR_INDICES)) {
             assert!((plane.d + 1.0).abs() < 1e-6, "{angle}: {plane:?}");
+            assert!(plane.normal[1].abs() < 1e-6, "{angle}: {plane:?}");
         }
     }
 }
@@ -65,7 +66,18 @@ fn an_absurd_girdle_facet_count_does_not_allocate_that_many_planes() {
         row("G", "90.00", "4000000000 girdle facets"),
     ];
     let planes = StandardGemCuts::from_database_angles(&rows, 96);
-    assert_eq!(planes.len(), 5);
+    // The out-of-range count skips its row: only the four P1 planes remain.
+    assert_eq!(planes.len(), 4);
+}
+
+#[test]
+fn non_finite_index_tokens_are_ignored() {
+    let rows = [
+        row("P1", "41.00", FOUR_INDICES),
+        row("P2", "42.00", "inf, 12, NaN"),
+    ];
+    // "inf" and "NaN" are dropped, leaving the single index 12.
+    assert_eq!(StandardGemCuts::from_database_angles(&rows, 96).len(), 5);
 }
 
 #[test]

@@ -181,4 +181,30 @@ mod tests {
         assert_eq!(origin.length().to_bits(), 2.5_f32.to_bits());
         assert_eq!(fan.half_width().to_bits(), 1.0_f32.to_bits());
     }
+
+    /// A design that does not measure (no planes) falls back to a half-width of one.
+    #[test]
+    fn a_design_that_does_not_measure_has_the_fallback_half_width() {
+        let fan = FanGeometry::for_planes(&[]);
+        assert_eq!(fan.half_width().to_bits(), FALLBACK_HALF_WIDTH.to_bits());
+        assert_eq!(fan.half_width().to_bits(), 1.0_f32.to_bits());
+    }
+
+    /// The outermost cell of the disc (`u^2 + v^2 = 0.70`) starts at 0.95 girdle half-widths
+    /// from the view axis, whatever the size of the stone.
+    #[test]
+    fn the_outermost_cell_reaches_95_percent_of_the_girdle_half_width() {
+        for half_width in [1.0_f32, 2.0] {
+            let planes = box_planes(half_width, half_width, half_width);
+            let fan = FanGeometry::for_planes(&planes);
+            let origin = fan.origin(Vec3::Z, Vec3::X, Vec3::Y, GRID_DISC_RADIUS_SQ.sqrt(), 0.0);
+            let expected = OUTLINE_COVERAGE * half_width;
+            assert!(
+                (origin.x - expected).abs() < 1e-5 * half_width,
+                "half-width {half_width}: lateral {} against {expected}",
+                origin.x
+            );
+            assert!(origin.y.abs() < 1e-6, "{origin:?}");
+        }
+    }
 }

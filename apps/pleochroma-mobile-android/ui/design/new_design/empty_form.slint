@@ -1,5 +1,5 @@
 // The Empty Design card of the New Design page. Tapping its header expands the short
-// form (shape, ratio, gear, symmetry, mirror, material, stone width) inside the card;
+// form (shape, ratio, gear, symmetry, mirror, material, girdle width) inside the card;
 // "Create" asks Rust to build the design from the values held in `DocumentModel`.
 import { Theme } from "../../theme.slint";
 import { Icons } from "../../icons.slint";
@@ -307,13 +307,13 @@ export component EmptyDesignCard inherits Rectangle {
             MaterialList { }
 
             FormLabel {
-                text: "Stone Width (mm)";
+                text: "Girdle Width (mm)";
             }
 
             NumberEntry {
                 text <=> DocumentModel.form-width;
                 placeholder: "Optional, for example 7.5";
-                caption: "Stone Width";
+                caption: "Girdle Width";
                 unit: "mm";
                 clearable: true;
             }

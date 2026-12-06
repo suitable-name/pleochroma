@@ -44,11 +44,13 @@ use crate::{
     settings::WorkerSettings,
 };
 use glam::Vec3;
+#[cfg(feature = "gpu")]
+use pleochroma::renderer::gpu::frame::{DeclineReason, PreparedPicture};
 use pleochroma::{
     geometry::{plane::GpuFacetPlane, tool::ToolPrimitive},
     optics::{
         materials::GemMaterial,
-        raytracer::{Camera, DEFAULT_FOV_DEG, DEFAULT_POSE, LightingPreset},
+        raytracer::{Camera, DEFAULT_FOV_DEG, DEFAULT_POSE, LightingPreset, surface::SurfaceScene},
     },
     render_setup::Backdrop,
     renderer::{
@@ -288,6 +290,181 @@ pub struct PreviewJob<'a> {
     pub max_bounces: u32,
 }
 
+/// One catalogue view's scene: the CPU tracer's snapshot and camera, and the source of the GPU request.
+///
+/// Built once per view by [`ViewScene::new`]. The GPU request borrows from it
+/// ([`Self::with_gpu_scene`]), so the snapshot stays usable for the CPU tracer after the GPU copy
+/// has been handed to a stream ([`prepare_view`]).
+pub struct ViewScene {
+    scene: SceneSnapshot,
+    camera: Camera,
+    size: u32,
+    spp: u32,
+}
+
+impl ViewScene {
+    /// The scene of `job`'s `view`, in the catalogue lighting and framing.
+    fn new(job: &PreviewJob<'_>, view: PreviewView) -> Self {
+        let scene = SceneSnapshot {
+            camera_roll: 0.0,
+            // A thumbnail is centred whatever the live view's framing.
+            camera_pan: [0.0, 0.0],
+            // And shows the stone as designed, whatever the Stone Pose.
+            stone_pose: pleochroma::render_setup::StonePose::IDENTITY,
+            engine: pleochroma::renderer::engine::EngineSpec::default(),
+            optical_diagnostics: None,
+            yaw: PREVIEW_YAW,
+            pitch: view.pitch(),
+            distance: solid::preview_distance(job.planes),
+            light_yaw: PREVIEW_LIGHT_YAW,
+            light_pitch: PREVIEW_LIGHT_PITCH,
+            material: job.material.clone(),
+            lighting_preset: PREVIEW_LIGHTING_PRESET,
+            max_bounces: job.max_bounces,
+            exposure: PREVIEW_EXPOSURE,
+            backdrop: preview_backdrop(),
+            active_planes: job.planes.to_vec(),
+            // A concave design's grooves and dimples; empty for a planar one.
+            tools: job.tools.to_vec(),
+            fluorescence: Arc::default(),
+            // No frosted girdle for a catalogue thumbnail; the planes the design frosts are
+            // traced frosted. Empty when nothing is frosted, which means every facet is Polished.
+            facet_finishes: pleochroma::geometry::facet_finishes_with_frosted(
+                job.planes,
+                false,
+                job.frosted,
+            ),
+            // Thumbnails use the analytic studio rig, never an HDR map: a batch must not depend
+            // on whatever map the live viewport had loaded.
+            env_map: None,
+            hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
+            surface_glare: PREVIEW_SURFACE_GLARE,
+            head_shadow_deg: PREVIEW_HEAD_SHADOW_DEG,
+            stone_shadow: false,
+            tray_reflection: 0.0,
+            stone_closed: true,
+            effects: job.effects.clone(),
+        };
+        let camera = Camera::new(scene.yaw, scene.pitch, scene.distance, DEFAULT_FOV_DEG)
+            .with_roll(scene.camera_roll)
+            .with_pan(scene.camera_pan);
+        Self {
+            scene,
+            camera,
+            size: job.size,
+            spp: job.spp,
+        }
+    }
+
+    /// Square picture size in pixels.
+    #[cfg(feature = "gpu")]
+    #[must_use]
+    pub const fn size(&self) -> u32 {
+        self.size
+    }
+
+    /// Samples per pixel of the picture.
+    #[cfg(feature = "gpu")]
+    #[must_use]
+    pub const fn spp(&self) -> u32 {
+        self.spp
+    }
+
+    /// Runs `f` with the GPU request of this view: the scene, and the surface input of its trace.
+    ///
+    /// The concave tools ride with the planes to the GPU (they are `self.scene.tools`, the
+    /// job's own); a stone beyond the kernels' tool limit declines there and is traced on the
+    /// CPU, which reads them too. The facet surfaces, machine and abraded edge travel with the
+    /// request; the CPU fallback reads them from the scene.
+    fn with_gpu_scene<R>(&self, f: impl FnOnce(&GpuSceneRef<'_>, SurfaceScene<'_>) -> R) -> R {
+        let environment = self
+            .scene
+            .lighting_preset
+            .studio(
+                self.scene.exposure,
+                self.scene.light_yaw,
+                self.scene.light_pitch,
+            )
+            .with_backdrop(self.scene.backdrop);
+        let traced = self.scene.traced_material();
+        let gpu_scene = GpuSceneRef {
+            camera: &self.camera,
+            width: self.size,
+            height: self.size,
+            planes: &self.scene.active_planes,
+            facet_finishes: &self.scene.facet_finishes,
+            material: &traced,
+            max_bounces: self.scene.max_bounces,
+            environment,
+            estimator: None,
+        };
+        let facet_surfaces = self.scene.facet_surfaces();
+        let surface = self.scene.surface_scene(&facet_surfaces);
+        f(&gpu_scene, surface)
+    }
+
+    /// Traces the whole picture on the CPU and returns its sums.
+    ///
+    /// Each fallback render takes its fair share of the core pool and spawns exactly that many
+    /// threads (see `cpu_permits`).
+    #[cfg(feature = "gpu")]
+    #[must_use]
+    pub fn trace_on_cpu(&self) -> Vec<Vec3> {
+        let mut accum = vec![Vec3::ZERO; (self.size as usize) * (self.size as usize)];
+        self.trace_on_cpu_into(&mut accum);
+        accum
+    }
+
+    /// [`Self::trace_on_cpu`] into a zeroed `accum` of `size * size` sums.
+    fn trace_on_cpu_into(&self, accum: &mut [Vec3]) {
+        let permits = cpu_permits::acquire_share();
+        export_thread::batch::render_batch_with_threads(
+            (self.size, self.size),
+            self.spp,
+            0,
+            &self.camera,
+            &self.scene,
+            accum,
+            permits.threads(),
+        );
+    }
+}
+
+/// A view prepared for the GPU stream: its CPU-built GPU copy, or why the GPU cannot take it.
+///
+/// `scene` stays with the caller for the CPU tracer, which takes the view when the stream
+/// declines it or the device is lost.
+#[cfg(feature = "gpu")]
+pub struct PreparedView {
+    /// The view's scene, for the CPU tracer.
+    pub scene: ViewScene,
+    /// The picture for `GpuStream::submit`, or the producer-side decline.
+    pub picture: Result<PreparedPicture, DeclineReason>,
+}
+
+/// Builds `job`'s `view` for the GPU stream: [`ViewScene`] plus its [`PreparedPicture`].
+///
+/// All CPU work of a GPU request, free of the device, so producer threads run it ahead of the
+/// stream. The Ray-Traced engine has no GPU copy and never calls this.
+#[cfg(feature = "gpu")]
+#[must_use]
+pub fn prepare_view(job: &PreviewJob<'_>, view: PreviewView) -> PreparedView {
+    let scene = ViewScene::new(job, view);
+    let picture = scene.with_gpu_scene(|gpu_scene, surface| {
+        PreparedPicture::build(gpu_scene, &scene.scene.tools, surface)
+    });
+    PreparedView { scene, picture }
+}
+
+/// The one shared tone-map + PNG step: `accum` (`1.0 / spp` scale, untagged sRGB) as PNG bytes.
+///
+/// A remote worker's `BATCH_ITEM_DONE` calls the very same function, so a preview rendered
+/// there is byte-identical to this one from the same sum. `None` when the encode fails.
+#[must_use]
+pub fn finish_view(size: u32, accum: &[Vec3], spp: u32) -> Option<Vec<u8>> {
+    pleochroma::render_setup::encode_preview_png(size, size, accum, spp)
+}
+
 /// Renders `job`'s design from `view`'s camera pose, tone-maps it via
 /// `pleochroma::renderer::tonemap::tonemap_to_rgba` (the same path every other sRGB
 /// render in this app uses), and returns PNG bytes ready for
@@ -298,98 +475,25 @@ pub struct PreviewJob<'a> {
 /// like a caught panic for this one view. A genuine panic inside the tracer itself is
 /// not caught here -- `gui::batch::preview::engine::render_item_local` already wraps each call
 /// in `catch_unwind` at the single-item granularity its progress reports at.
+///
+/// This is the local lanes' one-picture call (the Ray-Traced batches, and every batch of a
+/// build without the `gpu` feature); the stream pipeline uses [`prepare_view`] and
+/// [`finish_view`] instead.
 #[must_use]
 pub fn render_view(job: &PreviewJob<'_>, view: PreviewView, gpu: &GpuBackend) -> Option<Vec<u8>> {
     if job.engine.is_ray() {
         return ray::render_view_ray(job, view);
     }
-    let scene = SceneSnapshot {
-        camera_roll: 0.0,
-        // A thumbnail is centred whatever the live view's framing.
-        camera_pan: [0.0, 0.0],
-        // And shows the stone as designed, whatever the Stone Pose.
-        stone_pose: pleochroma::render_setup::StonePose::IDENTITY,
-        engine: pleochroma::renderer::engine::EngineSpec::default(),
-        optical_diagnostics: None,
-        yaw: PREVIEW_YAW,
-        pitch: view.pitch(),
-        distance: solid::preview_distance(job.planes),
-        light_yaw: PREVIEW_LIGHT_YAW,
-        light_pitch: PREVIEW_LIGHT_PITCH,
-        material: job.material.clone(),
-        lighting_preset: PREVIEW_LIGHTING_PRESET,
-        max_bounces: job.max_bounces,
-        exposure: PREVIEW_EXPOSURE,
-        backdrop: preview_backdrop(),
-        active_planes: job.planes.to_vec(),
-        // A concave design's grooves and dimples; empty for a planar one.
-        tools: job.tools.to_vec(),
-        fluorescence: Arc::default(),
-        // No frosted girdle for a catalogue thumbnail; the planes the design frosts are
-        // traced frosted. Empty when nothing is frosted, which means every facet is Polished.
-        facet_finishes: pleochroma::geometry::facet_finishes_with_frosted(
-            job.planes,
-            false,
-            job.frosted,
-        ),
-        // Thumbnails use the analytic studio rig, never an HDR map: a batch must not depend
-        // on whatever map the live viewport had loaded.
-        env_map: None,
-        hdr_orientation: pleochroma::renderer::env_map::HdrOrientation::default(),
-        surface_glare: PREVIEW_SURFACE_GLARE,
-        head_shadow_deg: PREVIEW_HEAD_SHADOW_DEG,
-        stone_shadow: false,
-        tray_reflection: 0.0,
-        stone_closed: true,
-        effects: job.effects.clone(),
-    };
-    let camera = Camera::new(scene.yaw, scene.pitch, scene.distance, DEFAULT_FOV_DEG)
-        .with_roll(scene.camera_roll)
-        .with_pan(scene.camera_pan);
-    let environment = scene
-        .lighting_preset
-        .studio(scene.exposure, scene.light_yaw, scene.light_pitch)
-        .with_backdrop(scene.backdrop);
-    let traced = scene.traced_material();
-    let gpu_scene = GpuSceneRef {
-        camera: &camera,
-        width: job.size,
-        height: job.size,
-        planes: &scene.active_planes,
-        facet_finishes: &scene.facet_finishes,
-        material: &traced,
-        max_bounces: scene.max_bounces,
-        environment,
-        estimator: None,
-    };
-
+    let scene = ViewScene::new(job, view);
     let pixel_count = (job.size as usize) * (job.size as usize);
     let mut accum = vec![Vec3::ZERO; pixel_count];
-    // The tools ride with the planes to the GPU (`try_accumulate_geom`); a stone beyond the
-    // kernels' tool limit declines there and is traced on the CPU, which reads them too.
-    // The facet surfaces, machine and abraded edge travel with the request; the CPU fallback
-    // reads them from the scene.
-    let facet_surfaces = scene.facet_surfaces();
-    let surface = scene.surface_scene(&facet_surfaces);
-    if !gpu.try_accumulate_geom_surface(&gpu_scene, job.tools, &surface, 0, job.spp, &mut accum) {
-        // Each fallback render takes its fair share of the core pool and spawns exactly that
-        // many threads (see `cpu_permits`).
-        let permits = cpu_permits::acquire_share();
-        export_thread::batch::render_batch_with_threads(
-            (job.size, job.size),
-            job.spp,
-            0,
-            &camera,
-            &scene,
-            &mut accum,
-            permits.threads(),
-        );
+    let traced_on_gpu = scene.with_gpu_scene(|gpu_scene, surface| {
+        gpu.try_accumulate_geom_surface(gpu_scene, job.tools, &surface, 0, job.spp, &mut accum)
+    });
+    if !traced_on_gpu {
+        scene.trace_on_cpu_into(&mut accum);
     }
-
-    // The one shared tone-map + PNG step (`1.0 / spp` scale, untagged sRGB): a remote
-    // worker's `BATCH_ITEM_DONE` calls the very same function, so a preview rendered
-    // there is byte-identical to this one from the same sum.
-    pleochroma::render_setup::encode_preview_png(job.size, job.size, &accum, job.spp)
+    finish_view(job.size, &accum, job.spp)
 }
 
 /// Renders `planes` minus the concave `tools` in `material` on the CPU at an arbitrary

@@ -201,8 +201,11 @@ pub struct Distribution2D {
 }
 
 impl Distribution2D {
-    /// `func` is row-major with `width * height` entries (checked in debug builds). A zero
-    /// dimension is raised to 1.
+    /// `func` is row-major with `width * height` entries, checked only in debug builds.
+    ///
+    /// In a release build missing entries become all-zero rows and extra entries are ignored.
+    /// The one caller, `env_map::build_distribution`, always passes exactly `width * height`.
+    /// A zero dimension is raised to 1.
     pub fn new(func: &[f32], width: usize, height: usize) -> Self {
         debug_assert_eq!(func.len(), width * height);
         let height = height.max(1);

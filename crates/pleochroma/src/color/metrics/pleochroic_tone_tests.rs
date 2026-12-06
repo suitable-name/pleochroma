@@ -68,6 +68,13 @@ fn the_face_up_tone_depends_on_the_axis_direction() {
     let along_view = table_up_tone(&tourmaline_like(Vec3::Y));
     let across_view = table_up_tone(&tourmaline_like(Vec3::X));
     assert_ne!(along_view.srgb, across_view.srgb);
+    // The direction, not only the difference: with c along the view the light is the ordinary
+    // ray's, which absorbs orange, so the tone is bluer than with c across the view.
+    let blueness = |tone: &FaceUpTone| i32::from(tone.srgb[2]) - i32::from(tone.srgb[0]);
+    assert!(
+        blueness(&along_view) > blueness(&across_view),
+        "along {along_view:?}, across {across_view:?}"
+    );
     assert!(along_view.returned_fraction > 0.0);
     // The geometry is the same, only the axis differs.
     assert_eq!(

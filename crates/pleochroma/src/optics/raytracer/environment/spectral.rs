@@ -100,6 +100,8 @@ impl BlackbodyNorm {
 }
 
 /// [`blackbody_spectrum`] with the temperature-only constants precomputed in `norm`.
+///
+/// The 560 nm-normalised value is clamped to `[0.01, 20]` so extreme temperatures stay bounded.
 pub(super) fn blackbody_spectrum_with(norm: BlackbodyNorm, lambda_nm: f32) -> f32 {
     let exp_val = (H_C_OVER_K_NM_K / (lambda_nm * norm.t_k)).min(80.0).exp();
     let denom = (exp_val - 1.0).max(1e-6);
@@ -108,6 +110,8 @@ pub(super) fn blackbody_spectrum_with(norm: BlackbodyNorm, lambda_nm: f32) -> f3
 }
 
 /// Physical Planck Blackbody Spectral Radiance S(lambda, T) normalized to 1.0 at 560nm
+///
+/// The 560 nm-normalised value is clamped to `[0.01, 20]` so extreme temperatures stay bounded.
 #[must_use]
 pub fn blackbody_spectrum(lambda_nm: f32, temp_k: f32) -> f32 {
     blackbody_spectrum_with(BlackbodyNorm::new(temp_k), lambda_nm)

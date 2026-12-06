@@ -458,6 +458,10 @@ export component RenderSettingsPanel inherits Rectangle {
                 value <=> RenderModel.c-axis-azimuth-deg;
                 changed => { RenderModel.settings-edited(); }
             }
+            if RenderModel.c-axis-biaxial-text != "": Text {
+                text: RenderModel.c-axis-biaxial-text;
+                font-size: 10px; color: Theme.text-muted; wrap: word-wrap;
+            }
             if RenderModel.c-axis-second-available: Switch {
                 text: "Second Axis";
                 enabled: RenderModel.c-axis-override && !RenderModel.link-material;

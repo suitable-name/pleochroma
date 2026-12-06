@@ -9,9 +9,9 @@ use crate::{
         base::{BaseAnalysis, outline_equal, outline_of, planes_hash},
         gate::{
             angle_failure, check, check_stone, check_with, facet_failure, name_failure,
-            orbit_failure, order_failure, relations_failure,
+            orbit_failure, order_failure, relations_failure, root_guard,
         },
-        types::{GateFailureKind, GateRules, MoveFamily},
+        types::{GateFailureKind, GateRules, GirdleState, MoveFamily},
     },
     manufacturability::ManufacturabilityWarning,
 };
@@ -276,6 +276,141 @@ fn a_new_tier_needs_a_name_of_its_own() {
 
     let fresh = with_added_tier(&base, "P9", -30.0);
     assert_eq!(name_failure(&base, &fresh), None);
+}
+
+/// The design with its whole crown moved down and its whole pavilion moved up by `shift` along
+/// the stone's axis. Each side moves as one piece (a tier at `angle_deg` comes `shift` times the
+/// cosine of its angle nearer the centre), so the band gets thinner by the same amount at every
+/// corner and a level girdle stays level; the girdle walls, and with them the outline, stay put.
+/// Scaling only some of the tiers moves the girdle corners by different amounts, and on the
+/// brilliant (a girdle a quarter of a percent of its width thick) that leaves it unlevel.
+fn squeezed(design: &Design, shift: f64) -> Design {
+    let mut moved = design.clone();
+    for (index, tier) in moved.tiers.iter_mut().enumerate() {
+        if index == GIRDLE {
+            continue;
+        }
+        if let MeetConstraint::ScaleReference(mast) = tier.constraint {
+            let nearer = shift * tier.angle_deg.to_radians().cos();
+            tier.constraint = MeetConstraint::ScaleReference(mast - nearer);
+        }
+    }
+    moved
+}
+
+/// A design whose girdle band keeps `ratio` of `parent`'s thinnest point, found by bisection over
+/// the shift of [`squeezed`] (a shift past the band leaves no band, which reads as zero).
+///
+/// The squeeze takes the same height off every corner, so the thinnest point loses the largest
+/// share: on the brilliant the corners are 0.005 thick and the whole band (the scallops between
+/// them included) 0.028, so a squeeze that keeps 0.85 of the corners keeps 0.97 of the band.
+fn thinned(parent: &BaseAnalysis, ratio: f64) -> Design {
+    let start = parent
+        .girdle_band
+        .expect("the brilliant has a girdle band")
+        .min_thickness;
+    let (mut low, mut high) = (0.0, 0.05);
+    for _ in 0..40 {
+        let mid = f64::midpoint(low, high);
+        let now = BaseAnalysis::build(&squeezed(&parent.design, mid), &diamond())
+            .and_then(|built| built.girdle_band)
+            .map_or(0.0, |band| band.min_thickness);
+        if now < ratio * start {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    squeezed(&parent.design, low)
+}
+
+/// The root guard passes a stone that was gated against the root itself.
+#[test]
+fn the_root_guard_passes_a_stone_gated_against_the_root() {
+    let base = brilliant_base();
+    let stone = check_stone(&base, &base.design, MoveFamily::Pair, GateRules::default())
+        .expect("the base passes its own gate");
+    assert_eq!(
+        root_guard(&base, &stone, GateRules::default(), false),
+        Ok(())
+    );
+}
+
+/// Step 3 of the root guard: more floating tiers than the root fail with the rule on only. The
+/// pinned brilliant already floats six of its tiers, so the stone floats those and one more.
+#[test]
+fn the_root_guard_counts_floating_tiers_against_the_root() {
+    let base = brilliant_base();
+    let mut stone = check_stone(&base, &base.design, MoveFamily::Pair, GateRules::default())
+        .expect("the base passes its own gate");
+    let mut more = base.floating.clone();
+    more.push(PAVILION_MAIN);
+    stone.gated.floating.clone_from(&more);
+    let failure = root_guard(&base, &stone, GateRules::default(), false)
+        .expect_err("one more floating tier than the root");
+    assert_eq!(failure.kind, GateFailureKind::MoreFloatingTiers);
+    assert_eq!(failure.tiers, more);
+    let relaxed = GateRules {
+        keep_meet_points: false,
+    };
+    assert_eq!(root_guard(&base, &stone, relaxed, false), Ok(()));
+}
+
+/// Step 4 of the root guard: a stone that is not level fails against a level root.
+#[test]
+fn the_root_guard_wants_a_level_girdle_when_the_root_has_one() {
+    let base = brilliant_base();
+    assert_eq!(base.girdle_state(), GirdleState::Level);
+    let mut stone = check_stone(&base, &base.design, MoveFamily::Pair, GateRules::default())
+        .expect("the base passes its own gate");
+    stone.gated.girdle = GirdleState::NotLevel;
+    let failure =
+        root_guard(&base, &stone, GateRules::default(), false).expect_err("the stone is not level");
+    assert_eq!(failure.kind, GateFailureKind::GirdleNotLevel);
+}
+
+/// Step 5 of the root guard: two steps that each keep 0.85 of the band's thinnest point drift
+/// under 0.8 of the root's, while each step alone passes against its own parent.
+#[test]
+fn the_root_guard_catches_a_girdle_thinned_in_two_steps() {
+    let root = brilliant_base();
+    let first = thinned(&root, 0.85);
+    let first_base = BaseAnalysis::build(&first, &diamond()).expect("the first step solves");
+    let second = thinned(&first_base, 0.85);
+    let one = check_stone(&root, &first, MoveFamily::Pair, GateRules::default())
+        .expect("the first step passes against the root");
+    assert_eq!(root_guard(&root, &one, GateRules::default(), false), Ok(()));
+    let two = check_stone(&first_base, &second, MoveFamily::Pair, GateRules::default())
+        .expect("the second step passes against its parent");
+    let failure = root_guard(&root, &two, GateRules::default(), false)
+        .expect_err("0.85 of 0.85 is under 0.8 of the root");
+    assert_eq!(failure.kind, GateFailureKind::GirdleThinnestPoint);
+}
+
+/// Step 5 of the root guard: an outline change passes only when the chain holds a girdle move.
+/// The girdle moves in, which thickens the band: moved out by as little as a thousandth, the
+/// brilliant's thin girdle loses more than a fifth at its thinnest point first.
+#[test]
+fn the_root_guard_allows_an_outline_change_only_with_a_girdle_move() {
+    let root = brilliant_base();
+    let mut narrower = root.design.clone();
+    narrower.tiers[GIRDLE].constraint = MeetConstraint::ScaleReference(0.999);
+    let own_base = BaseAnalysis::build(&narrower, &diamond()).expect("the narrower design solves");
+    let stone = check_stone(
+        &own_base,
+        &narrower,
+        MoveFamily::Girdle,
+        GateRules::default(),
+    )
+    .expect("the narrower design passes its own gate");
+    assert_eq!(stone.gated.girdle, root.girdle_state());
+    let failure = root_guard(&root, &stone, GateRules::default(), false)
+        .expect_err("the outline changed without a girdle move");
+    assert_eq!(failure.kind, GateFailureKind::OutlineChanged);
+    assert_eq!(
+        root_guard(&root, &stone, GateRules::default(), true),
+        Ok(())
+    );
 }
 
 /// The kinds of failure are numbered by the step of the blueprint they belong to.

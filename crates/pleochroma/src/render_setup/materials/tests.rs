@@ -632,6 +632,19 @@ fn round_brilliant_scaled(q: f32) -> Vec<GpuFacetPlane> {
         .collect()
 }
 
+/// The one-entry width cache serves the right width when designs alternate A, B, A.
+#[test]
+fn the_cached_width_equals_the_measured_width_across_alternating_designs() {
+    let design_a = round_brilliant_scaled(1.0);
+    let design_b = round_brilliant_scaled(2.0);
+    for planes in [&design_a, &design_b, &design_a] {
+        assert_eq!(
+            measure_model_width_cached(planes).map(f64::to_bits),
+            measure_model_width(planes).map(f64::to_bits)
+        );
+    }
+}
+
 /// One material of every kind that matters: a built-in `ModelUnit`, a toolbar color preset on
 /// Cubic Zirconia (`ModelUnit`), and a band color (`PerMm`).
 fn scale_test_materials() -> Vec<GemMaterial> {
@@ -705,31 +718,27 @@ fn doubling_physical_width_doubles_optical_depth_at_every_model_scale() {
     }
 }
 
-/// Prints the measured model width of each bundled `.asc` fixture, so the owner can see how far
+/// Prints the measured model width of each library test design, so the owner can see how far
 /// real designs sit from the reference width 2.0 (and so how far their colored renders move).
-/// Run with `--ignored --nocapture`; the fixtures are listed, not walked.
+/// Run with `--ignored --nocapture`; the designs come from the library
+/// (`pleochroma_vault::test_designs`) and a missing one is skipped.
 #[test]
-#[ignore = "prints the model widths of the bundled .asc fixtures; run with --ignored --nocapture"]
+#[ignore = "prints the model widths of the library test designs; run with --ignored --nocapture"]
 fn print_model_widths_of_bundled_asc_fixtures() {
     use crate::geometry::cuts::StandardGemCuts;
     use pleochroma_formats::asc::parse_asc;
+    use pleochroma_vault::test_designs::{self, TestDesign};
     let fixtures = [
-        (
-            "trichecker12",
-            include_str!("../../../tests/fixtures/asc/trichecker12.asc"),
-        ),
-        (
-            "forfun",
-            include_str!("../../../tests/fixtures/asc/forfun.asc"),
-        ),
-        (
-            "texasstar",
-            include_str!("../../../tests/fixtures/asc/texasstar.asc"),
-        ),
-        ("shah", include_str!("../../../tests/fixtures/asc/shah.asc")),
+        ("trichecker12", TestDesign::RoundTrichecker12),
+        ("forfun", TestDesign::ForFun),
+        ("texasstar", TestDesign::LargeTexasStar),
+        ("shah", TestDesign::ShahReplica),
     ];
-    for (name, content) in fixtures {
-        let schedule = parse_asc(content).expect("the bundled fixture parses");
+    for (name, design) in fixtures {
+        let Some(content) = test_designs::asc(design) else {
+            continue;
+        };
+        let schedule = parse_asc(&content).expect("the library design parses");
         let planes = StandardGemCuts::from_asc_schedule(&schedule);
         let width = measure_model_width(&planes);
         let ratio = width.map(|w| REFERENCE_MODEL_WIDTH / w);

@@ -3,7 +3,7 @@
 use super::UlpAccumulator;
 use crate::{
     optics::raytracer::environment::{TrayMirror, tray_shadow::pack_gpu_words_with_mirror},
-    renderer::gpu::{GpuContext, compute, frame::tray_shadow_source::TRAY_SHADOW_WGSL},
+    renderer::gpu::{GpuContext, compute},
 };
 use glam::Vec3;
 
@@ -67,10 +67,7 @@ pub fn run_tray_mirror_floor(
     let cases = build_tray_mirror_cases(4096);
     // The lookup prefix of the tray unit holds `tm_floor` and the binding; the environment
     // wrapper after it needs the production parameters, which this test kernel does not bind.
-    let lookup = TRAY_SHADOW_WGSL
-        .split("fn ts_environment(")
-        .next()
-        .expect("lookup prefix");
+    let lookup = super::tray_lookup_prefix();
     let source = format!(
         "{lookup}\n{}",
         include_str!("../../shaders/transport_functions/tray_mirror_check.wgsl")

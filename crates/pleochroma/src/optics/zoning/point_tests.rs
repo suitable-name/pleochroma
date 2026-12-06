@@ -3,120 +3,12 @@
 //! Property tests use a fixed seed (a splitmix64 generator, no dependency).
 
 use super::{
-    MAX_ZONES, Zone, ZoneAbsorption, ZoneFrame, ZoneKernel, ZoneKernelF32, ZoneShape,
-    ZonedAbsorption,
+    MAX_ZONES, ZoneFrame, ZoneKernel, ZoneKernelF32, ZoneShape, ZonedAbsorption,
+    test_support::{Rng, absorb, build, cube_shape, test_frame, unit},
 };
-use crate::optics::{
-    absorption::{AbsorptionBand, AbsorptionTensor},
-    materials::ametrine_zoning,
-};
-use glam::{DQuat, DVec3, Vec3};
+use crate::optics::materials::ametrine_zoning;
+use glam::{DVec3, Vec3};
 use std::f64::consts::FRAC_PI_2;
-
-struct Rng(u64);
-
-impl Rng {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    /// Uniform in [0, 1).
-    fn unit(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    fn point(&mut self, half: f64) -> DVec3 {
-        DVec3::new(
-            (2.0 * half).mul_add(self.unit(), -half),
-            (2.0 * half).mul_add(self.unit(), -half),
-            (2.0 * half).mul_add(self.unit(), -half),
-        )
-    }
-
-    fn direction(&mut self) -> DVec3 {
-        loop {
-            let v = self.point(1.0);
-            let l = v.length();
-            if l > 0.1 && l <= 1.0 {
-                return v / l;
-            }
-        }
-    }
-}
-
-fn unit(x: f64, y: f64, z: f64) -> DVec3 {
-    DVec3::new(x, y, z).normalize()
-}
-
-fn absorb(peak: f32) -> ZoneAbsorption {
-    ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(vec![AbsorptionBand::new(
-        550.0, 1.0e6, peak,
-    )]))
-}
-
-fn test_frame() -> ZoneFrame {
-    ZoneFrame {
-        rotation: DQuat::from_axis_angle(unit(1.0, 2.0, 3.0), 0.7),
-        translation: DVec3::new(0.3, -0.2, 0.5),
-    }
-}
-
-/// A base plus the given shapes in order, with `frame` and `softness`.
-fn build(shapes: Vec<ZoneShape>, frame: ZoneFrame, softness: f32) -> ZonedAbsorption {
-    let mut z = ZonedAbsorption::new(absorb(0.1));
-    z.frame = frame;
-    z.boundary_softness_mm = softness;
-    for (i, shape) in shapes.into_iter().enumerate() {
-        z.zones.push(Zone {
-            shape,
-            absorption: absorb(0.2 * (i + 1) as f32),
-        });
-    }
-    assert_eq!(z.validate(), Ok(()), "fixture must validate");
-    z
-}
-
-fn cube_shape(centre: DVec3, half: f64) -> ZoneShape {
-    let mut vertices = Vec::new();
-    for (sx, sy, sz) in [
-        (-1.0, -1.0, -1.0),
-        (1.0, -1.0, -1.0),
-        (1.0, 1.0, -1.0),
-        (-1.0, 1.0, -1.0),
-        (-1.0, -1.0, 1.0),
-        (1.0, -1.0, 1.0),
-        (1.0, 1.0, 1.0),
-        (-1.0, 1.0, 1.0),
-    ] {
-        vertices.push([
-            f64::mul_add(sx, half, centre.x),
-            f64::mul_add(sy, half, centre.y),
-            f64::mul_add(sz, half, centre.z),
-        ]);
-    }
-    let triangles = vec![
-        [0, 3, 2],
-        [0, 2, 1],
-        [4, 5, 6],
-        [4, 6, 7],
-        [0, 1, 5],
-        [0, 5, 4],
-        [3, 7, 6],
-        [3, 6, 2],
-        [0, 4, 7],
-        [0, 7, 3],
-        [1, 2, 6],
-        [1, 6, 5],
-    ];
-    ZoneShape::MeshShell {
-        vertices,
-        triangles,
-    }
-}
 
 fn analytic_shapes() -> Vec<(&'static str, Vec<ZoneShape>)> {
     vec![

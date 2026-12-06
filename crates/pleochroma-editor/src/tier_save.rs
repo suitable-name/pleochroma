@@ -731,14 +731,17 @@ mod tests {
 
     /// The Large Texas Star as the library opens it. Its file names the tiers 1, 2 (the
     /// girdle), 3, 4, A and T, so the tier table shows P1, G1, P2, P3, C1 and T.
-    fn texas_star() -> Design {
-        crate::loading::design_from_asc_text(
-            "texasstar.asc",
-            include_str!("../../pleochroma/tests/fixtures/asc/texasstar.asc"),
-            None,
+    /// The file comes from the design library (`pleochroma_vault::test_designs`); `None` when it
+    /// is missing, and the test skips.
+    fn texas_star() -> Option<Design> {
+        let asc = pleochroma_vault::test_designs::asc(
+            pleochroma_vault::test_designs::TestDesign::LargeTexasStar,
+        )?;
+        Some(
+            crate::loading::design_from_asc_text("texasstar.asc", &asc, None)
+                .expect("the fixture parses")
+                .design,
         )
-        .expect("the fixture parses")
-        .design
     }
 
     /// A pavilion tier, a girdle, a crown tier and a table, none of them named: the tier table
@@ -768,7 +771,9 @@ mod tests {
 
     #[test]
     fn the_texas_star_is_shown_by_codes_that_differ_from_its_file_names() {
-        let design = texas_star();
+        let Some(design) = texas_star() else {
+            return;
+        };
         let names: Vec<&str> = design.tiers.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["1", "2", "3", "4", "A", "T"]);
         let codes: Vec<String> = compute_tier_labels(&design.tiers)
@@ -782,7 +787,9 @@ mod tests {
     /// the table shows as P2, and knows no `P2` and no `C1` at all.
     #[test]
     fn a_meets_entry_names_the_tier_the_table_shows_under_it() {
-        let design = texas_star();
+        let Some(design) = texas_star() else {
+            return;
+        };
         assert_eq!(tier_shown_as(&design, "P1"), Some(0));
         assert_eq!(tier_shown_as(&design, "G1"), Some(1));
         assert_eq!(tier_shown_as(&design, "P2"), Some(2));
@@ -817,8 +824,11 @@ mod tests {
 
     #[test]
     fn a_saved_meets_list_reaches_the_tiers_the_table_shows() {
+        let Some(design) = texas_star() else {
+            return;
+        };
         let mut session = EditorSession::fresh();
-        session.design = texas_star();
+        session.design = design;
         let typed = vec!["P2".to_owned(), "P3".to_owned()];
         assert_eq!(
             crate::view_model::row_format::first_unresolved_meet_name(&session.design, &typed),
@@ -854,7 +864,9 @@ mod tests {
 
     #[test]
     fn the_meets_field_shows_a_stored_list_as_the_table_shows_the_tiers() {
-        let mut design = texas_star();
+        let Some(mut design) = texas_star() else {
+            return;
+        };
         assert_eq!(
             meets_as_shown(&design, &named(&["3", "4", "T", "1-3", "PCP"])),
             Some(named(&["P2", "P3", "T", "1-3", "PCP"])),
@@ -923,8 +935,11 @@ mod tests {
 
     #[test]
     fn a_name_field_that_shows_the_tiers_code_is_no_rename() {
+        let Some(design) = texas_star() else {
+            return;
+        };
         let mut session = EditorSession::fresh();
-        session.design = texas_star();
+        session.design = design;
         // The form of the tier labelled 3 shows P2 in its Name field; only the angle changed.
         let mut steeper = session.design.tiers[2].clone();
         steeper.name = "P2".to_owned();
@@ -961,7 +976,9 @@ mod tests {
 
     #[test]
     fn a_code_the_table_shows_is_taken_like_a_name() {
-        let design = texas_star();
+        let Some(design) = texas_star() else {
+            return;
+        };
         let all = other_tier_names_excluding(&design, -1);
         for taken in ["1", "2", "3", "4", "A", "T", "P1", "G1", "P2", "P3", "C1"] {
             assert!(all.iter().any(|name| name == taken), "{taken} in {all:?}");

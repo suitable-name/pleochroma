@@ -775,6 +775,38 @@ fn the_yellow_entry_is_a_strong_light_yellow_at_the_7_mm_face_up_path() {
     assert!(lab[2] > 45.0 && chroma > 45.0, "strongly yellow: {lab:?}");
 }
 
+/// An estimated entry cites a short, non-link, full-sentence first source (the shape of the rule
+/// `data/color_variants.toml` states; the meaning cannot be checked by a machine).
+#[test]
+fn an_estimated_entry_has_a_short_sentence_as_its_first_source() {
+    for variant in data::file_entries() {
+        let VariantProvenance::BuiltIn {
+            sources, estimated, ..
+        } = &variant.provenance
+        else {
+            panic!("a data entry is BuiltIn: {}", variant.key);
+        };
+        if !*estimated {
+            continue;
+        }
+        let first = sources.first().map_or("", String::as_str);
+        assert!(!first.is_empty(), "{}: no source", variant.key);
+        assert!(first.chars().count() <= 200, "{}: too long", variant.key);
+        assert!(!first.contains("http"), "{}: a link", variant.key);
+        assert!(first.ends_with('.'), "{}: not a sentence", variant.key);
+    }
+}
+
+/// A non-finite stone width is "not set": the swatch path is the 7 mm one.
+#[test]
+fn a_nan_stone_width_gives_the_default_swatch_path() {
+    let default = face_up_swatch_path(AbsorptionUnit::PerMm, 7.0);
+    assert_eq!(
+        face_up_swatch_path(AbsorptionUnit::PerMm, f32::NAN).to_bits(),
+        default.to_bits()
+    );
+}
+
 #[test]
 fn malformed_data_is_rejected_with_a_message() {
     let entry = |material: &str, key: &str| {
@@ -831,6 +863,45 @@ fn malformed_data_is_rejected_with_a_message() {
     let error = data::parse_all(&[("a.toml", one.as_str()), ("b.toml", one.as_str())])
         .expect_err("a key in two files");
     assert!(error.starts_with("b.toml: sapphire.across"), "{error}");
+}
+
+/// The data reader refuses a missing required field, an unknown field, a blank label and an
+/// empty source list (each by the message of its own check).
+#[test]
+fn data_with_a_missing_field_an_unknown_field_a_blank_label_or_no_sources_is_rejected() {
+    let entry = |label: &str, sources: &str, estimated: &str, extra: &str| {
+        format!(
+            "data_version = 1\n[[variant]]\nmaterial = \"Sapphire\"\nkey = \"sapphire.shape\"\n\
+             label = \"{label}\"\nunit = \"per_mm\"\nreference_path_mm = 7.0\n{estimated}{extra}\
+             sources = [{sources}]\n[variant.absorption]\npleochroic = true\n\
+             o_ray = [{{ center_nm = 500.0, width_nm = 30.0, peak = 0.1, shape = \"wavelength\" }}]\n\
+             e_ray = [{{ center_nm = 500.0, width_nm = 30.0, peak = 0.2, shape = \"wavelength\" }}]\n"
+        )
+    };
+    let good = entry("X", "\"s\"", "estimated = true\n", "");
+    assert!(data::parse(&good).is_ok(), "{:?}", data::parse(&good).err());
+    assert!(
+        data::parse(&entry("X", "\"s\"", "", "")).is_err(),
+        "missing estimated"
+    );
+    assert!(
+        data::parse(&entry(
+            "X",
+            "\"s\"",
+            "estimated = true\n",
+            "colour = \"x\"\n"
+        ))
+        .is_err(),
+        "unknown field"
+    );
+    assert!(
+        data::parse(&entry("  ", "\"s\"", "estimated = true\n", "")).is_err(),
+        "blank label"
+    );
+    assert!(
+        data::parse(&entry("X", "", "estimated = true\n", "")).is_err(),
+        "empty sources"
+    );
 }
 
 /// A band centre lies in 250 to 1300 nm and its sigma is below the energy of its centre. A data

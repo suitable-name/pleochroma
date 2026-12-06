@@ -133,8 +133,8 @@ component GemFacts inherits VerticalLayout {
 //    viewport toolbar and in the export dialogs, and "Back to design" ends it. The card's "..."
 //    menu holds RI Override (a click on the RI chip opens it too), New/Edit Material and, while a
 //    preview runs, Preview Color.
-//  * Size: one "Stone width" field, the design's girdle diameter (the Preform tab's Girdle
-//    Diameter is the same value).
+//  * Size: one "Girdle width" field, the design's girdle diameter (the Preform tab's Girdle
+//    width is the same value).
 //  * Material effects: inclusion haze, crystal axis, frosted girdle and edge rounding are stored
 //    in the design (`Edit::SetRenderEffects`); a drag is shown at once and written to the design
 //    when it pauses (`gui::editor::callbacks::tier_actions::viewport_material`).
@@ -347,7 +347,7 @@ export component StoneTab inherits VerticalLayout {
             spacing: 10px;
             Text {
                 width: 104px;
-                text: "Stone width";
+                text: "Girdle width";
                 font-size: 12px;
                 color: Theme.text-secondary;
                 vertical-alignment: center;
@@ -929,8 +929,8 @@ export component StoneTab inherits VerticalLayout {
         }
 
         // --- Size -----------------------------------------------------------------------
-        // One stone width: the design's girdle diameter. Typing sets it in the design (one undo
-        // step); the Preform tab's Girdle Diameter is the same value.
+        // One girdle width: the design's girdle diameter. Typing sets it in the design (one undo
+        // step); the Preform tab's Girdle Width is the same value.
         KitSection { label: "SIZE"; }
         VerticalLayout {
             spacing: 4px;
@@ -939,16 +939,16 @@ export component StoneTab inherits VerticalLayout {
                 height: 32px;
                 SettingLabel {
                     width: 104px;
-                    text: "Stone width";
-                    hint: "The width of the stone across the girdle in millimeters. A bigger\nstone is physically deeper in color (twice the width, twice the\noptical density); the built-in colors are tuned for about 7 mm. It\nis saved in the design, you can undo it, and it is the same value\nas the Girdle Diameter in the Preform tab. You can type arithmetic,\nfor example 6.5+0.25. Press Enter to apply; blank clears it.";
+                    text: "Girdle width";
+                    hint: "The width of the stone across the girdle in millimeters, the short\nside of a long outline. A bigger stone is physically deeper in color\n(twice the width, twice the optical density); the built-in colors are\ntuned for about 7 mm. It is saved in the design, you can undo it, and\nit is the same value as the Girdle Width in the Preform tab. You can type arithmetic,\nfor example 6.5+0.25. Press Enter to apply; blank clears it.";
                 }
                 LineEdit {
                     enabled: root.unlocked;
                     width: 110px;
                     text <=> EditorModel.girdle_diameter_mm;
                     placeholder-text: "not set";
-                    accessible-label: "Stone Width in Millimeters";
-                    accessible-description: "The design's girdle diameter. Press Enter to apply.";
+                    accessible-label: "Girdle Width in Millimeters";
+                    accessible-description: "The design's girdle width. Press Enter to apply.";
                     accepted => { EditorModel.apply_stone_width(EditorModel.girdle_diameter_mm); }
                     changed has-focus => {
                         EditorModel.text_focus = self.has-focus;
@@ -983,7 +983,7 @@ export component StoneTab inherits VerticalLayout {
                 accessible-role: AccessibleRole.text;
             }
             Text {
-                text: "The same value as Girdle Diameter in the Preform tab of the Tiers tab's inspector.";
+                text: "The same value as Girdle Width in the Preform tab of the Tiers tab's inspector.";
                 font-size: 10px;
                 color: Theme.text-muted;
                 wrap: word-wrap;

@@ -19,6 +19,12 @@
 //!
 //! The reader test fails while the file is missing, unreadable or empty.
 //!
+//! Three of the fixtures, Cam's Portuguese, the `CrackOtto` step cut and RBC-445, are other
+//! people's designs and come from the design library (`pleochroma_vault::test_designs`), not
+//! from the repository. When one is missing the golden covers the rest: the reader compares
+//! only the recorded lines of the designs it could solve, and the writer refuses to record an
+//! incomplete file.
+//!
 //! What the file pins: the 98 template lines are the constructors' own numbers (every template
 //! is a `ScaleReference` design), the `pinned:` lines are `parse_asc` reading each fixture's
 //! masts, and only the `meet:` lines pass through the solver's search. The file is the code's
@@ -32,36 +38,18 @@
 //! compared to a relative `1e-9`.
 
 use pleochroma_cut_core::{Design, PreformSpec, templates::TEMPLATES};
-use std::{fmt::Write as _, fs, path::PathBuf};
+use pleochroma_vault::test_designs::{self, TestDesign};
+use std::{collections::BTreeSet, fmt::Write as _, fs, path::PathBuf};
+
+/// How many fixture designs the golden covers besides the templates: seven `pinned:` and five
+/// `meet:`.
+const FIXTURE_DESIGNS: usize = 12;
 
 /// Pentalume, the published design.
 const PENTALUME: &str = include_str!("../src/design/girdle_level/pentalume.asc");
 
-/// Cam's Portuguese, verbatim.
-const CAMS_PORTUGUESE: &str = include_str!("../src/design/girdle_level/cams_portuguese.asc");
-
 /// Iris, the published design.
 const IRIS: &str = include_str!("../src/design/girdle_level/iris.asc");
-
-/// The 103-tier `CrackOtto` step cut.
-const CRACKOTTO_STEP: &str = include_str!("data/optimize_cost_probe_crackotto_step.asc");
-
-/// "RBC-445", 12 tiers with named meet references.
-const RBC_445: &str = "GemCad 5.0\ng 96 0.0\ny 3 y\nI 1.54\n\
-     H PC 13.156  RBC-445\n\
-     H Richard B Conley, Facets, Oct 2013 p10\n\
-     a -50.400000 0.61624001 92 n 1 68 60 36 28 4 G TCP\n\
-     a -48.900000 0.63552822 88 n 2 72 56 40 24 8 G TCP\n\
-     a -90.000000 0.91252100 92 n 3 68 60 36 28 4\n\
-     a -90.000000 0.96225045 88 n 4 72 56 40 24 8\n\
-     a -47.200000 0.59908304 95 n 5 65 63 33 31 1\n\
-     a -43.000000 0.64485570 86 n 6 74 54 42 22 10 G PCP\n\
-     a -47.266965 0.63949242 87 n 7 73 55 41 23 9\n\
-     a 31.000000 0.62509296 4 n A 28 36 60 68 92\n\
-     a 29.000000 0.62477630 8 n B 24 40 56 72 88\n\
-     a 28.100000 0.60078994 2 n C 30 34 62 66 94\n\
-     a 20.940747 0.56272062 14 n D 18 46 50 78 82\n\
-     a 0.000000 0.40674031 96 n E\n";
 
 /// The five-tier round brilliant of `tests/surface.rs`.
 const SURFACE_ROUND: &str = "GemCad 5.0\n\
@@ -107,8 +95,13 @@ fn meet_design(text: &str) -> Design {
 }
 
 /// Every design the golden covers, as `(name, design)` in a fixed order: the built-in templates
-/// in table order, then the fixtures.
+/// in table order, then the fixtures. A fixture from the design library that is missing is left
+/// out.
 fn golden_designs() -> Vec<(String, Design)> {
+    let cams_portuguese = test_designs::asc(TestDesign::CamsPortuguese);
+    let crackotto_step = test_designs::asc(TestDesign::CrackOttoStep);
+    // "RBC-445", 12 tiers with named meet references.
+    let rbc_445 = test_designs::asc(TestDesign::Rbc445);
     let mut designs: Vec<(String, Design)> = TEMPLATES
         .iter()
         .map(|spec| {
@@ -119,32 +112,37 @@ fn golden_designs() -> Vec<(String, Design)> {
         })
         .collect();
     for (name, text) in [
-        ("pinned: pentalume", PENTALUME),
-        ("pinned: cams_portuguese", CAMS_PORTUGUESE),
-        ("pinned: iris", IRIS),
-        ("pinned: crackotto_step", CRACKOTTO_STEP),
-        ("pinned: rbc_445", RBC_445),
-        ("pinned: surface_round", SURFACE_ROUND),
-        ("pinned: edit_round", EDIT_ROUND),
+        ("pinned: pentalume", Some(PENTALUME)),
+        ("pinned: cams_portuguese", cams_portuguese.as_deref()),
+        ("pinned: iris", Some(IRIS)),
+        ("pinned: crackotto_step", crackotto_step.as_deref()),
+        ("pinned: rbc_445", rbc_445.as_deref()),
+        ("pinned: surface_round", Some(SURFACE_ROUND)),
+        ("pinned: edit_round", Some(EDIT_ROUND)),
     ] {
-        designs.push((name.to_string(), pinned_design(text)));
+        if let Some(text) = text {
+            designs.push((name.to_string(), pinned_design(text)));
+        }
     }
     for (name, text) in [
-        ("meet: pentalume", PENTALUME),
-        ("meet: cams_portuguese", CAMS_PORTUGUESE),
-        ("meet: iris", IRIS),
-        ("meet: crackotto_step", CRACKOTTO_STEP),
-        ("meet: rbc_445", RBC_445),
+        ("meet: pentalume", Some(PENTALUME)),
+        ("meet: cams_portuguese", cams_portuguese.as_deref()),
+        ("meet: iris", Some(IRIS)),
+        ("meet: crackotto_step", crackotto_step.as_deref()),
+        ("meet: rbc_445", rbc_445.as_deref()),
     ] {
-        designs.push((name.to_string(), meet_design(text)));
+        if let Some(text) = text {
+            designs.push((name.to_string(), meet_design(text)));
+        }
     }
     designs
 }
 
-/// The golden text for the current solver: one `name`, `tier`, `mast bits` line per solved tier.
-fn golden_text() -> String {
+/// The golden text of `designs` for the current solver: one `name`, `tier`, `mast bits` line per
+/// solved tier.
+fn golden_text(designs: Vec<(String, Design)>) -> String {
     let mut text = String::new();
-    for (name, design) in golden_designs() {
+    for (name, design) in designs {
         match design.solve() {
             Ok(solved) => {
                 for (tier, solved_tier) in solved.iter().enumerate() {
@@ -169,7 +167,14 @@ fn write_meet_masts_golden() {
     let path = golden_path();
     let dir = path.parent().expect("the golden path has a directory");
     fs::create_dir_all(dir).expect("the data directory can be created");
-    let text = golden_text();
+    let designs = golden_designs();
+    assert_eq!(
+        designs.len(),
+        TEMPLATES.len() + FIXTURE_DESIGNS,
+        "the golden file needs every design: put the library designs in reach \
+         (`pleochroma_vault::test_designs`) before recording it"
+    );
+    let text = golden_text(designs);
     assert!(!text.is_empty(), "no design was solved");
     fs::write(&path, text).expect("the golden file can be written");
 }
@@ -226,9 +231,22 @@ fn solved_masts_match_the_golden_bit_for_bit() {
         "the golden file {} is empty",
         golden_path().display()
     );
-    let current = golden_text();
-    let recorded_lines: Vec<&str> = recorded.lines().collect();
+    let current = golden_text(golden_designs());
     let current_lines: Vec<&str> = current.lines().collect();
+    // A design from the design library that is missing writes no line: compare the designs that
+    // are present and skip the recorded lines of the others.
+    let present: BTreeSet<&str> = current_lines
+        .iter()
+        .filter_map(|line| line.split('\t').next())
+        .collect();
+    let recorded_lines: Vec<&str> = recorded
+        .lines()
+        .filter(|line| {
+            line.split('\t')
+                .next()
+                .is_some_and(|name| present.contains(name))
+        })
+        .collect();
     let mut differences = Vec::new();
     for line in 0..recorded_lines.len().max(current_lines.len()) {
         let want = recorded_lines.get(line).copied().unwrap_or("<missing>");

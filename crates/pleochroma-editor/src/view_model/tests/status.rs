@@ -162,7 +162,7 @@ fn status_text_reports_the_girdle_diameter_remedy_for_an_unresolvable_depth_targ
     let (text, is_problem) = status_text_and_is_problem(&state.design);
     assert!(is_problem);
     assert!(
-        text.contains("girdle diameter"),
+        text.contains("girdle width"),
         "expected TargetResolveError::MissingGirdleDiameter's own remedy \
          sentence in the status strip text, got: {text}"
     );

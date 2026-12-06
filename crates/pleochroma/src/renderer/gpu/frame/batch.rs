@@ -1,18 +1,21 @@
 //! The batch stepper, which traces a list of pictures back to back on the GPU.
 //!
 //! [`GpuFrameRenderer::batch_step`] and friends are driven by
-//! `renderer::gpu_backend::GpuBackend::try_accumulate_batch_cancellable`.
+//! `renderer::gpu_backend::GpuBackend::try_accumulate_batch_cancellable`. The stream
+//! (`renderer::gpu_backend::GpuBackend::open_stream`) uses the same chunk discipline through the
+//! methods of the `stream_ops` child module.
 //!
 //! # What "keeping the queue fed" means here
 //!
 //! The single-request path ([`GpuFrameRenderer::accumulate_turn`]) drains its one pending
 //! chunk before every return, so two pictures traced one after the other always leave the
 //! GPU idle for the host round trip between them. The stepper instead treats the whole
-//! batch as ONE chunk stream: chunk `k` of the stream is dispatched, THEN the previous
-//! chunk of the stream is drained -- whichever picture that previous chunk belonged to. The
-//! first chunk of picture `i + 1` is therefore queued before the last chunk of picture `i`
-//! is read back (the exact overlap [`GpuFrameRenderer::run_turn_chunks`] already has
-//! between chunks of ONE picture, extended across the boundary).
+//! batch as ONE chunk stream: chunk `k` of the stream is dispatched, THEN the oldest chunk of
+//! the stream is drained once `R` chunks are queued (`R` is [`GpuFrameRenderer::ring`], two
+//! unless a stream raised it) -- whichever picture that chunk belonged to. The first chunk of
+//! picture `i + 1` is therefore queued before the last chunk of picture `i` is read back (the
+//! exact overlap [`GpuFrameRenderer::run_turn_chunks`] already has between chunks of ONE
+//! picture, extended across the boundary), and with `R > 2` the GPU keeps `R - 1` chunks of work.
 //!
 //! # Why no second set of scene buffers is needed
 //!
@@ -27,11 +30,14 @@
 //! before uploading the next picture's scene.
 //!
 //! The per-chunk OUTPUT side (`outputs`/`pixel_outputs`/`staging`/`params_buffers`) is the
-//! existing two-slot ring, indexed by a batch-global chunk counter instead of the per-
-//! picture `chunk_index`, so consecutive chunks always land in different slots even across
-//! a picture boundary. [`GpuFrameRenderer::batch_begin_turn`] sizes the ring ONCE for the
-//! largest picture of the batch before anything is in flight, so no `ensure_*` call during
-//! the stream can replace a buffer a pending chunk still uses.
+//! ring of `R` slots, indexed by a batch-global chunk counter instead of the per-picture
+//! `chunk_index`, so consecutive chunks always land in different slots even across a picture
+//! boundary. [`GpuFrameRenderer::batch_begin_turn`] sizes the ring ONCE for the largest
+//! picture of the batch before anything is in flight, so no `ensure_*` call during the batch
+//! can replace a buffer a pending chunk still uses. A stream cannot know its largest picture;
+//! it asks [`GpuFrameRenderer::ring_need`] and [`GpuFrameRenderer::ring_holds`] before binding
+//! each picture and drains every pending chunk before [`GpuFrameRenderer::grow_ring`] (the ring
+//! barrier).
 //!
 //! # Determinism
 //!
@@ -41,9 +47,7 @@
 //! into its own zeroed scratch buffer, so a picture's result is bit-identical to running
 //! it alone.
 
-#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
-
-use std::sync::atomic::Ordering;
+use std::{collections::VecDeque, sync::atomic::Ordering};
 
 use glam::Vec3;
 
@@ -52,6 +56,11 @@ use super::{
     TurnSetup, accumulate::validate_turn_request, dispatch::chunk_pixels_for,
     renderer::GpuFrameRenderer,
 };
+
+#[cfg(not(target_arch = "wasm32"))]
+mod stream_ops;
+#[cfg(not(target_arch = "wasm32"))]
+pub use stream_ops::StreamBound;
 
 /// What one [`GpuFrameRenderer::batch_step`] learned about the pictures, in input order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,7 +109,8 @@ pub struct BatchState<'a> {
     cursor: ChunkCursor,
     /// Batch-global chunk counter: the output-slot ring index.
     global_chunk: usize,
-    pending: Option<BatchPending>,
+    /// The chunks queued but not yet read back, oldest first: at most `ring - 1` between steps.
+    pending: VecDeque<BatchPending>,
     setup: Option<BatchSetup<'a>>,
     /// The pipeline kind the output ring was sized for (see
     /// [`GpuFrameRenderer::batch_begin_turn`]).
@@ -115,7 +125,7 @@ impl BatchState<'_> {
             next_item: 0,
             cursor: ChunkCursor::default(),
             global_chunk: 0,
-            pending: None,
+            pending: VecDeque::new(),
             setup: None,
             sized_for: GpuPipelineKind::default(),
             finished: false,
@@ -146,7 +156,7 @@ impl GpuFrameRenderer {
         state: &mut BatchState<'a>,
     ) {
         debug_assert!(
-            state.pending.is_none(),
+            state.pending.is_empty(),
             "a turn must start with nothing in flight"
         );
         state.setup = None;
@@ -154,21 +164,38 @@ impl GpuFrameRenderer {
         state.sized_for = self.pipeline_kind;
     }
 
-    /// Grows the two-slot output ring to the largest picture of `requests`, using exactly
-    /// the sizing [`Self::prepare_turn`] applies per picture, so the per-picture
-    /// `ensure_*` calls inside it are no-ops while a chunk is in flight.
+    /// The per-slot buffer sizes one picture of `num_pixels` pixels at `spp` samples needs:
+    /// `(pixels, tuples)` per chunk, exactly the sizing [`Self::prepare_turn`] applies when it binds
+    /// the picture, so the `ensure_*` calls inside it are no-ops while the ring already holds them.
+    ///
+    /// `None` for a picture that dispatches nothing (no samples, no pixels) or that no dispatch can
+    /// hold (more samples per pixel than one dispatch takes; binding declines it).
+    pub(crate) fn ring_need(&self, num_pixels: usize, spp: u32) -> Option<(usize, usize)> {
+        let max_spp = super::MAX_WORKGROUPS_PER_DIMENSION * super::WORKGROUP_SIZE;
+        if spp == 0 || num_pixels == 0 || spp as usize > max_spp {
+            return None;
+        }
+        let budget = chunk_pixels_for(self.chunk_budget_bytes, spp, num_pixels);
+        let budget = self.cap_byte_budget_for_wavefront(budget, spp);
+        Some((budget, budget * spp as usize))
+    }
+
+    /// Grows the output ring to the largest picture of `requests`, using exactly the sizing
+    /// [`Self::prepare_turn`] applies per picture, so the per-picture `ensure_*` calls inside it
+    /// are no-ops while a chunk is in flight.
     fn batch_reserve(&mut self, requests: &[TurnRequest<'_>]) {
         let mut max_tuples = 0usize;
         let mut max_pixels = 0usize;
         for request in requests {
-            let num_pixels = request.scene.width as usize * request.scene.height as usize;
-            if request.spp == 0 || num_pixels == 0 || !request.scene.material.gpu_supported() {
+            if !request.scene.material.gpu_supported() {
                 continue;
             }
-            let budget = chunk_pixels_for(self.chunk_budget_bytes, request.spp, num_pixels);
-            let budget = self.cap_byte_budget_for_wavefront(budget, request.spp);
-            max_pixels = max_pixels.max(budget);
-            max_tuples = max_tuples.max(budget * request.spp as usize);
+            let num_pixels = request.scene.width as usize * request.scene.height as usize;
+            let Some((pixels, tuples)) = self.ring_need(num_pixels, request.spp) else {
+                continue;
+            };
+            max_pixels = max_pixels.max(pixels);
+            max_tuples = max_tuples.max(tuples);
         }
         if max_pixels == 0 {
             return;
@@ -182,9 +209,9 @@ impl GpuFrameRenderer {
 
     /// One step of the batch: queues at most one chunk of the picture at
     /// `state.next_item()` (preparing its scene first when it is a new picture or the
-    /// turn was just resumed), then reads back the chunk queued BEFORE it -- possibly the
-    /// last chunk of the previous picture. Pictures that finish are reported in `events`,
-    /// in input order.
+    /// turn was just resumed), then reads back the oldest queued chunk once the ring is full --
+    /// possibly the last chunk of an earlier picture. Pictures that finish are reported in
+    /// `events`, in input order.
     ///
     /// `scratches[i]` must be a zeroed buffer of picture `i`'s pixel count by the time a
     /// step first works on picture `i` (see `GpuBackend`'s provisioning); a picture's
@@ -194,7 +221,7 @@ impl GpuFrameRenderer {
     /// each chunk is queued. A picture whose last chunk is already queued when `cancel`
     /// fires still completes (the single path never polls after its last dispatch); the
     /// first picture that has not queued everything is cancelled, along with all later
-    /// ones, and its in-flight chunk is waited on but not summed.
+    /// ones, and its in-flight chunks are waited on but not summed.
     ///
     /// # Errors
     ///
@@ -232,7 +259,7 @@ impl GpuFrameRenderer {
         result
     }
 
-    /// Drains whatever chunk is still in flight (summing it) so another request can take
+    /// Drains whatever chunks are still in flight (summing them) so another request can take
     /// the renderer, reporting a picture that this completes. The batch-side twin of the
     /// final drain in [`Self::run_turn_chunks`].
     ///
@@ -260,7 +287,7 @@ impl GpuFrameRenderer {
     /// Settles a picture that never reaches the GPU and reports whether it did.
     ///
     /// Decided before the cancel poll, as the single path does: it returns `Done` or `Declined`
-    /// before its chunk loop polls `cancel`. A previous picture's last chunk is read back first
+    /// before its chunk loop polls `cancel`. The previous pictures' chunks are read back first
     /// so events stay in input order. A picture whose scratch buffer has the wrong length (or
     /// that no dispatch can hold) is declined like an unsupported one; summing into it would
     /// index out of bounds.
@@ -283,7 +310,7 @@ impl GpuFrameRenderer {
         if !(trivial || unusable) {
             return Ok(false);
         }
-        if state.pending.is_some() {
+        if !state.pending.is_empty() {
             self.drain_batch_pending(state, scratches, true, step)?;
             self.check_uncaptured_error()?;
             return Ok(true);
@@ -318,26 +345,16 @@ impl GpuFrameRenderer {
             self.check_uncaptured_error()?;
             return Ok(step);
         };
-        let num_pixels = request.scene.width as usize * request.scene.height as usize;
         if self.settle_unqueued_picture(request, scratches, state, &mut step)? {
             return Ok(step);
         }
 
-        // The single path's per-chunk cancel poll. A pending chunk that is the previous
-        // picture's last one belongs to a picture that finished dispatching, so it is
-        // kept; a pending chunk of the current picture is waited on and dropped.
+        // The single path's per-chunk cancel poll.
         if request
             .cancel
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
         {
-            let keep = state
-                .pending
-                .as_ref()
-                .is_some_and(|pending| pending.last_of_item);
-            self.drain_batch_pending(state, scratches, keep, &mut step)?;
-            step.events.push(BatchEvent::Cancelled(state.next_item));
-            state.finished = true;
-            self.check_uncaptured_error()?;
+            self.cancel_batch(scratches, state, &mut step)?;
             return Ok(step);
         }
 
@@ -355,11 +372,48 @@ impl GpuFrameRenderer {
             return Ok(step);
         }
 
-        // Queue this picture's next chunk, THEN read back the one queued before it.
-        let setup = state
-            .setup
-            .as_ref()
-            .expect("the setup above is populated for this picture");
+        // Queue this picture's next chunk, THEN read back the oldest one once the ring is full.
+        self.dispatch_batch_chunk(request, scratches, state, &mut step)?;
+        self.check_uncaptured_error()?;
+        Ok(step)
+    }
+
+    /// Ends the batch at a cancelled picture: waits on every queued chunk and reports the
+    /// picture and all later ones as cancelled.
+    ///
+    /// A queued chunk of an earlier picture belongs to a picture that finished dispatching, so it
+    /// is summed; a queued chunk of the current picture is waited on and dropped.
+    fn cancel_batch(
+        &mut self,
+        scratches: &mut [Vec<Vec3>],
+        state: &mut BatchState<'_>,
+        step: &mut BatchStep,
+    ) -> Result<(), GpuFrameError> {
+        let current = state.next_item;
+        while let Some(pending) = state.pending.pop_front() {
+            let keep = pending.item != current;
+            self.drain_one(pending, scratches, keep, step)?;
+        }
+        step.events.push(BatchEvent::Cancelled(current));
+        state.finished = true;
+        self.check_uncaptured_error()
+    }
+
+    /// Queues the next chunk of the picture at `state.next_item` (its setup is in place) and,
+    /// once `R` chunks are queued, reads back the oldest.
+    fn dispatch_batch_chunk<'a>(
+        &mut self,
+        request: &TurnRequest<'a>,
+        scratches: &mut [Vec<Vec3>],
+        state: &mut BatchState<'a>,
+        step: &mut BatchStep,
+    ) -> Result<(), GpuFrameError> {
+        let num_pixels = request.scene.width as usize * request.scene.height as usize;
+        let Some(setup) = state.setup.as_ref() else {
+            return Err(GpuFrameError::InvalidRequest(
+                "the batch picture has no setup".to_string(),
+            ));
+        };
         let first_pixel = state.cursor.first_pixel;
         let chunk_pixels = Self::next_chunk_pixels(
             self.ns_per_tuple_ema,
@@ -369,10 +423,11 @@ impl GpuFrameRenderer {
         );
         let pixels_this_chunk = chunk_pixels.min(num_pixels - first_pixel);
         self.ensure_chunk_engine(&setup.state, pixels_this_chunk);
-        let frame_buffers = self
-            .scene_buffers
-            .as_ref()
-            .expect("prepare_turn stored the scene buffers");
+        let Some(frame_buffers) = self.scene_buffers.as_ref() else {
+            return Err(GpuFrameError::InvalidRequest(
+                "the batch picture has no scene buffers".to_string(),
+            ));
+        };
         let chunk = self.dispatch_chunk(
             &setup.state,
             frame_buffers,
@@ -382,7 +437,7 @@ impl GpuFrameRenderer {
         )?;
         let next_first_pixel = first_pixel + pixels_this_chunk;
         let last_of_item = next_first_pixel >= num_pixels;
-        let previous = state.pending.replace(BatchPending {
+        state.pending.push_back(BatchPending {
             chunk,
             item: state.next_item,
             spp: request.spp,
@@ -398,11 +453,13 @@ impl GpuFrameRenderer {
             state.cursor.first_pixel = next_first_pixel;
             state.cursor.chunk_index += 1;
         }
-        if let Some(previous) = previous {
-            self.drain_one(previous, scratches, true, &mut step)?;
+        while state.pending.len() >= self.ring {
+            let Some(oldest) = state.pending.pop_front() else {
+                break;
+            };
+            self.drain_one(oldest, scratches, true, step)?;
         }
-        self.check_uncaptured_error()?;
-        Ok(step)
+        Ok(())
     }
 
     /// Uploads the scene of the picture at `state.next_item` unless that is already done
@@ -452,8 +509,8 @@ impl GpuFrameRenderer {
         }
     }
 
-    /// Reads back the pending chunk, if any. `sum: false` waits for it but throws its
-    /// samples away (the cancelled picture's chunk).
+    /// Reads back every queued chunk, oldest first. `sum: false` waits for them but throws their
+    /// samples away.
     fn drain_batch_pending(
         &mut self,
         state: &mut BatchState<'_>,
@@ -461,9 +518,10 @@ impl GpuFrameRenderer {
         sum: bool,
         step: &mut BatchStep,
     ) -> Result<(), GpuFrameError> {
-        state.pending.take().map_or(Ok(()), |pending| {
-            self.drain_one(pending, scratches, sum, step)
-        })
+        while let Some(pending) = state.pending.pop_front() {
+            self.drain_one(pending, scratches, sum, step)?;
+        }
+        Ok(())
     }
 
     /// Reads back one chunk into its own picture's scratch, reporting the picture as

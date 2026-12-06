@@ -65,6 +65,15 @@
 //! - `lj7_studio_ring_collect_megakernel`, `lj7_studio_ring_branching_megakernel`,
 //!   `lj7_studio_light_tent_megakernel`, `lj7_studio_iso_hemisphere_megakernel`.
 //!
+//! Variants the plain frame cases leave out (192x144 pixels, 8 samples, 32 bounces):
+//!
+//! - `lk_tray_mirror_megakernel`: the glossy tray under a lit backdrop, which compiles the tray
+//!   variant of the megakernel (the mirror, the backdrop and the floor bounce).
+//! - `lk_bragg_opal_megakernel`: an opal with its default play-of-color structure (Bragg domains,
+//!   delta tracking inside the stone).
+//! - `lk_whitted_gpu_frame`: the Ray-Traced (Whitted) GPU renderer on a 320x240 frame with four
+//!   taps; the scene is uploaded once outside the timed closure.
+//!
 //! The estimator check's pipeline compile (a check item) has no case: its dispatch exists only
 //! with the cargo feature `gpu-self-test`.
 //!
@@ -96,8 +105,9 @@
 //! `PLEOCHROMA_STAGED` and `PLEOCHROMA_SORTED`: the frame cases pin their engine and ignore both,
 //! but the hybrid cases and the live pass follow them. The estimator is the one the applications
 //! run (`Estimator::APP_DEFAULT`), except on the legacy wavefront, which only runs `Branching`.
-//! A sorted-wavefront case on a device that declines the sorted engine silently times the
-//! megakernel instead (the decline is logged at warn level by the renderer).
+//! A sorted-wavefront case on a device that declines the sorted engine prints one skip line and
+//! times nothing (`GpuFrameRenderer::has_declined_sorted`, read after the warm-up frame; the
+//! renderer also logs the decline at warn level).
 
 use std::sync::atomic::AtomicBool;
 
@@ -108,21 +118,26 @@ use pleochroma::{
     optics::{
         GemMaterial,
         absorption::{AbsorptionBand, AbsorptionTensor},
+        fluorescence::Fluorescence,
+        inclusions::bragg::StructureSpec,
         raytracer::{
-            Camera, DEFAULT_MAX_BOUNCES, Estimator, LightingPreset, set_default_estimator,
-            surface::SurfaceScene,
+            BACKDROP_GREY, Camera, DEFAULT_MAX_BOUNCES, Estimator, LightingPreset,
+            environment::TrayMirror, set_default_estimator, surface::SurfaceScene,
         },
         zoning::{Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption},
     },
     renderer::{
         adaptive::LiveTiles,
+        engine::RayOptions,
+        frame_scene::FrameScene,
         gpu::{
             GpuContext, GpuFrameRenderer, GpuFrameScene, GpuPipelineKind,
             event_wavefront::EventWavefrontRenderer,
             frame::{SortedSettings, SortedSwitch, classify_material, material_class},
             hybrid::{HybridScratch, HybridSplit, cpu_accumulate, render_hybrid_in},
         },
-        gpu_backend::{GpuAccumulate, GpuBackend, GpuSceneRef},
+        gpu_backend::{GpuAccumulate, GpuBackend, GpuSceneRef, whitted::WhittedGpuBackend},
+        whitted::WhittedPrep,
     },
 };
 
@@ -226,6 +241,8 @@ struct FrameCase {
     chunk_budget: Option<usize>,
     /// Whether the chunk timing is forgotten before every frame.
     cold_ramp: bool,
+    /// Whether a lit backdrop with the glossy tray mirror is attached to the rig.
+    tray: bool,
 }
 
 impl FrameCase {
@@ -251,6 +268,7 @@ impl FrameCase {
             engine,
             chunk_budget: None,
             cold_ramp: false,
+            tray: false,
         }
     }
 
@@ -376,7 +394,14 @@ fn run_frames(bencher: Bencher, case: &str, spec: &FrameCase) {
         facet_finishes: &[],
         material: &spec.material,
         max_bounces: spec.max_bounces,
-        environment: spec.preset.studio(1.0, 0.85, 0.95),
+        environment: if spec.tray {
+            spec.preset
+                .studio(1.0, 0.85, 0.95)
+                .with_backdrop(BACKDROP_GREY)
+                .with_tray_mirror(TrayMirror::new(-1.0, 0.04))
+        } else {
+            spec.preset.studio(1.0, 0.85, 0.95)
+        },
     };
     let mut accum = vec![Vec3::ZERO; pixel_count(spec.width, spec.height)];
     if let Err(error) = renderer.accumulate_with_tools(&scene, &spec.tools, 0, spec.spp, &mut accum)
@@ -385,6 +410,10 @@ fn run_frames(bencher: Bencher, case: &str, spec: &FrameCase) {
         return;
     }
     assert_frame_valid(case, &accum);
+    if spec.engine == Engine::Sorted && renderer.has_declined_sorted() {
+        println!("{case}: skipped, the device declines the sorted engine");
+        return;
+    }
     let mut iteration = 0u32;
     bencher.bench_local(|| {
         iteration = iteration.wrapping_add(1);
@@ -1472,4 +1501,98 @@ fn lj7_studio_iso_hemisphere_megakernel(bencher: Bencher) {
             ..FrameCase::new(diamond(), Engine::Megakernel)
         },
     );
+}
+
+/// The megakernel under the ring rig with a lit backdrop and the glossy tray mirror.
+///
+/// The tray classes are left out of the other cases: this one compiles the tray variant of the
+/// megakernel, whose floor bounce and backdrop terms the plain frames never run.
+#[divan::bench(sample_count = 10)]
+fn lk_tray_mirror_megakernel(bencher: Bencher) {
+    run_frames(
+        bencher,
+        "lk_tray_mirror_megakernel",
+        &FrameCase {
+            tray: true,
+            ..FrameCase::new(diamond(), Engine::Megakernel)
+        },
+    );
+}
+
+/// An opal with its default play-of-color structure: Bragg domains inside the stone.
+fn bragg_opal() -> GemMaterial {
+    let opal = GemMaterial::by_name("Opal").expect("Opal is a built-in material");
+    let spec = StructureSpec::default_for("Opal").expect("Opal has a default structure");
+    opal.with_structure_spec(&spec)
+}
+
+/// The plain megakernel on an opal with its default Bragg structure.
+///
+/// The structure adds the delta-tracking walk and the domain lookup to every interior segment, a
+/// cost the Diamond and Sapphire cases never pay.
+#[divan::bench(sample_count = 10)]
+fn lk_bragg_opal_megakernel(bencher: Bencher) {
+    run_frames(
+        bencher,
+        "lk_bragg_opal_megakernel",
+        &FrameCase::new(bragg_opal(), Engine::Megakernel),
+    );
+}
+
+/// The Ray-Traced (Whitted) GPU renderer on a 320x240 frame of Diamond with four taps.
+///
+/// The scene is prepared and uploaded once; the timed call dispatches the four taps over every
+/// pixel and reads the sums back. Every iteration traces the same tap indices.
+#[divan::bench(sample_count = 10)]
+fn lk_whitted_gpu_frame(bencher: Bencher) {
+    let case = "lk_whitted_gpu_frame";
+    let (backend, decline) = WhittedGpuBackend::acquire_with_diagnostics();
+    if let Some(reason) = decline {
+        println!("{case}: skipped, no usable Ray-Traced GPU backend ({reason})");
+        return;
+    }
+    let (width, height, taps) = (320u32, 240u32, 4u32);
+    let camera = Camera::new(0.60, 0.45, 2.4, 42.0);
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let material = diamond();
+    let scene = FrameScene {
+        camera: &camera,
+        width,
+        height,
+        planes: &planes,
+        facet_finishes: &[],
+        material: &material,
+        max_bounces: HIGH_BOUNCES,
+        environment: LightingPreset::RingLights.studio(1.0, 0.85, 0.95),
+    };
+    let options = RayOptions {
+        aa_taps: 4,
+        fire: true,
+    };
+    let Ok(prep) = WhittedPrep::new(&scene, Fluorescence::none(), options) else {
+        println!("{case}: skipped, the Ray-Traced renderer declines the scene");
+        return;
+    };
+    let Ok(prepared) = backend.prepare_cancellable(&scene, &[], &prep, &|| false) else {
+        println!("{case}: skipped, the Ray-Traced upload was declined");
+        return;
+    };
+    let mut accum = vec![Vec3::ZERO; pixel_count(width, height)];
+    if backend.try_accumulate_prepared_cancellable(&prepared, 0, taps, &mut accum, &|| false)
+        != GpuAccumulate::Done
+    {
+        println!("{case}: skipped, the warm-up frame was declined");
+        return;
+    }
+    assert_frame_valid(case, &accum);
+    bencher.bench_local(|| {
+        let outcome = backend.try_accumulate_prepared_cancellable(
+            black_box(&prepared),
+            0,
+            taps,
+            &mut accum,
+            &|| false,
+        );
+        black_box((outcome, accum.first().copied()))
+    });
 }

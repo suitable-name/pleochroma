@@ -334,6 +334,45 @@ peer opens. A stale value only costs the first frames: the estimator corrects it
 twice a frame at 4K). They are released when a request ends, after eight raw payloads in
 a row, and whenever the chosen encoding changes.
 
+### Streaming batch previews (the stream hub)
+
+`worker` builds with the `gpu` feature (`src/serve/stream_hub.rs`). One `StreamHub` is
+created at `serve` start beside the `Arc<GpuBackend>` and holds the process's single
+`GpuStream`. Each connection that serves `BatchRenderRequest`s registers a `HubHandle`
+with a bounded sub-queue (capacity = its credits). A pump thread moves items from the
+non-empty sub-queues into the stream round-robin; a router thread reads the stream's
+outcomes (one per accepted item, in submission order) and delivers each to the connection,
+request and item that asked. The routing and the round-robin are pure (`stream_hub/mux.rs`)
+and tested without a GPU.
+
+```mermaid
+flowchart LR
+    subgraph C1["connection A"]
+        P1["prep thread<br/>check, pose, tray, camera"] --> Q1["sub-queue<br/>(credits)"]
+        K1["collector"] --> E1["encoder"]
+        U1["CPU thread"] --> E1
+    end
+    subgraph C2["connection B"]
+        P2["prep thread"] --> Q2["sub-queue"]
+        K2["collector"] --> E2["encoder"]
+    end
+    Q1 --> Pump["pump<br/>(round-robin)"]
+    Q2 --> Pump
+    Pump --> S["GpuStream"]
+    S --> R["router<br/>(outcome to connection)"]
+    R --> K1
+    R --> K2
+    K1 -. "Declined / DeviceLost" .-> U1
+```
+
+An item the stream declines, or answers `DeviceLost`, is traced on the connection's CPU
+thread from the prepared scene it kept; after a device loss the router retries
+`open_stream` every 2 s. Credits (`R` is the stream's real ring depth,
+`GpuBackend::stream_ring`): `min(2R + 4, 4 * (2R + 4) / active)`, at least 4, sent in
+`WELCOME.batch_credits`; the connection admits a batch only while its outstanding items
+plus the batch's fit (`admits_items`). A batch ends (`BATCH_DONE`) after its last item's
+answer.
+
 ### GPU
 
 Optional, off by default:

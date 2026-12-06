@@ -25,6 +25,22 @@ fn rows_with_a_non_positive_centre_are_dropped() {
     assert_eq!(none.absorption.o_ray, [] as [AbsorptionBand; 0]);
 }
 
+/// A non-positive or non-finite width or amplitude drops its row, like a bad centre.
+#[test]
+fn rows_with_a_bad_width_or_amplitude_are_dropped() {
+    for bad in [0.0, -10.0, f32::NAN, f32::INFINITY] {
+        for rows in [
+            [[550.0, bad, 0.2], [540.0, 2000.0, 0.1]],
+            [[550.0, 45.0, bad], [540.0, 2000.0, 0.1]],
+        ] {
+            let material = GemMaterial::sapphire().with_body_color_bands(&rows, 1.0);
+            let kept = &material.absorption.o_ray;
+            assert_eq!(kept.len(), 1, "bad value {bad}, rows {rows:?}");
+            assert_eq!(kept[0].center_nm, 540.0);
+        }
+    }
+}
+
 #[test]
 fn valid_seven_band_rows_are_unchanged() {
     let bands = body_color_bands([0.2; 7]);

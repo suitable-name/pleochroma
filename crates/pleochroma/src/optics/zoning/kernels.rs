@@ -169,19 +169,14 @@ impl ToF32 for f64 {
     }
 }
 
+/// The third argument lists the lints this instantiation expects: a lint that fires for only one
+/// of the two float types stays out of the other's list, and the clippy run reports any entry that
+/// no longer fires.
 macro_rules! zone_kernel_impl {
-    ($modname:ident, $f:ty, $pi:expr) => {
-        #[allow(
-            clippy::unnecessary_cast,
-            clippy::suboptimal_flops,
-            clippy::excessive_precision,
-            clippy::needless_range_loop,
-            clippy::many_single_char_names,
-            clippy::too_many_lines,
-            clippy::cast_lossless,
-            clippy::float_cmp,
-            clippy::manual_memcpy,
-            dead_code
+    ($modname:ident, $f:ty, $pi:expr, [$($lint:path),+ $(,)?]) => {
+        #[expect(
+            $($lint,)+
+            reason = "one source for the f64 reference and the f32 WGSL twin: no fma, fixed op order"
         )]
         pub(super) mod $modname {
             use super::{
@@ -200,10 +195,10 @@ macro_rules! zone_kernel_impl {
             const GL_X: [F; 8] = [
                 -0.960_289_856_497_536_3,
                 -0.796_666_477_413_626_7,
-                -0.525_532_409_916_329_0,
+                -0.525_532_409_916_329,
                 -0.183_434_642_495_649_8,
                 0.183_434_642_495_649_8,
-                0.525_532_409_916_329_0,
+                0.525_532_409_916_329,
                 0.796_666_477_413_626_7,
                 0.960_289_856_497_536_3,
             ];
@@ -212,8 +207,8 @@ macro_rules! zone_kernel_impl {
                 0.101_228_536_290_376_3,
                 0.222_381_034_453_374_5,
                 0.313_706_645_877_887_3,
-                0.362_683_783_378_362_0,
-                0.362_683_783_378_362_0,
+                0.362_683_783_378_362,
+                0.362_683_783_378_362,
                 0.313_706_645_877_887_3,
                 0.222_381_034_453_374_5,
                 0.101_228_536_290_376_3,
@@ -593,8 +588,10 @@ macro_rules! zone_kernel_impl {
             }
 
             /// [`depth`] with the segment's projection `q` (from [`segment_q`]) already computed.
-            // The WGSL port is sqrt(q.x * q.x + q.y * q.y); hypot would round differently.
-            #[allow(clippy::imprecise_flops)]
+            #[expect(
+                clippy::imprecise_flops,
+                reason = "the WGSL port is sqrt(x*x + y*y); hypot rounds differently"
+            )]
             fn depth_with(z: &Flat, p0: V3, dv: V3, segment: ([F; 2], [F; 2]), t: F) -> F {
                 let (q0, qd) = segment;
                 match z.kind {
@@ -908,8 +905,22 @@ macro_rules! zone_kernel_impl {
     };
 }
 
-zone_kernel_impl!(k64, f64, std::f64::consts::PI);
-zone_kernel_impl!(k32, f32, std::f32::consts::PI);
+zone_kernel_impl!(
+    k64,
+    f64,
+    std::f64::consts::PI,
+    [clippy::suboptimal_flops, clippy::cast_lossless, dead_code]
+);
+zone_kernel_impl!(
+    k32,
+    f32,
+    std::f32::consts::PI,
+    [
+        clippy::suboptimal_flops,
+        clippy::excessive_precision,
+        dead_code
+    ]
+);
 
 /// Partition of `[0, 1]` for the dynamic sharp path (used when a mesh shell is present):
 /// `spans[j]` are the sorted spans of shaped zone `j`, all inside `[0, 1]`.

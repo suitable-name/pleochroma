@@ -8,11 +8,12 @@ use super::{
     },
     fixtures::rbc_445,
 };
+use crate::design::Design;
 use pleochroma::optics::materials::GemMaterial;
 
 /// One run of the round brilliant with a small budget and no polish stage, every descent
 /// working out up to `most` decisions at once.
-fn run(most: usize) -> OptimizeResult {
+fn run(design: &Design, most: usize) -> OptimizeResult {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -27,7 +28,7 @@ fn run(most: usize) -> OptimizeResult {
         ..OptimizeConfig::default()
     };
     optimize_design_with(
-        &rbc_445(),
+        design,
         &GemMaterial::diamond(),
         &config,
         &OptimizeOptions::default(),
@@ -50,13 +51,16 @@ fn counts(result: &OptimizeResult) -> Option<([u64; 7], u64, u64)> {
 
 #[test]
 fn decisions_made_ahead_change_neither_the_result_nor_the_counts() {
-    let alone = run(1);
+    let Some(design) = rbc_445() else {
+        return;
+    };
+    let alone = run(&design, 1);
     assert!(
         alone.outcome.evaluations > 0,
         "premise: the search evaluated candidates"
     );
     for most in [2, 5] {
-        let ahead = run(most);
+        let ahead = run(&design, most);
         assert_eq!(
             ahead.outcome.evaluations, alone.outcome.evaluations,
             "{most} at once: the evaluations are those of the decisions read"

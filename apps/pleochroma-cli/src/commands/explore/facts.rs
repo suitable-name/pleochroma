@@ -23,6 +23,8 @@ pub(super) struct TriedTotals {
     pub(super) sensitive: usize,
     /// The designs worse than the base.
     pub(super) worse: usize,
+    /// The designs the same as one tried earlier in the run (a run of several steps).
+    pub(super) same: usize,
     /// The paths shown.
     pub(super) shown: usize,
 }
@@ -43,16 +45,29 @@ pub(super) fn tried_totals(tried: &TriedSummary) -> TriedTotals {
             .map(|family| family.too_sensitive)
             .sum(),
         worse: tried.families.iter().map(|family| family.worse).sum(),
+        same: tried
+            .families
+            .iter()
+            .map(|family| family.same_as_earlier)
+            .sum(),
         shown: tried.families.iter().map(|family| family.shown).sum(),
     }
 }
 
 /// The what-was-tried line: "11 move types, 214 designs tried: 31 could not be cut to meet
 /// points, 9 too sensitive to cutting error, 166 worse than your design, 8 shown."
+///
+/// A run of several steps that met designs it had tried before adds "4 same as an earlier design"
+/// before the worse count, as the app's line does.
 pub(super) fn tried_line(totals: &TriedTotals) -> String {
+    let same = if totals.same > 0 {
+        format!("{} same as an earlier design, ", totals.same)
+    } else {
+        String::new()
+    };
     format!(
         "{}, {} tried: {} could not be cut to meet points, {} too sensitive to cutting error, \
-         {} worse than your design, {} shown.",
+         {same}{} worse than your design, {} shown.",
         count_noun(totals.families, "move type", "move types"),
         count_noun(totals.designs, "design", "designs"),
         totals.gate,

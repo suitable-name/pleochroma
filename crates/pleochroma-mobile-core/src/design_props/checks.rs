@@ -433,7 +433,7 @@ impl PreformField {
             Self::HalfWidth => "Half-width",
             Self::LengthOverWidth => "Length/width",
             Self::Depth => "Depth",
-            Self::GirdleMm => "Girdle diameter",
+            Self::GirdleMm => "Girdle width",
             Self::SpecificGravity => "Specific gravity",
         }
     }

@@ -4,7 +4,8 @@ use super::{
     error::GemParseError,
     model::{GemDesign, GemFacet},
 };
-use crate::encoding::{decode_windows_1252_or_utf8, windows_1252_char};
+use crate::encoding::{UTF8_BOM, decode_windows_1252_or_utf8, windows_1252_char};
+use std::borrow::Cow;
 
 /// A facet plane vector whose length lies outside `MIN_PLANE_NORM..=MAX_PLANE_NORM` is
 /// rejected. The length is the reciprocal of the facet's distance from the centre (the
@@ -130,16 +131,22 @@ impl<'a> Reader<'a> {
         };
         let raw = self.take(len, expected)?;
         if self.windows_1252_only {
+            // A byte-order mark is dropped here as in the UTF-8 reading, so a string reads the
+            // same whichever way the file's strings are decoded.
+            let raw = raw.strip_prefix(UTF8_BOM).unwrap_or(raw);
             return Ok(raw.iter().map(|&byte| windows_1252_char(byte)).collect());
         }
+        let text = decode_windows_1252_or_utf8(raw);
         if !raw.is_ascii() {
-            if std::str::from_utf8(raw).is_ok() {
+            // A byte-order mark is itself valid UTF-8, so the decoder borrows exactly when the
+            // string is valid UTF-8.
+            if matches!(text, Cow::Borrowed(_)) {
                 self.saw_utf8_text = true;
             } else {
                 self.saw_other_text = true;
             }
         }
-        Ok(decode_windows_1252_or_utf8(raw).into_owned())
+        Ok(text.into_owned())
     }
 
     /// Finishes a .NET 7-bit varint whose first byte `first` had bit 7 set.
@@ -175,6 +182,9 @@ impl<'a> Reader<'a> {
 /// byte had bit 7 set, the file is read again with .NET 7-bit varint lengths and
 /// that reading is accepted only if it frames the whole file; otherwise the first
 /// error is returned.
+///
+/// A varint reading that frames to the end of the file is accepted even when the byte
+/// failure was elsewhere; the result can then differ from the byte reading.
 ///
 /// A string is read as UTF-8 when its bytes are valid UTF-8 and as Windows-1252
 /// otherwise. If a file mixes the two (the format is ANSI, so a UTF-8 reading is a

@@ -22,9 +22,9 @@ use crate::{
 #[cfg(any(test, feature = "gpu-self-test"))]
 use super::bind_groups::{TransportDispatchArgs, build_bind_group};
 use super::{
-    ChunkFrameState, ChunkSlotResources, FIRST_DISPATCH_MAX_TUPLES, FLOATS_PER_TUPLE,
-    GpuPipelineKind, MAX_WORKGROUPS_PER_DIMENSION, MIN_CHUNK_BYTES, PendingChunk, TARGET_CHUNK_MS,
-    WORKGROUP_SIZE,
+    CHUNK_TIMING_EMA_ALPHA, ChunkFrameState, ChunkSlotResources, FIRST_DISPATCH_MAX_TUPLES,
+    FLOATS_PER_TUPLE, GpuPipelineKind, MAX_WORKGROUPS_PER_DIMENSION, MIN_CHUNK_BYTES, PendingChunk,
+    TARGET_CHUNK_MS, WORKGROUP_SIZE,
     bind_groups::{
         WavefrontPipelines, WavefrontRoundBindGroups, build_chunk_bind_group,
         build_wavefront_round_bind_groups, exclusive_prefix_sum, wavefront_generate_bindings,
@@ -39,6 +39,22 @@ use super::{
 /// overflow here is a bug, not an input.
 pub(super) fn count_u32(count: usize) -> u32 {
     u32::try_from(count).expect("a chunk's pixel and tuple counts fit u32")
+}
+
+/// The chunk-timing estimate after a chunk that took `measured` ns per ray tuple: the first
+/// measurement as it is, then an exponential moving average ([`CHUNK_TIMING_EMA_ALPHA`]).
+pub(super) fn blend_ns_per_tuple(previous: Option<f64>, measured: f64) -> f64 {
+    previous.map_or(measured, |prev| {
+        CHUNK_TIMING_EMA_ALPHA.mul_add(measured - prev, prev)
+    })
+}
+
+/// The ring slot chunk `chunk_index` uses in a ring of `ring` slots (`ring` is at least 2).
+///
+/// A slot is reused `ring` chunks later, so a chunk queued behind at most `ring - 1` others never
+/// meets a pending chunk in its own slot.
+pub(super) const fn ring_slot(chunk_index: usize, ring: usize) -> usize {
+    chunk_index % ring
 }
 
 /// Workgroups of [`WORKGROUP_SIZE`] threads covering `count` `u32` items.
@@ -155,7 +171,7 @@ impl GpuFrameRenderer {
         // here, into this slot's persistent uniform buffer.
         let params = build_chunk_params(state, first_pixel, pixels_this_chunk);
 
-        let staging_slot = chunk_index % 2;
+        let staging_slot = ring_slot(chunk_index, self.ring);
         let ChunkSlotResources {
             outputs,
             pixel_output,
@@ -163,7 +179,7 @@ impl GpuFrameRenderer {
             params_buf,
         } = self.resolve_chunk_slot_resources(staging_slot, tuples, pixels_this_chunk);
 
-        // Reusing this slot two chunks later is safe because the queue runs submissions in
+        // Reusing this slot R chunks later is safe because the queue runs submissions in
         // order (see GpuFrameRenderer::params_buffers).
         let mut mark = timing::Mark::now();
         self.ctx
@@ -207,6 +223,7 @@ impl GpuFrameRenderer {
             pixels_this_chunk,
             submitted_at,
             workload_key: self.last_scene_key,
+            timing_owner: self.timing_owner,
             timing: timing::take_dispatch(chunk_index, pixels_this_chunk, tuples),
         })
     }
@@ -629,5 +646,71 @@ pub const fn environment_params(environment: EnvironmentSource<'_>) -> Environme
             0,
             0.0,
         ),
+    }
+}
+
+#[cfg(test)]
+mod ring_tests {
+    use std::collections::VecDeque;
+
+    use super::ring_slot;
+
+    /// Plays chunks `0..chunks` through a ring of `ring` slots: every chunk takes its slot, joins
+    /// the pending queue, and the oldest is drained once the queue holds `limit` chunks (plus,
+    /// with a `seed`, early drains at pseudo-random moments). Returns whether a chunk ever met a
+    /// still pending chunk in its own slot, and the deepest the queue got.
+    fn play(ring: usize, limit: usize, chunks: usize, seed: Option<u64>) -> (bool, usize) {
+        let mut state = seed.unwrap_or(0);
+        let mut pending: VecDeque<usize> = VecDeque::new();
+        let mut conflict = false;
+        let mut deepest = 0;
+        for chunk in 0..chunks {
+            let slot = ring_slot(chunk, ring);
+            conflict |= pending.contains(&slot);
+            pending.push_back(slot);
+            deepest = deepest.max(pending.len());
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            if pending.len() >= limit || (seed.is_some() && (state >> 33) % 3 == 0) {
+                pending.pop_front();
+            }
+        }
+        (conflict, deepest)
+    }
+
+    #[test]
+    fn a_ring_slot_is_never_reused_while_its_chunk_is_queued() {
+        for ring in 2..=4_usize {
+            for seed in 0..64_u64 {
+                for chunks in [1, 2, 3, 7, 50, 333] {
+                    // The batch rule: after a dispatch, drain the oldest once the queue holds R.
+                    let (conflict, deepest) = play(ring, ring, chunks, Some(seed));
+                    assert!(
+                        !conflict,
+                        "ring {ring}, seed {seed}, {chunks} chunks: a pending slot was reused"
+                    );
+                    assert!(deepest <= ring, "the queue never outgrows the ring");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_chunk_too_many_in_flight_does_collide() {
+        // The test above can fail: letting the queue grow to R + 1 reuses a pending slot.
+        for ring in 2..=4_usize {
+            let (conflict, _) = play(ring, ring + 1, 50, None);
+            assert!(conflict, "ring {ring} must collide at depth {}", ring + 1);
+        }
+    }
+
+    #[test]
+    fn slots_cycle_through_the_whole_ring() {
+        for ring in 2..=4_usize {
+            let slots: Vec<usize> = (0..ring * 2).map(|chunk| ring_slot(chunk, ring)).collect();
+            let expected: Vec<usize> = (0..ring).chain(0..ring).collect();
+            assert_eq!(slots, expected);
+        }
     }
 }

@@ -8,7 +8,10 @@ use super::{
     BLANK_HALF_EXTENT, EPS_FEAS, MIN_TRIPLE_DET, SolidMesh, SolidStatus, VERTEX_DEDUP,
     build_solid_mesh, measure_solid,
     mesh::face_area,
-    vertices::{SolidVertex, dedup_planes, feasible_vertices, for_each_feasible_triple},
+    vertices::{
+        SolidVertex, dedup_planes, escaping_plane_indices, feasible_vertices,
+        for_each_feasible_triple,
+    },
 };
 use crate::geometry::{cuts::StandardGemCuts, plane::GpuFacetPlane};
 
@@ -350,4 +353,20 @@ fn pair_prune_visits_the_same_triples_as_the_exhaustive_walk() {
             );
         }
     }
+}
+
+/// A cube with its `+Y` face removed is unbounded: `feasible_vertices` reports it, and the
+/// escaping set is exactly the four side planes (`+-X`, `+-Z`), whose triples with the
+/// blank box's `+Y` wall reach it. The floor `-Y` never takes part.
+#[test]
+fn the_escaping_planes_of_an_open_cube_are_its_four_side_planes() {
+    let planes = vec![
+        (DVec3::X, 1.0),
+        (DVec3::NEG_X, 1.0),
+        (DVec3::NEG_Y, 1.0),
+        (DVec3::Z, 1.0),
+        (DVec3::NEG_Z, 1.0),
+    ];
+    assert!(feasible_vertices(&planes).is_none());
+    assert_eq!(escaping_plane_indices(&planes), vec![0, 1, 3, 4]);
 }

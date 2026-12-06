@@ -112,7 +112,7 @@ export component PreformTab inherits VerticalLayout {
         text: "Eff. RI " + (DesignSettingsModel.effective-ri-text == "" ? "-" : DesignSettingsModel.effective-ri-text) + ": " + DesignSettingsModel.ri-source-text;
     }
     MaterialGuessBadge {}
-    FieldLabel { text: "Girdle Diameter (mm)"; }
+    FieldLabel { text: "Girdle Width (mm)"; }
     LineEdit {
         text <=> InspectorModel.girdle-diameter-mm;
         placeholder-text: "unset";

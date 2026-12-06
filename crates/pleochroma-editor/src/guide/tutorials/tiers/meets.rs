@@ -243,14 +243,14 @@ fn meets_in_millimetres() -> Guide {
     .step(
         GuideStep::new(
             "Give the stone a size",
-            "Millimeter targets are converted through the girdle diameter, so the design needs one first.",
+            "Millimeter targets are converted through the girdle width, so the design needs one first.",
         )
         .actions([
             "Open the Preform tab in the inspector.",
-            "Girdle Diameter (mm): 6.5, then press Enter (the value applies when you press Enter or leave the field).",
+            "Girdle Width (mm): 6.5, then press Enter (the value applies when you press Enter or leave the field).",
         ])
         .check("the Preform tab shows the yield figures after the next solve.")
-        .why("The girdle diameter is the stone's real width. It turns the design's own units into millimeters; without it these targets cannot be solved.")
+        .why("The girdle width is the stone's real width. It turns the design's own units into millimeters; without it these targets cannot be solved.")
         .goal(Goal::YieldApplied, "the yield inputs to be applied")
         .highlight("preform_tab")
         .allow(&[Group::PreformTab, Group::History]),
@@ -266,7 +266,7 @@ fn meets_in_millimetres() -> Guide {
             "Value (mm): 2.2, then press Enter.",
         ])
         .check("the Pavilion Main row's detail line reads 2.2 mm depth.")
-        .why("The value is turned into a scale value just before each solve, so it follows the girdle diameter if you change it.")
+        .why("The value is turned into a scale value just before each solve, so it follows the girdle width if you change it.")
         .goal(
             check("Pavilion Main has a depth target", |ctx| {
                 matches!(
@@ -334,6 +334,7 @@ fn meets_in_millimetres() -> Guide {
         )
         .actions([
             "If the status strip says a target could not be bracketed, widen or remove it.",
+            "If it says a girdle thickness is out of reach, put the thickness on the girdle row.",
             "Pick Scale (Exact Scale Value) or Facets again in Meets to remove a target.",
         ])
         .why("Every control is unlocked again."),

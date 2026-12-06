@@ -30,6 +30,10 @@ pub struct BiaxialIndicatrix {
 impl BiaxialIndicatrix {
     /// Builds an indicatrix from its three principal indices and axis frame directly,
     /// with no ordering or orthonormality check on `axes`.
+    ///
+    /// The caller keeps `n_alpha <= n_beta <= n_gamma`: `GemMaterial::biaxial_indicatrix`
+    /// guarantees it for materials, while [`Self::uniaxial`] passes `n_gamma = n_e`, which is
+    /// below `n_alpha` for a negative crystal, so this constructor cannot assert the order.
     #[must_use]
     pub const fn new(n_alpha: f32, n_beta: f32, n_gamma: f32, axes: Mat3) -> Self {
         Self {
@@ -388,6 +392,7 @@ impl BiaxialIndicatrix {
         for _ in 0..2 {
             let eta_guess = 1.0 / n_guess;
             let sin2_t_guess = eta_guess * eta_guess * cos_i.mul_add(-cos_i, 1.0);
+            // For n >= 1 (every real index) `sin2_t_guess <= 1`, so this only guards n < 1.
             if sin2_t_guess > 1.0 {
                 break;
             }

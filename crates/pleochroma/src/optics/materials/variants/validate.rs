@@ -214,8 +214,9 @@ impl ColorVariant {
     ///
     /// # Errors
     ///
-    /// The first [`VariantProblem`] found, in the order `NonFinite`, `Negative`, `TooManyBands`,
-    /// `Empty`, `CentreOutOfRange`, `WidthTooLarge`, `RankMismatch`.
+    /// The first [`VariantProblem`] found: the tensor checks (`NonFinite`, `Negative`,
+    /// `TooManyBands`, `Empty`), then for a `User` variant the band bounds (`CentreOutOfRange`,
+    /// `WidthTooLarge`), then the reference path (`NonFinite`, `Negative`), then `RankMismatch`.
     ///
     /// The band bounds (centre within [`MIN_BAND_CENTRE_NM`] to [`MAX_BAND_CENTRE_NM`], sigma
     /// below the energy of the centre) apply to a [`VariantProvenance::User`] variant. A built-in

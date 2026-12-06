@@ -514,14 +514,60 @@ fn the_shader_observer_table_is_the_rust_one() {
     }
 }
 
+/// Every function name defined in more than one WGSL piece, in name order. A name that joins or
+/// leaves this list is a new or removed copy: update it on purpose.
+const DUPLICATED_WGSL_FUNCTIONS: [&str; 40] = [
+    "aset_band",
+    "aset_radiance",
+    "asymmetric_gaussian",
+    "blackbody_spectrum",
+    "cie_1931_cmf",
+    "cranley_patterson_rotate",
+    "d65_relative_spectral_power",
+    "daylight_sun_cone_direction",
+    "daylight_sun_factor",
+    "daylight_sun_nee_pdf",
+    "daylight_sun_radiance",
+    "exp_poly",
+    "generate_camera_ray",
+    "hash_u32",
+    "hdr_clamp_y",
+    "hdr_direction_to_uv",
+    "hdr_env_radiance_at",
+    "hdr_env_sample_bilinear",
+    "hdr_rgb_at_exposure",
+    "hdr_rot",
+    "hdr_texel",
+    "hdr_world_to_map",
+    "hdr_wrap_x",
+    "horizon_blend",
+    "low_discrepancy_base2",
+    "normalize_or_zero",
+    "observer_visibility",
+    "powi_u",
+    "radical_inverse_base",
+    "rgb_to_spectral_radiance",
+    "sample_daylight_dome",
+    "sample_iso_hemisphere",
+    "sample_light_tent",
+    "sample_studio_rig",
+    "shading_normal_near_edge",
+    "smoothstep_f32",
+    "studio_dispatch",
+    "studio_rig_fill_dir",
+    "studio_rig_key_dir",
+    "studio_rig_ring_dir",
+];
+
 /// Pins every function name that is defined more than once across the WGSL pieces (see
 /// [`all_known_fn_definitions`]) to one body, modulo comments, hex-literal case and trailing
 /// whitespace. For example, `environment.wgsl`'s `sample_studio_rig` must match the megakernel
 /// pieces' copy (see the duplicate-function note above), and the probe's `generate_camera_ray`
 /// the megakernel's.
 ///
-/// A name defined once is not compared and cannot fail this test. The canary assertion at the
-/// end guards against the extraction matching nothing.
+/// A name defined once is not compared and cannot fail this test. The list of duplicated names
+/// is pinned ([`DUPLICATED_WGSL_FUNCTIONS`]), which also guards against the extraction matching
+/// nothing.
 #[test]
 fn same_named_functions_agree_everywhere_they_are_defined() {
     let mut by_name: std::collections::BTreeMap<String, Vec<(&'static str, String)>> =
@@ -530,13 +576,13 @@ fn same_named_functions_agree_everywhere_they_are_defined() {
         by_name.entry(name).or_default().push((label, body));
     }
 
-    let mut duplicated_names = 0usize;
+    let mut duplicated_list: Vec<&str> = Vec::new();
     let mut failures = Vec::new();
     for (name, defs) in &by_name {
         if defs.len() < 2 {
             continue;
         }
-        duplicated_names += 1;
+        duplicated_list.push(name.as_str());
         let (first_label, first_body) = &defs[0];
         for (label, body) in &defs[1..] {
             if body != first_body {
@@ -548,14 +594,11 @@ fn same_named_functions_agree_everywhere_they_are_defined() {
             }
         }
     }
-
-    assert!(
-        duplicated_names >= 15,
-        "expected at least 15 function names to be defined in more than one of \
-         transport_physics/*, transport_bounce/*, transport_functions/*, \
-         environment.wgsl and whitted/* (got {duplicated_names}) -- if this legitimately dropped, \
-         update the number; if it is 0, `extract_top_level_fns` most likely stopped \
-         matching anything and this test is now vacuous"
+    assert_eq!(
+        duplicated_list, DUPLICATED_WGSL_FUNCTIONS,
+        "the set of WGSL functions defined in more than one piece changed; update \
+         DUPLICATED_WGSL_FUNCTIONS on purpose (an empty list means `extract_top_level_fns` \
+         stopped matching anything)"
     );
     assert!(
         failures.is_empty(),

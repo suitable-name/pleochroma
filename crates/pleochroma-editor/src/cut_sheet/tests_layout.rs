@@ -462,7 +462,7 @@ fn the_size_and_carat_lines_follow_design_data() {
         &text,
         &[
             "\nDesign Data\n",
-            "  Girdle diameter: 6.500 mm\n",
+            "  Girdle width: 6.500 mm\n",
             "  Carat weight (estimate): ",
         ],
     );
@@ -863,7 +863,7 @@ fn without_a_girdle_diameter_the_summary_has_no_millimetres() {
         cutting_sheet_html(&design, &solved, None, &[]).expect("the solve has one entry per tier");
     assert!(html.contains("<h3>Stone summary</h3>\n<table class=\"summary\">\n"));
     assert!(!html.contains("<tr><th>Size (W"));
-    assert!(!html.contains("<tr><th>Girdle diameter</th>"));
+    assert!(!html.contains("<tr><th>Girdle width</th>"));
     assert!(!html.contains("Carat weight"));
     assert!(html.contains("<tr><th>Pavilion depth</th><td>"));
     assert!(html.contains("<tr><th>Material</th><td>"));

@@ -278,9 +278,60 @@ fn the_yaw_calibration_entry_is_a_figure_of_the_same_kind() {
     assert!((0.0..=100.0).contains(&value), "{value}");
     assert_eq!(value.to_bits(), yaw_figure(&faceted).to_bits());
     let flat = slab();
-    assert!((yaw_figure(&flat) - grid_figure(&flat)).abs() < 1e-3);
+    // A slab has no temporal term in either direction: the same value, bit for bit
+    // (`fma(W, 0, s) == s`).
+    assert_eq!(yaw_figure(&flat).to_bits(), grid_figure(&flat).to_bits());
     let none: [GpuFacetPlane; 0] = [];
     assert_eq!(yaw_figure(&none).to_bits(), grid_figure(&none).to_bits());
+}
+
+/// A stone with a non-finite plane does not panic the temporal term, for an isotropic and an
+/// anisotropic (pair path) material, and every count it reports stays within its poses.
+#[test]
+fn a_non_finite_plane_gives_finite_temporal_counts() {
+    let mut planes = StandardGemCuts::standard_round_brilliant();
+    planes[0].d = f32::NAN;
+    let camera = Camera::new(POSE[0], POSE[1], POSE[2], 42.0);
+    for material in [GemMaterial::diamond(), GemMaterial::sapphire()] {
+        let request = OpticalImageRequest {
+            camera: &camera,
+            width: 12,
+            height: 12,
+            samples: 1,
+            projection_size: None,
+            tile_origin: None,
+            geometry: StoneGeometry::planes_only(&planes),
+            finishes: &[],
+            material: &material,
+            environment: LightingPreset::LightTent.studio(1.0, 0.85, 0.95),
+            want_fire: false,
+            want_scintillation: true,
+            pose: Some(POSE),
+        };
+        let prepared = PreparedEval::new_finished(
+            request.geometry,
+            request.finishes,
+            &material,
+            request.environment,
+        )
+        .expect("planes");
+        let sampler = TemporalSampler::new(&request, &prepared, POSE, [12, 12], [0, 0], [1.0, 1.0]);
+        for y in 0..12 {
+            for x in 0..12 {
+                let mut pixel = OpticalPixel::default();
+                sampler
+                    .apply(x, y, &mut pixel, &|| false)
+                    .expect("nothing cancels it");
+                assert!(
+                    pixel.scint_returned <= pixel.scint_poses,
+                    "{} pixel {x},{y}: {} of {}",
+                    material.name,
+                    pixel.scint_returned,
+                    pixel.scint_poses
+                );
+            }
+        }
+    }
 }
 
 #[test]

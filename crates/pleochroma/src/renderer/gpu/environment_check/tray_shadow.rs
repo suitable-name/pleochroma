@@ -3,7 +3,7 @@
 use super::UlpAccumulator;
 use crate::{
     optics::raytracer::environment::tray_shadow::{TrayShadowMap, pack_gpu_words},
-    renderer::gpu::{GpuContext, compute, frame::tray_shadow_source::TRAY_SHADOW_WGSL},
+    renderer::gpu::{GpuContext, compute},
 };
 use glam::Vec3;
 
@@ -93,10 +93,7 @@ pub fn run_tray_shadow_lookup(
         .collect();
     // The lookup unit's environment wrapper requires the production parameters. Only the
     // independent lookup functions are reached by this test kernel, so omit that wrapper.
-    let lookup = TRAY_SHADOW_WGSL
-        .split("fn ts_environment(")
-        .next()
-        .expect("lookup prefix");
+    let lookup = super::tray_lookup_prefix();
     let source = format!(
         "{lookup}\n{}",
         include_str!("../../shaders/transport_functions/tray_shadow_check.wgsl")

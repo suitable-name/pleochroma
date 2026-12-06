@@ -19,18 +19,19 @@ use super::{
     },
     snapshot::{check_custom_snapshot, custom_snapshot_notes},
     unknown_keys::UnknownFileKeys,
-    variant_io::unknown_variant_name,
+    variant_io::{unknown_variant_name, variant_bands_have_unknown_keys},
 };
 use crate::{
     crystal_axis::CrystalAxisPlan,
     design::{
-        ConcaveFrame, ConcaveTierError, Design, EdgeAbrasionEffects, RelationError, ScheduleMeta,
-        StoneRenderEffects, TierId,
+        ConcaveFrame, ConcaveTierError, ConstraintTier, Design, EdgeAbrasionEffects, RelationError,
+        ScheduleMeta, StoneRenderEffects, TierId,
     },
 };
 use pleochroma::geometry::stone_metrics::ExternalProportions;
 use pleochroma_formats::native::{
-    ConcaveTierTable, CustomMaterialSnapshot, MaterialTable, SurfaceColumns, TierTable,
+    ConcaveTierTable, CustomMaterialSnapshot, MaterialTable, MeetPickFacetTable, SurfaceColumns,
+    TierTable,
     design::{
         self, AttachmentBlob, AttachmentTable, CrystalAxisPlanTable, DesignFile, DesignFileError,
         DesignMetadata, RenderEffectsTable, ScheduleTable, attachment_blobs,
@@ -329,6 +330,20 @@ fn restore_concave_in_frame(
         .map_err(|(index, error)| DesignLoadError::ConcaveTier { index, error })
 }
 
+/// The saved tiers as constraint tiers; a tier without its full geometry fails the load.
+fn constraint_tiers_from_tables(
+    tiers: Vec<TierTable>,
+) -> Result<Vec<ConstraintTier>, DesignLoadError> {
+    tiers
+        .into_iter()
+        .enumerate()
+        .map(|(index, saved)| {
+            tier_from_table_with_full_geometry(saved)
+                .ok_or(DesignLoadError::TierMissingGeometry { index })
+        })
+        .collect()
+}
+
 /// [`design_from_file`] for a file whose attachments are already decoded and verified
 /// (`attachments`, as [`design::parse_verified`] returns them).
 fn design_from_verified(
@@ -368,19 +383,10 @@ fn design_from_verified(
         concave_tiers.iter().map(|t| t.unknown.clone()).collect();
     let history_unknown = history.as_ref().map_or_default(|h| h.unknown.clone());
     let mut load_notes = Vec::new();
-    let constraint_tiers = tiers
-        .into_iter()
-        .enumerate()
-        .map(|(index, saved)| {
-            tier_from_table_with_full_geometry(saved)
-                .ok_or(DesignLoadError::TierMissingGeometry { index })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
     let mut design = Design::new(
         preform_spec_from_table(&preform).map_err(DesignLoadError::File)?,
         schedule_meta_from_table(&schedule),
-        constraint_tiers,
+        constraint_tiers_from_tables(tiers)?,
     );
     design.girdle_diameter_mm = girdle_diameter_mm;
     apply_effects_and_axis_plan(
@@ -412,6 +418,10 @@ fn design_from_verified(
         tiers: unknown_keys_by_id(&design.tier_ids, tier_unknown),
         concave_tiers: unknown_keys_by_id(&design.concave_tier_ids, concave_unknown),
         surfaces,
+        source: source
+            .as_ref()
+            .map_or_default(|table| table.unknown.clone()),
+        meet_picks: meet_picks_with_keys(&design.tier_ids, &raw_meet_picks),
         attachments: attachment_keys(&attachment_tables, &mut load_notes),
         ..parked_tables(
             render_effects.as_ref(),
@@ -471,8 +481,35 @@ fn parked_tables(
             .as_ref()
             .filter(|table| unknown_variant_name(table).is_none())
             .map_or_default(|table| table.unknown.clone()),
+        color_variant_bands: material
+            .color_variant
+            .as_ref()
+            .filter(|table| {
+                unknown_variant_name(table).is_none() && variant_bands_have_unknown_keys(table)
+            })
+            .cloned(),
+        ray_bands: material
+            .custom
+            .as_ref()
+            .and_then(|custom| custom.absorption_ray_bands_per_mm.as_ref())
+            .filter(|table| !table.unknown.is_empty())
+            .cloned(),
         ..UnknownFileKeys::default()
     }
+}
+
+/// The `meet_pick` entries of the tiers whose entries carry keys this build does not claim, by
+/// tier id (`raw` is in the order of `ids`).
+fn meet_picks_with_keys(
+    ids: &[TierId],
+    raw: &[Vec<MeetPickFacetTable>],
+) -> BTreeMap<TierId, Vec<MeetPickFacetTable>> {
+    ids.iter()
+        .copied()
+        .zip(raw)
+        .filter(|(_, facets)| facets.iter().any(|facet| !facet.unknown.is_empty()))
+        .map(|(id, facets)| (id, facets.clone()))
+        .collect()
 }
 
 /// The surface columns of the tiers whose record this build does not hold whole, by tier id,

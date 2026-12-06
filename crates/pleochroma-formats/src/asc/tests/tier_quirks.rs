@@ -3,7 +3,7 @@
 
 use super::{
     super::parse_asc,
-    fixtures::{ASC_GIRDLE_NAMED_G, ASC_GIRDLE_NAMED_G_NO_NOTES},
+    fixtures::{ASC_GIRDLE_NAMED_G, ASC_GIRDLE_NAMED_G_NO_NOTES, ASC_TWO_NAMES_ONE_TIER},
 };
 
 #[test]
@@ -23,13 +23,8 @@ fn distinct_names_on_one_tier_are_merged_not_dropped() {
     // Real pattern: two different facet names sharing one angle/mast row, each
     // with its own index group. Geometrically this is still one tier (same
     // angle+depth), so both index groups must survive.
-    let content = "GemCad 5.0\n\
-                    g 96 0.0\n\
-                    y 1 n\n\
-                    I 1.72\n\
-                    H Test\n\
-                    a -40.00000 0.49897 92 n c 84 76 94 n d 90 86 G Meet girdle\n";
-    let schedule = parse_asc(content).expect("must parse distinct names on one tier");
+    let schedule =
+        parse_asc(ASC_TWO_NAMES_ONE_TIER).expect("must parse distinct names on one tier");
     assert_eq!(schedule.tiers.len(), 1);
     assert_eq!(schedule.tiers[0].name, "c/d");
     assert_eq!(

@@ -282,9 +282,34 @@ fn ew_uncaptured_validation_error_becomes_device_lost() {
 /// would hold no check that the event wavefront agrees with the megakernel.
 #[test]
 fn ew_matches_megakernel_on_a_small_isotropic_scene() {
+    ew_matches_megakernel_on_a_small_scene(
+        "ew_matches_megakernel_on_a_small_isotropic_scene",
+        "Spinel",
+    );
+}
+
+/// The same small scene for a uniaxial stone (material class 2), in the default test set.
+#[test]
+fn ew_matches_megakernel_on_a_small_uniaxial_scene() {
+    ew_matches_megakernel_on_a_small_scene(
+        "ew_matches_megakernel_on_a_small_uniaxial_scene",
+        "Zircon",
+    );
+}
+
+/// The same small scene for a biaxial stone (material class 3), in the default test set.
+#[test]
+fn ew_matches_megakernel_on_a_small_biaxial_scene() {
+    ew_matches_megakernel_on_a_small_scene(
+        "ew_matches_megakernel_on_a_small_biaxial_scene",
+        "Tanzanite",
+    );
+}
+
+/// Renders a 16x16 frame of the named material through both pipelines and asserts the twin rule.
+fn ew_matches_megakernel_on_a_small_scene(test_name: &str, material_name: &str) {
     use crate::renderer::gpu::frame::GpuFrameRenderer;
 
-    let test_name = "ew_matches_megakernel_on_a_small_isotropic_scene";
     let Some(mut renderer) = ew_renderer_or_skip(test_name) else {
         return;
     };
@@ -298,7 +323,8 @@ fn ew_matches_megakernel_on_a_small_isotropic_scene() {
     };
     let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
     let planes = StandardGemCuts::standard_round_brilliant();
-    let material = GemMaterial::by_name("Spinel").expect("Spinel is a built-in material");
+    let material = GemMaterial::by_name(material_name)
+        .unwrap_or_else(|| panic!("{material_name} is a built-in material"));
     let (width, height, spp) = (16u32, 16u32, 2u32);
     let num_pixels = (width * height) as usize;
     let scene = FrameScene {
@@ -324,6 +350,69 @@ fn ew_matches_megakernel_on_a_small_isotropic_scene() {
     assert!(
         diff.twin_passed(num_pixels),
         "the event wavefront differs from the megakernel: {diff:?}"
+    );
+}
+
+/// Dispatching every kernel over all ray slots (no indirect dispatch) gives the same frame as the
+/// indirect dispatch: the extra threads hit the tag guard and do nothing.
+#[test]
+fn ew_direct_dispatch_fallback_matches_indirect_dispatch() {
+    let test_name = "ew_direct_dispatch_fallback_matches_indirect_dispatch";
+    let Some(mut indirect) = ew_renderer_or_skip(test_name) else {
+        return;
+    };
+    let Some(mut direct) = ew_renderer_or_skip(test_name) else {
+        return;
+    };
+    direct.force_direct_dispatch();
+    let want = render_spinel(&mut indirect, 0, 2).expect("indirect dispatch render");
+    let got = render_spinel(&mut direct, 0, 2).expect("direct dispatch render");
+    let diff = compare_frames(&want, &got, 2);
+    assert_eq!(
+        diff.differing_pixels, 0,
+        "the direct dispatch changed the image: {diff:?}"
+    );
+}
+
+/// A chunk that timed out seeds the timing estimate with its wall time per ray; any other error
+/// leaves the estimate alone, and the renderer still renders afterwards.
+#[test]
+fn ew_chunk_timeout_seeds_the_ema_and_the_renderer_recovers() {
+    let Some(mut renderer) = ew_renderer_or_skip("ew_chunk_timeout_seeds_the_ema") else {
+        return;
+    };
+    renderer.note_chunk_failure(&EwError::UnsupportedEnvironment, 5.0e9, 1000);
+    assert_eq!(renderer.ns_per_tuple_ema(), None);
+    renderer.note_chunk_failure(&EwError::ChunkTimeout, 5.0e9, 1000);
+    assert_eq!(renderer.ns_per_tuple_ema(), Some(5.0e6));
+    render_spinel(&mut renderer, 0, 2).expect("renderer must work after a timeout");
+}
+
+/// The diagnostic renderer validates every finalized sample; validation must not change a result.
+#[test]
+fn ew_diagnostic_validation_does_not_change_the_frame() {
+    let test_name = "ew_diagnostic_validation_does_not_change_the_frame";
+    let Some(mut plain) = ew_renderer_or_skip(test_name) else {
+        return;
+    };
+    let ctx = match GpuContext::acquire() {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            assert!(
+                !gpu_required(),
+                "{test_name}: {REQUIRE_GPU_ENV}=1 was set, but GPU acquisition failed: {err}"
+            );
+            println!("skipping {test_name}: no GPU adapter ({err})");
+            return;
+        }
+    };
+    let mut diagnostic = EventWavefrontRenderer::new_diagnostic(ctx);
+    let want = render_spinel(&mut plain, 0, 2).expect("plain render");
+    let got = render_spinel(&mut diagnostic, 0, 2).expect("diagnostic render");
+    let diff = compare_frames(&want, &got, 2);
+    assert_eq!(
+        diff.differing_pixels, 0,
+        "diagnostic validation changed the image: {diff:?}"
     );
 }
 

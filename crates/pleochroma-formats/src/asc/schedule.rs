@@ -43,7 +43,23 @@ impl AscLineEnding {
     }
 }
 
+/// The refractive index (quartz) the format converters assume when a file states none
+/// that [`super::parse_asc`] would accept.
+pub const DEFAULT_REFRACTIVE_INDEX: f64 = 1.54;
+
+/// The gear tooth count the format converters assume when a file states none that
+/// [`super::parse_asc`] would accept.
+pub const DEFAULT_GEAR_TEETH: u32 = 96;
+
+/// The symmetry order the format converters assume when a file states none that
+/// [`super::parse_asc`] would accept.
+pub const DEFAULT_SYMMETRY_ORDER: u32 = 1;
+
 /// A fully parsed `GemCAD` `.asc` file's cutting instructions.
+///
+/// [`Default`] is not writable as is: set `gear_teeth`, `symmetry_order` and
+/// `refractive_index` before [`super::to_asc_string`], which refuses zero or out-of-range
+/// values.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AscSchedule {
     /// The `GemCad` version string from the file's first line (e.g. "5.0", "4.51").
@@ -67,11 +83,12 @@ pub struct AscSchedule {
     /// Every facet tier, in file order.
     pub tiers: Vec<AscTier>,
     /// Lenient-parse diagnostics collected by [`super::parse_asc`] instead of failing:
-    /// free text after the last facet tier, an unrecognised line, a stray token that is
-    /// neither a number nor a marker, a keyword glued to its value (`g96`), a negative
-    /// mast on a nonzero-angle tier, and a duplicate `g` line. Empty for a clean file.
-    /// These describe the source file and are never written back by
-    /// [`super::to_asc_string`]; a hand-built schedule leaves this empty.
+    /// free text inside or after an `a` record, an unrecognised line, a stray token that is
+    /// neither a number nor a marker, a keyword glued to its value (`g96`), extra fields
+    /// on a `g`, `y` or `I` line, a negative mast on a nonzero-angle tier, and a duplicate
+    /// `g` line. Empty for a clean file. These describe the source file and are never
+    /// written back by [`super::to_asc_string`], so they are empty after a write and
+    /// re-parse; a hand-built schedule leaves this empty.
     pub warnings: Vec<String>,
     /// The line terminator the source file used (see [`AscLineEnding`]);
     /// [`super::to_asc_string`] writes every line with it. [`Default`] is

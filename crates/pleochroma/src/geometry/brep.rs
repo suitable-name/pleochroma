@@ -224,7 +224,7 @@ impl fmt::Display for BrepError {
             ),
             Self::NonNegativeOffset { index, d } => write!(
                 f,
-                "Plane {index} offset d ({d}) must be negative to contain origin"
+                "plane {index} offset d ({d}) must be negative to contain the origin"
             ),
             Self::CoincidentPlanes { i, j } => write!(
                 f,
@@ -548,8 +548,8 @@ impl GemPolyhedron {
     /// as a top-down outline).
     ///
     /// Projected points closer than `1e-6 * bounding_radius` on both axes count as one
-    /// (the lowest-index vertex among them is kept), so the result does not depend on
-    /// the design's absolute scale.
+    /// (of each run of such points, consecutive in `(x, z, index)` order, the first is
+    /// kept), so the result does not depend on the design's absolute scale.
     ///
     /// # Panics
     ///

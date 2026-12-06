@@ -16,7 +16,7 @@ use super::{
     effects_io::{inclusions_to_write, structure_to_write, surface_columns_to_write},
     snapshot::check_custom_snapshot,
     unknown_keys::UnknownFileKeys,
-    variant_io::parked_variant_still_applies,
+    variant_io::{carry_band_keys, parked_variant_still_applies},
 };
 use crate::{
     crystal_axis::CrystalAxisPlan,
@@ -26,7 +26,8 @@ use crate::{
 };
 use pleochroma::geometry::stone_metrics::ExternalProportions;
 use pleochroma_formats::native::{
-    CustomMaterialSnapshot, HistoryTable, MeetPickFacetTable, SourceTable,
+    CustomMaterialSnapshot, HistoryTable, MaterialTable, MeetPickFacetTable, RayBandsTable,
+    SourceTable,
     design::{
         self, AttachmentBlob, CrystalAxisPlanTable, DesignFile, DesignFileError, DesignMetadata,
         RenderEffectsTable, RiRangeChoice, ScheduleTable,
@@ -112,10 +113,7 @@ fn bounded_history(entries: &[String]) -> Vec<String> {
 fn meet_pick_columns(pick: &TierMeetPick) -> Vec<MeetPickFacetTable> {
     pick.facets
         .iter()
-        .map(|facet| MeetPickFacetTable {
-            tier: facet.tier.0,
-            at: facet.index,
-        })
+        .map(|facet| MeetPickFacetTable::new(facet.tier.0, facet.index))
         .collect()
 }
 
@@ -148,6 +146,93 @@ fn plan_table_to_write(
         table.unknown.clone_from(&parked.unknown);
         table
     })
+}
+
+/// Whether the rows of `table` are the rows `parked` held, compared as `f32` (the precision the
+/// design holds).
+fn same_ray_rows(table: &RayBandsTable, parked: &RayBandsTable) -> bool {
+    table.o_rows() == parked.o_rows()
+        && table.e_rows() == parked.e_rows()
+        && table.beta_rows() == parked.beta_rows()
+}
+
+/// Writes the parts of the opened file's material tables that this build kept aside back into
+/// `material`: a color variant it could not read whole, the keys of a variant it reads (and of
+/// its bands, while a band is unchanged), and the keys of the custom material's ray bands while
+/// its rows are unchanged.
+fn carry_material_keys(material: &mut MaterialTable, design: &Design, extras: &UnknownFileKeys) {
+    match &extras.color_variant {
+        Some(parked)
+            if parked_variant_still_applies(
+                parked,
+                design.material.color_variant_override.is_some(),
+                design.material.body_color_override,
+            ) =>
+        {
+            material.color_variant = Some(parked.clone());
+        }
+        Some(_) => {}
+        None => {
+            if let Some(variant) = material.color_variant.as_mut() {
+                variant.unknown.clone_from(&extras.color_variant_keys);
+                if let Some(parked) = &extras.color_variant_bands {
+                    carry_band_keys(variant, parked);
+                }
+            }
+        }
+    }
+    if let Some(parked) = &extras.ray_bands
+        && let Some(table) = material
+            .custom
+            .as_mut()
+            .and_then(|custom| custom.absorption_ray_bands_per_mm.as_mut())
+        && same_ray_rows(table, parked)
+    {
+        table.unknown.clone_from(&parked.unknown);
+    }
+}
+
+/// The `meet_pick` entries to write for a tier whose pick is `pick`. `parked` holds the entries
+/// the opened file had for this tier when they carried keys this build does not claim: they are
+/// written back as read while `pick` still names the same facets.
+fn meet_pick_to_write(
+    pick: Option<&TierMeetPick>,
+    parked: Option<&Vec<MeetPickFacetTable>>,
+) -> Vec<MeetPickFacetTable> {
+    let fresh = pick.map_or_default(meet_pick_columns);
+    match parked {
+        Some(parked)
+            if parked.len() == fresh.len()
+                && parked.iter().zip(&fresh).all(|(old, new)| {
+                    old.tier == new.tier && old.at.to_bits() == new.at.to_bits()
+                }) =>
+        {
+            parked.clone()
+        }
+        _ => fresh,
+    }
+}
+
+/// `source` with the keys the opened file's `[source]` carried that this build does not claim;
+/// a file with such keys and no printed proportions keeps a table of just those keys.
+fn source_with_keys(
+    source: Option<SourceTable>,
+    extras: Option<&UnknownFileKeys>,
+) -> Option<SourceTable> {
+    let keys = extras
+        .map(|extras| &extras.source)
+        .filter(|keys| !keys.is_empty());
+    match (source, keys) {
+        (Some(mut table), Some(keys)) => {
+            table.unknown.clone_from(keys);
+            Some(table)
+        }
+        (None, Some(keys)) => Some(SourceTable {
+            unknown: keys.clone(),
+            ..SourceTable::default()
+        }),
+        (source, None) => source,
+    }
 }
 
 fn build_file(
@@ -197,12 +282,10 @@ fn build_file(
                     .map(TierRelation::to_canonical),
             )
             .with_frosting(frosted, frosted_facets)
-            .with_meet_pick(
-                ids_in_step
-                    .then(|| design.tier_meet_pick(index))
-                    .flatten()
-                    .map_or_default(meet_pick_columns),
-            )
+            .with_meet_pick(meet_pick_to_write(
+                ids_in_step.then(|| design.tier_meet_pick(index)).flatten(),
+                extras.and_then(|keys| keys.meet_picks.get(&id)),
+            ))
             .with_surface(surface_columns_to_write(
                 surface,
                 extras.and_then(|keys| keys.surfaces.get(&id)),
@@ -211,23 +294,7 @@ fn build_file(
         .collect();
     let mut material = material_table_from_selection(&design.material).with_custom(custom.cloned());
     if let Some(extras) = extras {
-        match &extras.color_variant {
-            Some(parked)
-                if parked_variant_still_applies(
-                    parked,
-                    design.material.color_variant_override.is_some(),
-                    design.material.body_color_override,
-                ) =>
-            {
-                material.color_variant = Some(parked.clone());
-            }
-            Some(_) => {}
-            None => {
-                if let Some(variant) = material.color_variant.as_mut() {
-                    variant.unknown.clone_from(&extras.color_variant_keys);
-                }
-            }
-        }
+        carry_material_keys(&mut material, design, extras);
     }
     // The version follows the content (see the schema docs in `pleochroma_formats::native`).
     // A concave tier list needs version 2 at least.
@@ -250,7 +317,7 @@ fn build_file(
     // frame is the design's own, so a design opened as `v0` is saved as `v0`.
     .with_concave_tiers_in(design.concave_frame.as_str(), concave_tier_tables(design));
     let file = with_unknown_keys(file, design);
-    match source {
+    match source_with_keys(source, extras) {
         Some(source) => file.with_source(source),
         None => file,
     }

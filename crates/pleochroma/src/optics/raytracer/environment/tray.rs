@@ -66,7 +66,7 @@ pub(super) fn hemisphere_direction(index: u32) -> (Vec3, f64) {
 }
 
 /// `E_geom / pi` without the cache; see [`rig_irradiance_over_pi`].
-#[allow(
+#[expect(
     clippy::cast_possible_truncation,
     reason = "the f64 accumulation is rounded to the f32 the scene carries, once"
 )]
@@ -124,6 +124,15 @@ pub fn rig_irradiance_over_pi(preset: LightingPreset, light_yaw: f32, light_pitc
     }
     let value = irradiance_over_pi_uncached(preset, light_yaw, light_pitch);
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    // Another thread may have stored this very key while the lock was free: keep one entry.
+    if cache
+        .entries
+        .iter()
+        .flatten()
+        .any(|entry| entry.0 == preset && entry.1 == yaw_bits && entry.2 == pitch_bits)
+    {
+        return value;
+    }
     let slot = cache.next;
     cache.entries[slot] = Some((preset, yaw_bits, pitch_bits, value));
     cache.next = (slot + 1) % CACHE_ENTRIES;

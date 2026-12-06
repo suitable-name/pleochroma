@@ -167,6 +167,7 @@ impl RayBandsSpec {
             o: self.o.clone(),
             e: self.e.clone(),
             beta: self.beta.clone(),
+            ..RayBandsTable::default()
         }
     }
 }

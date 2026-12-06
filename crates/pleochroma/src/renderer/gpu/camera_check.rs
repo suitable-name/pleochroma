@@ -117,6 +117,8 @@ impl CameraRayCase {
 /// Adversarial (appended, not sampled from the grid):
 /// - `pitch` within `1e-4` of `Camera::new`'s `world_up` branch boundary (`cos_p.abs() <
 ///   1e-4`) on both sides, at `yaw = 0` and `yaw = PI` -- the branch itself.
+/// - `pitch = +-PI/2` exactly (the pole branch, `right` from the yaw tangent) at yaw `0.7`/`-2.0`
+///   and the corner pixels.
 /// - `jitter_x`/`jitter_y` at the exact extremes the RNG-derived jitter can produce:
 ///   `-0.5` (`(0 / 10000.0) - 0.5`) and `0.4999` (`(9999 / 10000.0) - 0.5`).
 /// - Screen coordinates exactly at the frame edges (`screen_x/y == 0` and `== width -
@@ -215,6 +217,31 @@ fn adversarial_cases() -> Vec<CameraRayCase> {
         }
     }
 
+    // Adversarial: pitch exactly at the poles with a yaw that makes `right` depend on the yaw
+    // tangent, at corner pixels (the centre pixel hides any `right` divergence).
+    for &sign in &[1.0f32, -1.0] {
+        for &yaw in &[0.7f32, -2.0] {
+            for &(sx, sy) in &[(0.0f32, 0.0f32), (63.0, 63.0)] {
+                cases.push(CameraRayCase::new(
+                    CameraPose {
+                        yaw,
+                        pitch: sign * std::f32::consts::FRAC_PI_2,
+                        distance: 4.0,
+                        fov_deg: 60.0,
+                    },
+                    ScreenSample {
+                        screen_x: sx,
+                        screen_y: sy,
+                        width: 64.0,
+                        height: 64.0,
+                        jitter_x: 0.0,
+                        jitter_y: 0.0,
+                    },
+                ));
+            }
+        }
+    }
+
     // Adversarial: exact RNG-derived jitter extremes, at frame edges.
     for &(sx, sy) in &[(0.0f32, 0.0f32), (63.0, 63.0), (32.0, 32.0)] {
         for &(jx, jy) in &[(-0.5f32, -0.5f32), (0.4999, 0.4999), (-0.5, 0.4999)] {
@@ -237,6 +264,13 @@ fn adversarial_cases() -> Vec<CameraRayCase> {
         }
     }
 
+    push_frame_shape_cases(&mut cases);
+    cases
+}
+
+/// The frame-shape adversarial cases (non-square frames and extreme fields of view), appended
+/// after the pose and jitter groups of [`adversarial_cases`].
+fn push_frame_shape_cases(cases: &mut Vec<CameraRayCase>) {
     // Non-square frames: the aspect term of `generate_ray` is `width / height`, which every
     // square case leaves at 1.
     for &(width, height) in &[(96.0f32, 48.0f32), (48.0, 96.0), (128.0, 32.0)] {
@@ -289,8 +323,6 @@ fn adversarial_cases() -> Vec<CameraRayCase> {
             },
         ));
     }
-
-    cases
 }
 
 /// One case's worst-component ULP disagreement, kept only when it's the running argmax.

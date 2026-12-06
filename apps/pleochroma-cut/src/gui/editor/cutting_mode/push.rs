@@ -141,6 +141,11 @@ fn push_axis_picture(model: &CuttingModeModel<'_>, block: Option<&SheetOrientati
             .as_ref()
             .map_or_else(SharedString::new, |p| p.axis.as_str().into()),
     );
+    model.set_axis_optic_path(
+        picture
+            .as_ref()
+            .map_or_else(SharedString::new, |p| p.optic.as_str().into()),
+    );
     model.set_axis_description(
         picture
             .as_ref()

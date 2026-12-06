@@ -78,7 +78,9 @@
 //! # Conversion and writing
 //!
 //! [`gcs_to_asc_schedule`] turns a design into `.asc` cutting instructions (masts
-//! stay in the normalised frame). [`to_gcs_string`] writes cutting instructions as
+//! stay in the normalised frame). The `y` line it writes is a best guess from the
+//! `<index>` UI state and may not match the design's printed symmetry or mirror.
+//! [`to_gcs_string`] writes cutting instructions as
 //! a `.gcs` file (experimental): it solves the facet polygons as the faces of the
 //! convex polytope of the schedule's planes, applies GCS's normalisation and the
 //! side-dependent `index_angle`, and writes CRLF ASCII with `version="1000"`.

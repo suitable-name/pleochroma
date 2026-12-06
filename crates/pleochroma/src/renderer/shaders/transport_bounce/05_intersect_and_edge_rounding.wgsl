@@ -238,7 +238,7 @@ fn try_split_exit_channel(
 // own `planes` binding for its Tier 2 self-test.
 
 fn shading_normal_near_edge(hit_point: vec3<f32>, hit_facet_idx: u32, hit_normal: vec3<f32>, rounding_radius: f32) -> vec3<f32> {
-    if (rounding_radius <= 0.0) {
+    if (!(rounding_radius > 0.0)) {
         return hit_normal;
     }
     var nearest_dist: f32 = 1e30;
@@ -282,7 +282,7 @@ fn scene_any_tool_contains(plane_count: u32, p: vec3<f32>) -> bool {
 // surface, and for a plane hit within `rounding_radius` of a tool, because the blend would
 // pick the wrong neighbour. Tool proximity is tested at four in-plane points one radius away.
 fn shading_normal_for_hit(hit_point: vec3<f32>, hit_facet_idx: u32, hit_normal: vec3<f32>, rounding_radius: f32) -> vec3<f32> {
-    if (params.num_tools == 0u || rounding_radius <= 0.0) {
+    if (params.num_tools == 0u || !(rounding_radius > 0.0)) {
         return shading_normal_near_edge(hit_point, hit_facet_idx, hit_normal, rounding_radius);
     }
     let plane_count = scene_plane_count();

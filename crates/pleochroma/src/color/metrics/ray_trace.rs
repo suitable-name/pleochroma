@@ -431,11 +431,10 @@ pub(super) fn trace_interior(
             note_reason(&mut detail, ExtinctionReason::NoIntersection);
             break;
         };
-        if detail.is_some()
-            && (!next_rec.t.is_finite()
-                || !curr_dir.is_finite()
-                || !hit_point.is_finite()
-                || !next_rec.normal.is_finite())
+        if !next_rec.t.is_finite()
+            || !curr_dir.is_finite()
+            || !hit_point.is_finite()
+            || !next_rec.normal.is_finite()
         {
             note_reason(&mut detail, ExtinctionReason::Invalid);
             return RayFate::Absorbed;
@@ -537,6 +536,29 @@ mod tests {
             RayFate::ExitedUpward(_) => 2,
             RayFate::Absorbed => 3,
         }
+    }
+
+    /// Normal incidence on diamond, `((n - 1) / (n + 1))^2` reflected, so `T = 1 - R`.
+    #[test]
+    fn fresnel_transmittance_at_normal_incidence_is_one_minus_the_reflectance() {
+        let t = fresnel_transmittance(1.0, 2.417, 1.0, 1.0);
+        assert!((t - 0.828_031).abs() < 1e-6, "{t}");
+        // The same interface from the other side (the exit of a ray at normal incidence).
+        let back = fresnel_transmittance(2.417, 1.0, 1.0, 1.0);
+        assert!((back - t).abs() < 1e-6, "{back}");
+    }
+
+    /// At grazing incidence both denominators vanish: the transmittance is the safe zero, not NaN.
+    #[test]
+    fn fresnel_transmittance_at_grazing_incidence_is_zero() {
+        assert_eq!(
+            fresnel_transmittance(1.0, 2.417, 0.0, 0.0).to_bits(),
+            0.0f32.to_bits()
+        );
+        assert_eq!(
+            fresnel_transmittance(2.417, 1.0, 0.0, 0.0).to_bits(),
+            0.0f32.to_bits()
+        );
     }
 
     /// Over a grid of camera rays through the emerald cut, the diagnostic trace follows the

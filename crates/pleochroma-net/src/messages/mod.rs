@@ -122,9 +122,7 @@ pub use asset::{
 #[cfg(feature = "render")]
 pub use asset::{write_asset_message, write_asset_message_with_hash};
 #[cfg(feature = "render")]
-pub use batch::{
-    BatchItem, BatchRenderRequest, BatchReply, MAX_BATCH_ITEMS, MAX_BATCHES_IN_FLIGHT,
-};
+pub use batch::{BatchItem, BatchRenderRequest, BatchReply, MAX_BATCH_ITEMS, admits_items};
 #[cfg(feature = "render")]
 pub use beam_tiles::{
     BEAM_TILE_PIXEL_BYTES, BeamTileError, BeamTilePixel, BeamTileRequest,
@@ -324,13 +322,17 @@ pub use zoning::{
 /// 46: `ClientMessage::PatternScore` appended (index 14, `render` feature only) and its single
 ///     reply `PatternScoreResponse`; see `messages::pattern`. A worker on 45 is refused at the
 ///     handshake, so Design Paths scores its finalists on this computer.
-pub const PROTOCOL_VERSION: u16 = 46;
+/// 47: batch credits; per-item batch delivery. `Welcome::batch_credits` appended (the worker
+///     accepts that many outstanding items across the connection's batches; `0` from a server
+///     that takes no batches) and a worker sends `BatchItemDone` as each item finishes; see
+///     `messages::batch`.
+pub const PROTOCOL_VERSION: u16 = 47;
 
 #[cfg(test)]
 mod tests {
     #[test]
     /// Pins the constant so a bump is always a deliberate, reviewed edit.
     fn protocol_version_matches_constant() {
-        assert_eq!(super::PROTOCOL_VERSION, 46);
+        assert_eq!(super::PROTOCOL_VERSION, 47);
     }
 }

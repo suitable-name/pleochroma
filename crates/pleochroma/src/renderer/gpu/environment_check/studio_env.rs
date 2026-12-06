@@ -11,7 +11,9 @@ use crate::{
     renderer::gpu::compute,
 };
 
-use super::{SHADER_SRC, UlpAccumulator, UlpCheckResult, fibonacci_sphere};
+use super::{
+    SHADER_SRC, UlpAccumulator, UlpCheckResult, fibonacci_sphere, is_degenerate_direction,
+};
 
 /// One input case for the studio env check.
 #[repr(C)]
@@ -95,10 +97,6 @@ pub const STUDIO_ENV_ULP_BUDGET: u32 = 8192;
 /// moves radiance by far more than this floor.
 pub const STUDIO_ENV_ABS_FLOOR: f32 = 1e-4;
 
-/// Presets the case generator skips. Empty: every non-UV-lamp preset has cases, including the
-/// direct-sun model (see [`push_sun_cases`]).
-const PRESETS_WITHOUT_CASES_YET: [LightingPreset; 0] = [];
-
 /// Builds the studio env cases for the check.
 #[must_use]
 pub fn build_studio_env_cases() -> Vec<StudioEnvCase> {
@@ -118,7 +116,7 @@ pub fn build_studio_env_cases() -> Vec<StudioEnvCase> {
     // spectrum, so there is nothing on the GPU to compare against.
     for preset in LightingPreset::ALL
         .into_iter()
-        .filter(|preset| !preset.is_uv_lamp() && !PRESETS_WITHOUT_CASES_YET.contains(preset))
+        .filter(|preset| !preset.is_uv_lamp())
     {
         let params = preset.params();
         let use_d65 = f32::from(preset.uses_d65());
@@ -169,10 +167,30 @@ pub fn build_studio_env_cases() -> Vec<StudioEnvCase> {
         }
     }
 
-    push_adversarial_rig_cases(&mut cases, &poses);
+    // The three poses plus two whose pitch drives the fill softbox's pitch past both ends of its
+    // `clamp(0.15, 1.2)` (the poses above give a fill pitch of 0.39, 0.62 and 0.78).
+    let adversarial_poses = [poses[0], poses[1], poses[2], (0.3, 0.1), (0.3, 2.0)];
+    push_adversarial_rig_cases(&mut cases, &adversarial_poses);
     push_tray_cases(&mut cases);
+    push_degenerate_direction_cases(&mut cases);
 
     cases
+}
+
+/// Zero and NaN directions on two existing cases (the first and the last) as templates.
+///
+/// `run_studio_env` compares their is-finite flags instead of ULPs. What the GPU does with them
+/// was not known when these were added: the first run decides.
+fn push_degenerate_direction_cases(cases: &mut Vec<StudioEnvCase>) {
+    let templates = [cases.first().copied(), cases.last().copied()];
+    for template in templates.into_iter().flatten() {
+        for dir in [Vec3::ZERO, Vec3::new(f32::NAN, 0.0, 1.0)] {
+            cases.push(StudioEnvCase {
+                dir: dir.to_array(),
+                ..template
+            });
+        }
+    }
 }
 
 /// Lit-tray cases (`tray > 0`, the backdrop tray radiance at exposure 1): every non-UV
@@ -322,12 +340,15 @@ fn push_adversarial_rig_cases(cases: &mut Vec<StudioEnvCase>, poses: &[(f32, f32
                 tent_flat: TentParams::DEFAULT.flat,
             });
         }
-        // Just inside / just outside the ring spark threshold along the first ring dir.
-        // `LightingPreset::RingLights` (not Daylight), so
-        // `use_d65 = 0.0` here.
+        // Just outside / just inside the ring spark threshold (`dot(dir, ring0) > 0.96`): the
+        // direction is `ring0` turned towards a perpendicular, so its dot with `ring0` is
+        // exactly the cosine `c` on either side of 0.96. `LightingPreset::RingLights` (not
+        // Daylight), so `use_d65 = 0.0` here. The spark tends to 0 at the threshold, so the
+        // absolute floor should hold; if it trips, re-measure.
         let ring0 = rig.ring_dirs[0];
-        for &scale in &[0.999f32, 1.001] {
-            let perturbed = (ring0 * scale + Vec3::new(1e-3, 0.0, 0.0)).normalize();
+        let side = ring0.any_orthonormal_vector();
+        for &c in &[0.9599f32, 0.9601] {
+            let perturbed = (ring0 * c + side * c.mul_add(-c, 1.0).sqrt()).normalize();
             cases.push(StudioEnvCase {
                 dir: perturbed.to_array(),
                 lambda_nm: 560.0,
@@ -531,7 +552,11 @@ pub fn run_studio_env(ctx: &crate::renderer::gpu::GpuContext) -> UlpCheckResult<
             head_shadow_cosines(case.head_shadow_deg),
             case.tray,
         );
-        acc.record(case, "radiance", cpu, gpu_out[idx]);
+        if is_degenerate_direction(Vec3::from_array(case.dir)) {
+            acc.record_degenerate(case, "radiance", cpu, gpu_out[idx]);
+        } else {
+            acc.record(case, "radiance", cpu, gpu_out[idx]);
+        }
     }
     acc.finish()
 }

@@ -29,11 +29,13 @@
 //! extinction, fire and scintillation of each side in its own material and the
 //! viewport's lighting, the change between them coloured by better or worse, and a few
 //! plain sentences ([`metrics`], with the wording and the noise thresholds in
-//! `pleochroma_editor::metric_deltas`). A "Tilt average" button adds the means over
-//! four axes and every tilt on a worker thread of its own, which can be cancelled; the rows
-//! show the mean over the Preferences range "Tilt Average Range" (all tilts to 90 degrees by
-//! default), averaged again from the kept profiles when that range changes. The
-//! snapshot dialog shows the same sentence ([`snapshot_summary`]).
+//! `pleochroma_editor::metric_deltas`). As soon as the strip is shown, the means over four axes
+//! and every tilt and the pattern rating (rows and maps under the grading tray) start by
+//! themselves, each on a worker thread of its own; the tilt run can be cancelled, and a button
+//! starts either again after a Cancel or a failure. The tilt rows show the mean over the
+//! Preferences range "Tilt Average Range" (all tilts to 90 degrees by default), averaged again
+//! from the kept profiles when that range changes. The snapshot dialog shows the same sentence
+//! ([`snapshot_summary`]).
 //!
 //! # Module layout
 //!

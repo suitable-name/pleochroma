@@ -14,7 +14,17 @@ const MAX_GIRDLE_FACETS: u32 = 400;
 
 impl StandardGemCuts {
     /// Classifies whether a `FacetSpec` row belongs to the crown (true) or pavilion (false)
-    /// side of the stone, using only the markers present in the scraped facetdiagrams.org rows:
+    /// side of the stone, using only the markers present in the scraped facetdiagrams.org rows.
+    ///
+    /// The first marker that applies decides, in this order:
+    ///
+    /// 1. the index text `"table"` (crown) or `"culet"` (pavilion);
+    /// 2. the facet label `"table"` (crown) or `"culet"` (pavilion);
+    /// 3. the facet label `P<digits>` (pavilion), `C` or `C<digits>` (crown);
+    /// 4. the facet label `T` at an angle under 0.5 degrees (crown);
+    /// 5. a negative angle (pavilion);
+    /// 6. notes containing `"crown"` (crown);
+    /// 7. the positional guess `tier_idx > total / 2` (crown).
     fn classify_is_crown(item: &FacetSpec, angle_deg: f32, tier_idx: usize, total: usize) -> bool {
         let index_val = item.index.trim();
         if index_val.eq_ignore_ascii_case("table") {
@@ -25,6 +35,12 @@ impl StandardGemCuts {
         }
 
         let facet = item.facet.trim();
+        if facet.eq_ignore_ascii_case("table") {
+            return true;
+        }
+        if facet.eq_ignore_ascii_case("culet") {
+            return false;
+        }
         let mut chars = facet.chars();
         if let Some(first) = chars.next() {
             let rest = chars.as_str();
@@ -101,6 +117,32 @@ impl StandardGemCuts {
             .filter(|n| *n <= MAX_GIRDLE_FACETS)
     }
 
+    /// The plane offset [`Self::from_database_angles`] gives a tier of `angle_deg` degrees
+    /// (`theta` is the clamped angle in radians).
+    ///
+    /// Table, culet and girdle-plane entries are flat; other facets taper from the girdle.
+    fn database_tier_offset(angle_deg: f32, theta: f32, is_crown: bool) -> f32 {
+        if angle_deg >= 88.0 {
+            -1.0
+        } else if is_crown {
+            if angle_deg < 5.0 {
+                -0.32 // Crown Table flat
+            } else {
+                // Plane through the girdle point (r=1, y=0.03), pulled in by
+                // 0.04 * (1 - sin(theta)): a fabricated proportion with no source data.
+                -0.04f32.mul_add(
+                    -(1.0 - theta.sin()),
+                    0.03f32.mul_add(theta.cos(), 1.0 * theta.sin()),
+                )
+            }
+        } else if angle_deg < 5.0 {
+            -0.88 // Pavilion Culet
+        } else {
+            // Taper from girdle (r=1.0, y=-0.02) to culet
+            -0.02f32.mul_add(theta.cos(), 1.0 * theta.sin())
+        }
+    }
+
     /// Reconstructs facet planes from parsed angle rows, with realistic gemological proportions.
     ///
     /// Azimuth uses [`Self::index_to_azimuth`] with a reference angle of `0.0`:
@@ -151,34 +193,30 @@ impl StandardGemCuts {
             let is_crown = Self::classify_is_crown(item, angle_deg, tier_idx, angles.len());
             // The sign only classifies the side; the geometry uses the magnitude.
             let angle_deg = angle_deg.abs();
-            let theta = angle_deg.to_radians();
+            // A facet steeper than vertical has no meaning: clamp so the normal stays
+            // on the side the sign chose (rows above 90 degrees become vertical).
+            let theta = angle_deg.min(90.0).to_radians();
+            let offset = Self::database_tier_offset(angle_deg, theta, is_crown);
 
-            // Table, culet and girdle-plane entries are flat; other facets taper from the girdle.
-            let offset = if angle_deg >= 88.0 {
-                -1.0
-            } else if is_crown {
-                if angle_deg < 5.0 {
-                    -0.32 // Crown Table flat
-                } else {
-                    // Taper from girdle (r=1.0, y=0.03) to table
-                    -0.04f32.mul_add(
-                        -(1.0 - theta.sin()),
-                        0.03f32.mul_add(theta.cos(), 1.0 * theta.sin()),
-                    )
-                }
-            } else if angle_deg < 5.0 {
-                -0.88 // Pavilion Culet
-            } else {
-                // Taper from girdle (r=1.0, y=-0.02) to culet
-                -0.02f32.mul_add(theta.cos(), 1.0 * theta.sin())
-            };
+            // A girdle-facet text whose count is out of range would otherwise fall
+            // through to the generic split and parse its leading number as one huge
+            // gear index (an azimuth of pure rounding noise): skip the row instead.
+            if item.index.to_lowercase().contains("girdle facet")
+                && Self::parse_girdle_facet_count(&item.index).is_none()
+            {
+                warn!(
+                    "from_database_angles: skipping facet '{}' with unusable girdle facet count '{}'",
+                    item.facet, item.index
+                );
+                continue;
+            }
 
             // Parse index numbers from string e.g. "96, 12, 24, 36, 48, 60, 72, 84" or "96-12-24"
             let indices: Vec<f32> = Self::parse_girdle_facet_count(&item.index).map_or_else(
                 || {
                     item.index
                         .split([',', '-', ' ', ';'])
-                        .filter_map(|s| s.trim().parse::<f32>().ok())
+                        .filter_map(|s| s.trim().parse::<f32>().ok().filter(|v| v.is_finite()))
                         .collect()
                 },
                 |n| {

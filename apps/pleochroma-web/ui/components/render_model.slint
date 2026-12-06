@@ -52,6 +52,8 @@ export global RenderModel {
     in-out property <bool> c-axis-second-on: false;
     in-out property <float> c-axis-second-deg: 0.0;
     in property <bool> c-axis-second-available: false;
+    // For a biaxial material: which direction each axis sets, and 2V; else empty.
+    in property <string> c-axis-biaxial-text: "";
     // The coefficient (per model unit, independent of the stone size) is what is stored; the
     // slider drags `inclusion-position` (0-1), `sigma_s = 2 * position^2`
     // (`pleochroma::render_setup::inclusion_scale`, the desktop's mapping).

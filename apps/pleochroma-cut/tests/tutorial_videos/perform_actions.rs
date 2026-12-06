@@ -570,7 +570,7 @@ impl Film<'_> {
         self.hold(FIELD_PAUSE)
     }
 
-    /// Films typing the Girdle Diameter in the Preform tab and pressing Enter (there is no Apply button).
+    /// Films typing the Girdle Width in the Preform tab and pressing Enter (there is no Apply button).
     pub(crate) fn film_yield(&mut self, girdle_diameter_mm: f64) -> Result<(), String> {
         let editor = self.ui.global::<EditorModel>();
         if editor.get_inspector_tab() != 1 || editor.get_inspector_collapsed() {
@@ -585,13 +585,13 @@ impl Film<'_> {
         }
         let text = girdle_diameter_mm.to_string();
         let spot = self
-            .input_spot("Girdle Diameter (mm)")?
-            .ok_or("Girdle Diameter input is missing")?;
+            .input_spot("Girdle Width (mm)")?
+            .ok_or("Girdle Width input is missing")?;
         self.click_and_type(&spot, &text)?;
         // There is no Apply Yield Inputs button: Enter (or leaving the field) applies the value.
         self.rec
             .press_keys(self.ui.window(), "Return")
-            .map_err(|e| format!("Girdle Diameter Return: {e:?}"))?;
+            .map_err(|e| format!("Girdle Width Return:{e:?}"))?;
         pump(100);
         Ok(())
     }

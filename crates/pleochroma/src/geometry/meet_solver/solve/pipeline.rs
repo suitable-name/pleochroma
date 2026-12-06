@@ -10,9 +10,9 @@ use super::{
         MeetTierInput, NamedFallback, SolveControl, SolveError, SolvePhase, SolveProgress,
         candidates::{
             CandidateVertex, SolvePlane, blank_planes, enumerate_candidate_vertices_cancellable,
-            filter_levels_by_instance_support, group_levels, group_levels_in,
+            filter_levels_by_instance_support, group_levels_in,
         },
-        phase1_cache::{CachedCandidate, Phase1Cache},
+        phase1_cache::Phase1Cache,
     },
     context::{PICK_CAUSE_RANGE, SolveContext},
 };
@@ -50,7 +50,7 @@ pub(super) enum Origin {
 /// already-settled tiers of one block, evaluated for a target tier. `theta` is
 /// recovered per tier from its first instance normal. Falls back to a pure
 /// `b*sin(theta)` fit, then to `fallback`, as data thins out.
-fn block_estimate(
+pub(super) fn block_estimate(
     members: &[(f64, f64, f64)], // (cos_theta, sin_theta, mast) of settled same-block tiers
     cos_t: f64,
     sin_t: f64,
@@ -222,6 +222,16 @@ impl SolveContext<'_> {
                 phase1_cache.add_tier(j, &normals[j], mast[j], control)?;
             }
         }
+        // The tier loops of phases 1 and 3 refill these on every visit instead of allocating
+        // them anew: on a deep design each was a block of about half a megabyte per tier and
+        // sweep. The values and their order are those of a fresh vector, so no result changes.
+        let mut vals: Vec<f64> = Vec::new();
+        let mut positive: Vec<f64> = Vec::new();
+        let mut refs_settled: Vec<usize> = Vec::new();
+        // Indices into `phase1_cache.candidates` of the feasible candidates (`violated` is
+        // `None`). A vector of references cannot persist, because `add_tier` borrows the
+        // cache mutably.
+        let mut feasible_idx: Vec<usize> = Vec::new();
         let mut last_constructive_sweep = 1u32;
         for pass_idx in 0..MAX_CONSTRUCTIVE_SWEEPS {
             if control.is_cancelled() {
@@ -246,8 +256,8 @@ impl SolveContext<'_> {
                     return Err(SolveError::Cancelled);
                 }
                 let refs = &resolved_named[i];
-                let refs_settled: Vec<usize> =
-                    refs.iter().copied().filter(|&t| settled[t]).collect();
+                refs_settled.clear();
+                refs_settled.extend(refs.iter().copied().filter(|&t| settled[t]));
                 // A named tier waits for its references to settle (they usually
                 // do, on a later pass); after a pass with no progress,
                 // `named_release` lets it settle from geometry alone.
@@ -279,13 +289,24 @@ impl SolveContext<'_> {
                 // `phase1_cache` mirrors a fresh enumeration of blanks + every
                 // settled tier's planes, kept incrementally (see its doc comment).
                 let n0 = normals[i][0];
-                let feasible: Vec<&CachedCandidate> = phase1_cache
-                    .candidates
-                    .iter()
-                    .filter(|c| c.violated.is_none())
-                    .collect();
-                let vals: Vec<f64> = feasible.iter().map(|c| n0.dot(c.v)).collect();
-                let levels = group_levels(vals.iter().copied().filter(|v| *v > 1e-9).collect());
+                feasible_idx.clear();
+                feasible_idx.extend(
+                    phase1_cache
+                        .candidates
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| c.violated.is_none())
+                        .map(|(k, _)| k),
+                );
+                vals.clear();
+                vals.extend(
+                    feasible_idx
+                        .iter()
+                        .map(|&k| n0.dot(phase1_cache.candidates[k].v)),
+                );
+                positive.clear();
+                positive.extend(vals.iter().copied().filter(|v| *v > 1e-9));
+                let levels = group_levels_in(&mut positive);
                 if levels.is_empty() {
                     continue;
                 }
@@ -301,7 +322,8 @@ impl SolveContext<'_> {
                     choice = Some((forced.min(levels.len() - 1), Origin::ConstructiveRank1));
                 } else if !refs_settled.is_empty() {
                     let found = levels.iter().position(|&head| {
-                        feasible.iter().zip(&vals).any(|(c, &val)| {
+                        feasible_idx.iter().zip(&vals).any(|(&k, &val)| {
+                            let c = &phase1_cache.candidates[k];
                             (val - head).abs() <= LEVEL_TOL
                                 && refs_settled.iter().all(|&t| {
                                     normals[t]
@@ -393,11 +415,7 @@ impl SolveContext<'_> {
         // ---- Phase 3: nearest-level refinement sweeps over the full arrangement. ----
         let mut refine_sweeps = 0usize;
         let mut converged = false;
-        // The tier loop refills these on every visit instead of allocating them anew: on a
-        // deep design each was a block of about half a megabyte per tier and sweep. The
-        // values and their order are those of a fresh vector, so no result changes.
-        let mut vals: Vec<f64> = Vec::new();
-        let mut positive: Vec<f64> = Vec::new();
+        // `vals` and `positive` are the buffers declared before phase 1.
         for sweep_idx in 0..MAX_REFINE_SWEEPS {
             if control.is_cancelled() {
                 return Err(SolveError::Cancelled);

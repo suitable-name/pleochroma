@@ -4,12 +4,19 @@
 
 use super::{
     MAX_MESH_TRIANGLES, MAX_ZONES, MeshProblem, PleochroicMode, Zone, ZoneAbsorption, ZoneFrame,
-    ZoneKernel, ZoneShape, ZonedAbsorption, ZoningError, kernels::perp_basis,
-    segment_optical_depth, zone_lengths, zone_lengths_f32,
+    ZoneKernel, ZoneShape, ZonedAbsorption, ZoningError,
+    kernels::perp_basis,
+    segment_optical_depth,
+    test_support::{
+        Rng, absorb, build as build_in_frame, cube_parts, cube_shape, test_frame, unit,
+    },
+    zone_lengths, zone_lengths_f32,
 };
 use crate::optics::{
     absorption::{AbsorptionBand, AbsorptionTensor},
+    birefringence::{AbsorptionTensor3, alpha_axis_from_turn},
     materials::AbsorptionUnit,
+    raytracer::spectral_absorption,
 };
 use glam::{DQuat, DVec3, Vec3};
 use std::f64::consts::{PI, TAU};
@@ -18,74 +25,9 @@ use std::f64::consts::{PI, TAU};
 // Helpers
 // ---------------------------------------------------------------------------------------------
 
-struct Rng(u64);
-
-impl Rng {
-    fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    /// Uniform in [0, 1).
-    fn unit(&mut self) -> f64 {
-        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
-    }
-
-    fn range(&mut self, lo: f64, hi: f64) -> f64 {
-        (hi - lo).mul_add(self.unit(), lo)
-    }
-
-    fn point(&mut self, half: f64) -> DVec3 {
-        DVec3::new(
-            self.range(-half, half),
-            self.range(-half, half),
-            self.range(-half, half),
-        )
-    }
-
-    fn direction(&mut self) -> DVec3 {
-        loop {
-            let v = self.point(1.0);
-            let l = v.length();
-            if l > 0.1 && l <= 1.0 {
-                return v / l;
-            }
-        }
-    }
-}
-
-fn unit(x: f64, y: f64, z: f64) -> DVec3 {
-    DVec3::new(x, y, z).normalize()
-}
-
-fn absorb(peak: f32) -> ZoneAbsorption {
-    ZoneAbsorption::per_mm(AbsorptionTensor::isotropic(vec![AbsorptionBand::new(
-        550.0, 1.0e6, peak,
-    )]))
-}
-
-fn test_frame() -> ZoneFrame {
-    ZoneFrame {
-        rotation: DQuat::from_axis_angle(unit(1.0, 2.0, 3.0), 0.7),
-        translation: DVec3::new(0.3, -0.2, 0.5),
-    }
-}
-
+/// A base plus the given shapes in order, in the shared test frame.
 fn build(shapes: Vec<ZoneShape>, softness: f32) -> ZonedAbsorption {
-    let mut z = ZonedAbsorption::new(absorb(0.1));
-    z.frame = test_frame();
-    z.boundary_softness_mm = softness;
-    for (i, shape) in shapes.into_iter().enumerate() {
-        z.zones.push(Zone {
-            shape,
-            absorption: absorb(0.2 * (i + 1) as f32),
-        });
-    }
-    assert_eq!(z.validate(), Ok(()), "fixture must validate");
-    z
+    build_in_frame(shapes, test_frame(), softness)
 }
 
 fn one_zone(shape: ZoneShape) -> ZonedAbsorption {
@@ -95,48 +37,6 @@ fn one_zone(shape: ZoneShape) -> ZonedAbsorption {
         absorption: absorb(0.2),
     });
     z
-}
-
-fn cube_parts(centre: DVec3, half: f64) -> (Vec<[f64; 3]>, Vec<[u32; 3]>) {
-    let mut vertices = Vec::new();
-    for i in 0..8u32 {
-        let sx = if i & 1 == 0 { -1.0 } else { 1.0 };
-        let sy = if i & 2 == 0 { -1.0 } else { 1.0 };
-        let sz = if i & 4 == 0 { -1.0 } else { 1.0 };
-        // Index bits: x = bit 0, y = bit 1, z = bit 2 -> v0(-,-,-) v1(+,-,-) v2(-,+,-) ...
-        vertices.push([
-            f64::mul_add(sx, half, centre.x),
-            f64::mul_add(sy, half, centre.y),
-            f64::mul_add(sz, half, centre.z),
-        ]);
-    }
-    // The triangle list below is written for v0(-,-,-) v1(+,-,-) v2(+,+,-) v3(-,+,-)
-    // v4(-,-,+) v5(+,-,+) v6(+,+,+) v7(-,+,+), so reorder the bit-indexed vertices to match.
-    let order = [0usize, 1, 3, 2, 4, 5, 7, 6];
-    let vertices: Vec<[f64; 3]> = order.iter().map(|&i| vertices[i]).collect();
-    let triangles = vec![
-        [0, 3, 2],
-        [0, 2, 1],
-        [4, 5, 6],
-        [4, 6, 7],
-        [0, 1, 5],
-        [0, 5, 4],
-        [3, 7, 6],
-        [3, 6, 2],
-        [0, 4, 7],
-        [0, 7, 3],
-        [1, 2, 6],
-        [1, 6, 5],
-    ];
-    (vertices, triangles)
-}
-
-fn cube_shape(centre: DVec3, half: f64) -> ZoneShape {
-    let (vertices, triangles) = cube_parts(centre, half);
-    ZoneShape::MeshShell {
-        vertices,
-        triangles,
-    }
 }
 
 fn analytic_shapes() -> Vec<(&'static str, Vec<ZoneShape>)> {
@@ -1269,5 +1169,149 @@ fn errors_display_something_useful() {
         ZoningError::NotPerMm { zone: None }
             .to_string()
             .contains("base zone")
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Frame, scaling, sectors, oriented midpoint, mesh through vertices
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn along_axis_snaps_to_the_identity_and_ignores_the_sign_of_the_line() {
+    for axis in [DVec3::Y, -DVec3::Y, DVec3::ZERO, DVec3::NAN] {
+        assert_eq!(ZoneFrame::along_axis(axis), ZoneFrame::IDENTITY, "{axis:?}");
+    }
+    for v in [
+        DVec3::new(0.3, 0.8, 0.5),
+        DVec3::X,
+        DVec3::Z,
+        DVec3::new(1.0, 0.0, -1e-13),
+    ] {
+        let frame = ZoneFrame::along_axis(v);
+        assert_eq!(frame, ZoneFrame::along_axis(-v), "{v:?}");
+        // Every axis here is already in the canonical half space, so the +Y of the zones goes
+        // onto the axis itself.
+        let mapped = frame.rotation * DVec3::Y;
+        assert!(
+            (mapped - v.normalize()).length() < 1e-12,
+            "{v:?}: {mapped:?}"
+        );
+        assert!((frame.rotation * DVec3::X).y.abs() < 1e-12, "{v:?}");
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "finite positive factor")]
+fn scaling_by_zero_is_refused() {
+    drop(valid_half_space().scaled(0.0));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "finite positive factor")]
+fn scaling_by_a_negative_factor_is_refused() {
+    drop(valid_half_space().scaled(-1.0));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "finite positive factor")]
+fn scaling_by_nan_is_refused() {
+    drop(valid_half_space().scaled(f64::NAN));
+}
+
+/// The sign of a sector's signed depth is the wedge, and it is zero on the two bounding rays.
+#[test]
+fn a_sector_depth_is_positive_exactly_inside_its_wedge_and_zero_on_its_rays() {
+    let (u, v) = perp_basis(DVec3::Z);
+    let on_ring = |angle: f64| (u * angle.cos() + v * angle.sin()) * 0.7;
+    let spans = [
+        (0.0, 1.5 * PI),
+        (0.3, 0.3 + 200f64.to_radians()),
+        (0.3, 0.3 + 100f64.to_radians()),
+    ];
+    for (from, to) in spans {
+        let z = build_in_frame(
+            vec![ZoneShape::Sector {
+                axis_point: DVec3::ZERO,
+                axis_dir: DVec3::Z,
+                angle_from: from,
+                angle_to: to,
+            }],
+            ZoneFrame::IDENTITY,
+            0.0,
+        );
+        let kernel = ZoneKernel::new(&z);
+        for k in 0..72 {
+            let angle = TAU * (f64::from(k) + 0.5) / 72.0;
+            let inside = (angle - from).rem_euclid(TAU) <= to - from;
+            let depth = kernel.depth_at(0, on_ring(angle));
+            assert_eq!(
+                depth > 0.0,
+                inside,
+                "sector [{from}, {to}] at {angle}: depth {depth}"
+            );
+        }
+        for ray in [from, to] {
+            let depth = kernel.depth_at(0, on_ring(ray));
+            assert!(
+                depth.abs() < 1e-12,
+                "sector [{from}, {to}] ray {ray}: {depth}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_oriented_midpoint_reads_the_alpha_axis_of_a_biaxial_zone() {
+    let tensor = AbsorptionTensor::biaxial(band(1.0), band(2.0), band(6.0));
+    let zone = ZoneAbsorption::per_mm(tensor.clone());
+    let lambda = 550.0f32;
+    let o = spectral_absorption(&tensor.o_ray, lambda);
+    let e = spectral_absorption(&tensor.e_ray, lambda);
+    let b = spectral_absorption(
+        tensor
+            .beta_ray
+            .as_ref()
+            .expect("a biaxial tensor has a beta ray"),
+        lambda,
+    );
+    let c = Vec3::new(0.3, 0.8, 0.5).normalize();
+    let alpha = alpha_axis_from_turn(c, 40.0);
+    let (eigen_a, eigen_b) = (Vec3::X, Vec3::Z);
+    let tensor3 = AbsorptionTensor3::biaxial_oriented(o, b, e, c, Some(alpha));
+    let want = f64::from(f32::midpoint(
+        tensor3.quadratic_form(eigen_a),
+        tensor3.quadratic_form(eigen_b),
+    ));
+    let got = zone.alpha_midpoint_oriented(550.0, eigen_a, eigen_b, c, Some(alpha));
+    assert_eq!(got.to_bits(), want.to_bits());
+    let completion = zone.alpha_midpoint_oriented(550.0, eigen_a, eigen_b, c, None);
+    assert_eq!(
+        completion.to_bits(),
+        zone.alpha_midpoint(550.0, eigen_a, eigen_b, c).to_bits()
+    );
+    assert_ne!(got.to_bits(), completion.to_bits());
+}
+
+#[test]
+fn a_segment_through_two_opposite_cube_vertices_is_split_without_loss() {
+    let z = one_zone(cube_shape(DVec3::ZERO, 0.5));
+    let kernel = ZoneKernel::new(&z);
+    let lengths = kernel.lengths(DVec3::splat(-1.0), DVec3::splat(1.0));
+    assert!(
+        lengths.iter().all(|l| l.is_finite() && *l >= 0.0),
+        "{lengths:?}"
+    );
+    let total: f64 = lengths.iter().sum();
+    assert!(
+        2.0_f64.mul_add(-3f64.sqrt(), total).abs() < 1e-12,
+        "sum {total}"
+    );
+    assert!(
+        (lengths[1] - 3f64.sqrt()).abs() < 1e-9,
+        "inside {}",
+        lengths[1]
     );
 }

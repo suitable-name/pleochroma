@@ -166,11 +166,13 @@ fn percent(share: f64) -> f32 {
     narrow(share * 100.0)
 }
 
-/// Whether every pose has exactly the cells the grid and the region list have.
+/// Whether every pose has exactly the cells the grid and the region list have, and every region
+/// code is a known one.
 fn stack_is_consistent(stack: &PatternStack) -> bool {
     let cells = usize::from(stack.grid) * usize::from(stack.grid);
     !stack.poses.is_empty()
         && stack.region.len() == cells
+        && stack.region.iter().all(|&region| region <= REGION_RIM)
         && stack.poses.iter().all(|pose| pose.cells.len() == cells)
 }
 
@@ -451,12 +453,13 @@ fn largest_group(mask: &[bool], side: usize) -> usize {
 /// as a share of the face in percent (detector S6).
 ///
 /// A window (`Leak`) is not dark here. A stack that does not fit its grid, or has no on-stone cell,
-/// gives 0.
+/// gives 0. A `min_poses` of 0 counts as 1: a cell that is dark in no pose is never a pocket.
 #[must_use]
 pub fn dark_pocket_pct(stack: &PatternStack, min_poses: usize) -> f32 {
     if !stack_is_consistent(stack) {
         return 0.0;
     }
+    let min_poses = min_poses.max(1);
     let face = stack
         .region
         .iter()

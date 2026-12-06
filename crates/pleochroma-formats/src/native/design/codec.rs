@@ -9,7 +9,7 @@ use super::{
         AttachmentBlob, AttachmentsError, attachment_blobs, check_attachments_encoded,
         validate_attachments,
     },
-    numbers::check_numbers,
+    numbers::{check_numbers, check_writable_numbers},
     schema::{
         CONCAVE_FRAME_V0, CONCAVE_FRAME_V1, DESIGN_FORMAT, DESIGN_VERSION_TARGET_KINDS, DesignFile,
         MAX_DESIGN_TIERS, is_design_format,
@@ -218,9 +218,12 @@ pub fn validate_extras(file: &DesignFile) -> Result<(), DesignFileError> {
 /// Checks the parts of a parsed document no field type can express.
 ///
 /// That is the gear, the tier
-/// count, the concave frame, the tiers' geometry and ids, every number (finite, and within
-/// the `.asc` reader's ranges for the refractive index and the symmetry order), `[meta]` and
-/// `[[attachments]]` down to each entry's bytes.
+/// count, the concave frame, the tiers' geometry and ids, every number that feeds the solver
+/// (see `check_numbers`: finite, and within the `.asc` reader's ranges for the refractive
+/// index and the symmetry order; `[source]`, `[render_effects]` and `[crystal_axis_plan]` are
+/// not checked), `[meta]` and `[[attachments]]` down to each entry's bytes. `DuplicateTierId`
+/// covers the flat tiers only: a repeated concave id, or one that collides with a flat id,
+/// is not refused here, and `pleochroma-cut-core` assigns a fresh id.
 ///
 /// # Errors
 ///
@@ -330,13 +333,14 @@ pub fn parse_verified(text: &str) -> Result<(DesignFile, Vec<AttachmentBlob>), D
 
 /// Serialises a design file to deterministic TOML text (LF line endings, header first).
 ///
-/// The document is checked first, so a file this function writes opens again: the tables
-/// and numbers [`validate`] checks, `[meta]`, and the `[[attachments]]` array without
-/// decoding it (see below), and `format` and `version` must be ones the reader accepts, the
-/// version no lower than [`DesignFile::needed_version`]. An attachment entry is held to its
-/// declared size and the shape of its hash, not decoded and hashed again: entries built by
-/// [`DesignFile::with_attachments`] are correct by construction, and [`validate`] checks
-/// the bytes of a table edited by hand.
+/// The document is checked first: the tables and numbers [`validate`] checks, `[meta]`, and
+/// the `[[attachments]]` array without decoding it (see below), and `format` and `version`
+/// must be ones the reader accepts, the version no lower than [`DesignFile::needed_version`].
+/// The writer also refuses a `refractive_index_override` that is not above 1, a concave tier
+/// whose `diameter_ratio` is not positive, and a `concave_frame` without concave tiers; the
+/// reader does not. A file this function writes from tables built by
+/// [`DesignFile::with_attachments`] opens again. A hand-edited attachment table is checked
+/// for size and hash shape only, not decoded and hashed again; [`validate`] checks the bytes.
 ///
 /// # Errors
 ///
@@ -346,6 +350,7 @@ pub fn parse_verified(text: &str) -> Result<(DesignFile, Vec<AttachmentBlob>), D
 pub fn to_string(file: &DesignFile) -> Result<String, DesignFileError> {
     check_writable_header(file)?;
     validate_structure(file)?;
+    check_writable_numbers(file)?;
     check_attachments_encoded(&file.attachments).map_err(DesignFileError::Attachments)?;
     toml::to_string_pretty(file).map_err(DesignFileError::Serialize)
 }
@@ -353,10 +358,19 @@ pub fn to_string(file: &DesignFile) -> Result<String, DesignFileError> {
 /// The `format` and `version` of a document about to be written: the format a reader knows,
 /// and a version from the lowest that can hold the content up to the newest this build reads.
 fn check_writable_header(file: &DesignFile) -> Result<(), DesignFileError> {
-    if !is_design_format(&file.format) {
+    if file.format != DESIGN_FORMAT {
         return Err(DesignFileError::InvalidField {
             field: "format",
-            reason: format!("'{}' is not a design file format", file.format),
+            reason: format!("'{}' is not the design file format", file.format),
+        });
+    }
+    if !file.concave_frame.is_empty() && file.concave_tiers.is_empty() {
+        return Err(DesignFileError::InvalidField {
+            field: "concave_frame",
+            reason: format!(
+                "'{}' is set but the design has no concave tiers",
+                file.concave_frame
+            ),
         });
     }
     let needed = file.needed_version();

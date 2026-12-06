@@ -116,6 +116,13 @@ const STAGED_STORAGE_BUFFERS: u32 = MEGAKERNEL_STORAGE_BUFFERS + 2;
 /// Buffers the staged kernel binds in all: the megakernel's fifteen and its own three.
 const STAGED_TOTAL_BUFFERS: u32 = 15 + 3;
 
+/// The extra usage of the survivor counters: the tests read them back.
+#[cfg(test)]
+const COUNTERS_READ_USAGE: BufferUsages = BufferUsages::COPY_SRC;
+/// The extra usage of the survivor counters: none outside the tests.
+#[cfg(not(test))]
+const COUNTERS_READ_USAGE: BufferUsages = BufferUsages::empty();
+
 /// What a missing staged resource means in [`GpuFrameRenderer::dispatch_staged`].
 const PREPARED: &str = "staged_plan_for checked the staged resources";
 
@@ -173,10 +180,22 @@ fn process_stage_ends() -> &'static [u32] {
         let value = std::env::var("PLEOCHROMA_STAGED").ok();
         let text = value.as_deref().map(str::trim);
         if UNMEASURED_TARGET && text.is_none_or(str::is_empty) {
-            Vec::new()
-        } else {
-            stage_ends_requested(text)
+            return Vec::new();
         }
+        let ends = stage_ends_requested(text);
+        // Runs once, as it sits in the `OnceLock` initialiser.
+        if ends.is_empty()
+            && let Some(set) = text
+            && !set.is_empty()
+            && set != "0"
+        {
+            tracing::warn!(
+                target: "pleochroma_cut::render_bench",
+                "PLEOCHROMA_STAGED={set} is not 0, 1 or up to {MAX_STAGE_ENDS} strictly ascending \
+                 positive bounce counts: staging stays off"
+            );
+        }
+        ends
     })
 }
 
@@ -424,7 +443,7 @@ impl GpuFrameRenderer {
             self.staged.counters = Some(device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("staged megakernel survivor counters"),
                 size: ((MAX_STAGE_ENDS + 1) * size_of::<u32>()) as wgpu::BufferAddress,
-                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | COUNTERS_READ_USAGE,
                 mapped_at_creation: false,
             }));
         }
@@ -624,6 +643,34 @@ impl GpuFrameRenderer {
                 plan.scaled
             );
         }
+    }
+}
+
+#[cfg(test)]
+impl GpuFrameRenderer {
+    /// The survivor counters of the latest staged chunk (one word per stage end, plus one
+    /// unused), read back through a staging buffer. Empty before any staged chunk ran.
+    ///
+    /// A counter counts the attempts to park a ray, so it exceeds its region's capacity when the
+    /// region overflowed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the readback fails.
+    pub(super) fn staged_counters(&self) -> Vec<u32> {
+        let Some(counters) = self.staged.counters.as_ref() else {
+            return Vec::new();
+        };
+        let (staging, copy_index) = compute::copy_to_staging::<u32>(
+            &self.ctx.device,
+            &self.ctx.queue,
+            counters,
+            MAX_STAGE_ENDS + 1,
+            "staged survivor counters readback",
+        );
+        let rx = compute::begin_map_read(&staging);
+        compute::finish_map_read::<u32>(&self.ctx.device, &staging, copy_index, &rx)
+            .expect("the survivor counters read back")
     }
 }
 

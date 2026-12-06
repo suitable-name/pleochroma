@@ -80,8 +80,8 @@ impl GemMaterial {
                 crystal_system: CrystalSystem::Trigonal,
                 optical_character: OpticalCharacter::UniaxialNegative,
                 dispersion: DispersionModel::Sellmeier3 {
-                    b: [1.431_349, 0.650_547, 5.341_402],
-                    c: [0.00528, 0.01424, 325.015],
+                    b: [1.431_349_3, 0.650_547_13, 5.341_402],
+                    c: [0.005_279_926, 0.014_238_265, 325.017_83],
                 },
                 birefringence_delta: -0.0081,
                 // Chromophore: blue sapphire's color comes from the Fe2+-Ti4+ intervalence
@@ -145,8 +145,8 @@ impl GemMaterial {
                 crystal_system: CrystalSystem::Trigonal,
                 optical_character: OpticalCharacter::UniaxialNegative,
                 dispersion: DispersionModel::Sellmeier3 {
-                    b: [1.431_349, 0.650_547, 5.341_402],
-                    c: [0.00528, 0.01424, 325.015],
+                    b: [1.431_349_3, 0.650_547_13, 5.341_402],
+                    c: [0.005_279_926, 0.014_238_265, 325.017_83],
                 },
                 birefringence_delta: -0.0081,
                 // Chromophore: ruby's Cr3+ absorbs in two bands -- violet near 410nm
@@ -224,7 +224,7 @@ impl GemMaterial {
                 crystal_system: CrystalSystem::Hexagonal,
                 optical_character: OpticalCharacter::UniaxialNegative,
                 dispersion: DispersionModel::Cauchy {
-                    a: 1.566_794,
+                    a: 1.566_796,
                     b: 0.004_273,
                     c: 0.0,
                 },

@@ -86,10 +86,7 @@ fn a_pick_with_two_entries_loads_as_no_pick_and_adds_a_note() {
 fn a_pick_with_an_unknown_tier_id_loads_as_no_pick_and_adds_a_note() {
     let (design, _) = picked_design();
     let mut file = file_of(&design);
-    file.tiers[2].meet_pick[1] = MeetPickFacetTable {
-        tier: 9_999,
-        at: 2.0,
-    };
+    file.tiers[2].meet_pick[1] = MeetPickFacetTable::new(9_999, 2.0);
     let loaded = design_from_file(file).expect("a bad pick is not an error");
     assert!(loaded.design.tier_meet_picks.is_empty());
     assert_eq!(loaded.load_notes.len(), 1);
@@ -107,6 +104,29 @@ fn only_the_bad_pick_is_dropped() {
     assert_eq!(loaded.design.tier_meet_pick(0), None);
     assert_eq!(loaded.design.tier_meet_pick(2), Some(&pick));
     assert_eq!(loaded.load_notes.len(), 1);
+}
+
+/// A key a newer build wrote inside a `meet_pick` entry survives an open and a save while the pick
+/// is unchanged, and is dropped once the pick changes.
+#[test]
+fn a_key_inside_a_pick_entry_is_kept_until_the_pick_changes() {
+    let (design, _) = picked_design();
+    let mut file = file_of(&design);
+    file.tiers[2].meet_pick[0]
+        .unknown
+        .insert("future".to_owned(), toml::Value::Integer(1));
+    let loaded = design_from_file(file).expect("opens");
+    assert_eq!(loaded.load_notes, [] as [String; 0]);
+    let kept = design_to_file(&loaded.design, None, &DesignExtras::default());
+    assert_eq!(
+        kept.tiers[2].meet_pick[0].unknown.get("future"),
+        Some(&toml::Value::Integer(1))
+    );
+    let mut changed = loaded.design;
+    let id = changed.tier_ids[2];
+    changed.tier_meet_picks.get_mut(&id).expect("picked").facets[0].index = 5.0;
+    let dropped = design_to_file(&changed, None, &DesignExtras::default());
+    assert!(dropped.tiers[2].meet_pick[0].unknown.is_empty());
 }
 
 /// Picks are written only when the design's tier ids are in step with its tiers.

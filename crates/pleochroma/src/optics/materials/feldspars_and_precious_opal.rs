@@ -20,8 +20,8 @@ use glam::Vec3;
 const F_MINUS_C_PER_CAUCHY_B: f32 = 1.909_7;
 /// The ratio of the F-C interval to the gemological B-G interval used file-wide.
 const F_MINUS_C_PER_B_MINUS_G: f32 = 0.579;
-/// The square of the sodium D wavelength, micrometres squared (about `0.5893^2` = `0.347_274`).
-const D_LINE_SQUARED: f32 = 0.347_271;
+/// The square of the sodium D wavelength, micrometres squared (about `0.5893^2` = `0.347_274_49`).
+const D_LINE_SQUARED: f32 = 0.347_274_5;
 
 /// Labradorite's default `n_gamma`: `cos 79 Y + sin 79 Z` (79 degrees is the tilt of
 /// `inclusions::bragg::LABRADORITE_NORMAL`), which with `n_alpha` = X lays the lamellae
@@ -93,7 +93,7 @@ impl GemMaterial {
         // for an amorphous solid. The play-of-color is not in the material: see this module's
         // comment.
         let opal_dispersion = DispersionModel::Cauchy {
-            a: 1.448_493,
+            a: 1.448_494,
             b: 0.000_523,
             c: 0.0,
         };

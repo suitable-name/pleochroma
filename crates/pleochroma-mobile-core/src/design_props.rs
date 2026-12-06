@@ -62,8 +62,9 @@ use pleochroma_formats::native::CustomMaterialSnapshot;
 use pleochroma_web_core::custom_material::{builtin_name_conflict, builtin_name_message};
 
 pub use axis::{
-    AxisPresetRow, apply_axis_preset, axis_is_biaxial, axis_preset_rows, effective_orientation,
-    material_default_orientation, orientation_line, set_second_axis, use_material_axis,
+    AxisPresetRow, apply_axis_preset, axis_is_biaxial, axis_optic_angle_deg, axis_preset_rows,
+    effective_orientation, material_default_orientation, orientation_line, set_second_axis,
+    use_material_axis,
 };
 pub use checks::{
     ChecksView, FixApplied, FixQuestion, FixRequest, PlannedFix, PreformField, PreformForm,

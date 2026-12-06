@@ -52,19 +52,19 @@ pub(super) fn tokenize(content: &str) -> Result<Vec<RawTag>, GcsParseError> {
     let mut line = 1usize;
     while i < bytes.len() {
         if bytes[i] != b'<' {
-            line += usize::from(bytes[i] == b'\n');
+            line += usize::from(is_line_break(bytes, i));
             i += 1;
             continue;
         }
         let tag_line = line;
         if let Some(end) = skip_markup(content, i, tag_line)? {
-            line += count_newlines(&bytes[i..end]);
+            line += count_newlines(bytes, i, end);
             i = end;
             continue;
         }
         let j =
             find_tag_end(bytes, i + 1).ok_or(GcsParseError::UnterminatedTag { line: tag_line })?;
-        line += count_newlines(&bytes[i..j]);
+        line += count_newlines(bytes, i, j);
         tags.push(split_tag(&content[i + 1..j], tag_line)?);
         i = j + 1;
     }
@@ -101,8 +101,15 @@ fn find_tag_end(bytes: &[u8], from: usize) -> Option<usize> {
     None
 }
 
-fn count_newlines(bytes: &[u8]) -> usize {
-    bytes.iter().fold(0, |n, &b| n + usize::from(b == b'\n'))
+/// Whether `bytes[i]` ends a line: a `\n`, or a `\r` not followed by `\n` (a lone CR, which
+/// the decoder leaves alone). A `\r\n` pair counts once, at its `\n`.
+fn is_line_break(bytes: &[u8], i: usize) -> bool {
+    bytes[i] == b'\n' || (bytes[i] == b'\r' && bytes.get(i + 1) != Some(&b'\n'))
+}
+
+/// The number of line breaks in `bytes[start..end]` of the whole text, by [`is_line_break`].
+fn count_newlines(bytes: &[u8], start: usize, end: usize) -> usize {
+    (start..end).filter(|&i| is_line_break(bytes, i)).count()
 }
 
 /// Splits one tag body (between `<` and `>`) into a [`RawTag`].
@@ -129,6 +136,9 @@ fn split_tag(inner: &str, line: usize) -> Result<RawTag, GcsParseError> {
 
 /// Parses `key="value"` / `key='value'` pairs out of one tag's attribute text,
 /// decoding entities in each value. Order-independent.
+///
+/// Attributes need not be separated by whitespace (`a="1"b="2"` reads as two); XML would
+/// reject this, and it is tolerated on purpose.
 fn parse_attrs(s: &str, line: usize) -> Result<Vec<(String, String)>, GcsParseError> {
     let mut out = Vec::new();
     let bytes = s.as_bytes();

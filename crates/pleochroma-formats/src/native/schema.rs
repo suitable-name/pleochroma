@@ -13,6 +13,16 @@ pub use tier::{
     ConcaveTierTable, MeetPickFacetTable, SurfaceColumns, SurfaceFacetTable, TierTable,
 };
 
+/// `true` for `false`: the `skip_serializing_if` predicate of the boolean fields that are
+/// written only when set.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes the field by reference"
+)]
+pub const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// The on-disk mirror of a tier's authored meet constraint.
 ///
 /// A total, lossless TOML encoding of the editor's own meet-constraint type (owned by
@@ -23,6 +33,11 @@ pub use tier::{
 /// Internally tagged (`kind`) rather than TOML's untagged-by-shape default so the
 /// on-disk form stays self-describing: `{ kind = "scale_reference", mast = 0.65 }`
 /// names itself; a bare `{ mast = 0.65 }` would not.
+///
+/// Adding a variant to any internally tagged enum ([`NativeMeetConstraint`],
+/// [`NativeTierTarget`], [`NativePreformShape`]) needs a new `DESIGN_VERSION_*` and a
+/// `needed_version()` arm, so an older build refuses with `UnsupportedVersion` instead of a
+/// parse error.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum NativeMeetConstraint {
@@ -75,7 +90,8 @@ pub enum NativePreformShape {
     Block,
     /// A polygonal prism. `sides` has the same range on every target (a design file is
     /// refused above `AscParseError::MAX_GEAR_TEETH` sides, the tooth count of the largest
-    /// index gear).
+    /// index gear). Values below 3 are stored as written and clamped to 3 by
+    /// `pleochroma-cut-core`.
     Cylinder {
         sides: u32,
     },
@@ -242,8 +258,13 @@ pub struct ColorVariantBandTable {
     /// Peak absorption amplitude, in the table's unit.
     pub peak: f64,
     /// [`COLOR_VARIANT_SHAPE_WAVELENGTH`] or [`COLOR_VARIANT_SHAPE_ENERGY`]; explicit, never
-    /// inferred from the width. Any other text is refused when the design is opened.
+    /// inferred from the width. A name this build does not know makes `pleochroma-cut-core`
+    /// skip the variant and use the `body_color_override` triple (like `unit`); this crate
+    /// stores any string.
     pub shape: String,
+    /// Keys this build does not claim, written back as read.
+    #[serde(flatten, default)]
+    pub unknown: toml::Table,
 }
 
 /// The `[material.color_variant]` table: a design's color variant as a snapshot of its
@@ -255,11 +276,12 @@ pub struct ColorVariantBandTable {
 pub struct ColorVariantTable {
     /// The variant's stable key: `"sapphire.padparadscha"`, `"user.<uuid>"` or `"custom"`.
     pub key: String,
-    /// The display label, Title Case.
+    /// The display label, Title Case. A file without it loads with an empty label.
+    #[serde(default)]
     pub label: String,
     /// [`COLOR_VARIANT_UNIT_PER_MM`] or [`COLOR_VARIANT_UNIT_MODEL_UNIT`]. A name this build does
     /// not know (a newer build's unit) makes the reader skip the variant and use the
-    /// `body_color_override` triple instead.
+    /// `body_color_override` triple instead; checked by `pleochroma-cut-core`, not here.
     pub unit: String,
     /// The stone width in millimetres the variant's numbers are calibrated for. The name is
     /// kept for compatibility; the value is a width, not a light path. The face-up color is
@@ -434,7 +456,7 @@ impl From<MaterialTableWire> for MaterialTable {
 /// dependency on `pleochroma`), same split as [`PreformTable`]/[`MaterialTable`]. Optional
 /// at the top level (`DesignFile::source`): a design not loaded from a catalogue row has
 /// nothing to record here.
-#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SourceTable {
     /// Printed `Vol/W^3`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -451,18 +473,22 @@ pub struct SourceTable {
     /// Printed `H/W`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hw: Option<f64>,
+    /// Keys this build does not claim, written back as read.
+    #[serde(flatten, default)]
+    pub unknown: toml::Table,
 }
 
 impl SourceTable {
-    /// `true` iff every field is `None` -- a table with nothing worth writing at all
-    /// (checked before attaching one, see `DesignFile::with_source`).
+    /// `true` iff every field is `None` and no unknown key is kept -- a table with nothing
+    /// worth writing at all (checked before attaching one, see `DesignFile::with_source`).
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.vol_w3.is_none()
             && self.lw.is_none()
             && self.cw.is_none()
             && self.pw.is_none()
             && self.hw.is_none()
+            && self.unknown.is_empty()
     }
 }
 
@@ -497,10 +523,10 @@ impl HistoryTable {
         }
     }
 
-    /// `true` iff there is nothing worth writing at all (checked before attaching
-    /// one, see `DesignFile::with_history`).
+    /// `true` iff there is nothing worth writing at all, not even an unknown key kept in
+    /// [`Self::unknown`] (checked before attaching one, see `DesignFile::with_history`).
     #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.unknown.is_empty()
     }
 }

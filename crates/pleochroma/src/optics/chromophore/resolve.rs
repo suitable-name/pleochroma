@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 
 use super::{
     catalogue::{
-        ChromophoreCatalogue, ChromophoreData, HostData, PAIRING_LINEAR_FIRST_PARTNER,
+        BandData, ChromophoreCatalogue, ChromophoreData, HostData, PAIRING_LINEAR_FIRST_PARTNER,
         TreatmentEffectData, species_element,
     },
     recipe::{ColorRecipe, ResolveError, ResolveWarning},
@@ -57,6 +57,30 @@ type TaggedBand = (AbsorptionBand, String);
 
 /// Per-chromophore multipliers from `remove_centre` effects: `(bands_nm filter, factor)`.
 pub(super) type Removal = (Vec<f64>, f64);
+
+/// The product of the `remove_centre` factors that apply to `band`: a filter without centres hits
+/// every band, otherwise a band within 1 nm of a listed centre. Shared by `resolve`, the
+/// fluorescence excitation bands and the solver's unit spectra, so the three agree.
+pub(super) fn removal_factor(band: &BandData, removals: Option<&Vec<Removal>>) -> f64 {
+    let mut factor = 1.0;
+    if let Some(rs) = removals {
+        for (bands_nm, f) in rs {
+            if bands_nm.is_empty() || bands_nm.iter().any(|c| (c - band.centre_nm).abs() < 1.0) {
+                factor *= f;
+            }
+        }
+    }
+    factor
+}
+
+/// The polarisation weight of `band` under the first of `keys` it lists, `default` when none is
+/// listed, never below 0.
+pub(super) fn pol_weight(band: &BandData, keys: &[&str], default: f64) -> f64 {
+    keys.iter()
+        .find_map(|k| band.pol.get(*k).copied())
+        .unwrap_or(default)
+        .max(0.0)
+}
 
 /// Resolves a [`ColorRecipe`] into an [`AbsorptionTensor`].
 ///
@@ -99,6 +123,14 @@ fn resolve_impl(
     }
     if let Some(e) = recipe.entries.iter().find(|e| !e.amount.is_finite()) {
         return Err(ResolveError::NonFinite(format!("amount of {}", e.id)));
+    }
+    if let Some(super::fermi::FermiInput {
+        mode: super::fermi::FermiMode::Fixed { ef_ev },
+        ..
+    }) = recipe.fermi
+        && !ef_ev.is_finite()
+    {
+        return Err(ResolveError::NonFinite("fermi ef_ev".to_string()));
     }
     let strength = recipe.strength.clamp(0.0, MAX_STRENGTH);
 
@@ -312,16 +344,7 @@ fn collect_bands(
             let (Some(_fwhm), Some(peak_coeff)) = (band.fwhm_cm1, band.peak_coeff) else {
                 continue;
             };
-            let mut factor = 1.0;
-            if let Some(rs) = chromo_removals {
-                for (bands_nm, f) in rs {
-                    if bands_nm.is_empty()
-                        || bands_nm.iter().any(|c| (c - band.centre_nm).abs() < 1.0)
-                    {
-                        factor *= f;
-                    }
-                }
-            }
+            let factor = removal_factor(band, chromo_removals);
             // Peak in cm^-1: linear plus the data-driven quadratic (pair-enhanced) term; then
             // cm^-1 to mm^-1 is divide by 10.0.
             let peak_cm =
@@ -331,12 +354,7 @@ fn collect_bands(
                 continue;
             }
 
-            let weight = |keys: &[&str], default: f64| -> f64 {
-                keys.iter()
-                    .find_map(|k| band.pol.get(*k).copied())
-                    .unwrap_or(default)
-                    .max(0.0)
-            };
+            let weight = |keys: &[&str], default: f64| pol_weight(band, keys, default);
             let make = |w: f64| {
                 (
                     AbsorptionBand::energy(
@@ -799,6 +817,35 @@ mod tests {
             .iter()
             .find(|b| (b.center_nm - nm).abs() < 1.0)
             .map(|b| b.peak)
+    }
+
+    #[test]
+    fn a_merged_pair_keeps_the_area_and_sits_between_its_inputs() {
+        use crate::optics::absorption::BandShape;
+        let band = |center_nm: f32, width_nm: f32, peak: f32| AbsorptionBand {
+            center_nm,
+            width_nm,
+            peak,
+            shape: BandShape::GaussianEnergy,
+        };
+        let a = band(500.0, 1500.0, 1.0);
+        let b = band(600.0, 1200.0, 0.5);
+        let m = merged_pair(&a, &b);
+        assert_eq!(m.shape, BandShape::GaussianEnergy);
+        let area = |x: &AbsorptionBand| f64::from(x.peak) * f64::from(x.width_nm);
+        let want = area(&a) + area(&b);
+        assert!(
+            (area(&m) - want).abs() < 1e-4 * want,
+            "area {} vs {want}",
+            area(&m)
+        );
+        assert!(
+            m.center_nm > a.center_nm && m.center_nm < b.center_nm,
+            "centre {} nm",
+            m.center_nm
+        );
+        // The pair's variance exceeds either input's: the merged band is wider than both.
+        assert!(m.width_nm > a.width_nm.max(b.width_nm), "{}", m.width_nm);
     }
 
     /// `(centre nm, peak_coeff)` of the strongest band of `chromophore` in `host` that carries
@@ -1271,6 +1318,55 @@ valence_split = { Fe = { "Fe2+" = 0.5, "Fe3+" = 0.5 }, Ti = { "Ti4+" = 1.0 } }
         assert!(t.o_ray.iter().chain(&t.e_ray).all(|b| b.peak.is_finite()));
         r.set_amount("Cr", -5.0);
         assert_eq!(r.amount("Cr"), 0.0);
+    }
+
+    #[test]
+    fn a_nan_fixed_fermi_level_is_rejected() {
+        use super::super::fermi::{FermiInput, FermiMode};
+        let mut r = ColorRecipe::new("corundum", cat().data_version);
+        r.fermi = Some(FermiInput {
+            mode: FermiMode::Fixed { ef_ev: f64::NAN },
+            ..FermiInput::default()
+        });
+        assert!(matches!(
+            resolve(&r, cat()),
+            Err(ResolveError::NonFinite(_))
+        ));
+    }
+
+    #[test]
+    fn full_strength_at_maximum_amounts_keeps_every_peak_finite_and_capped() {
+        let mut r = ColorRecipe::new("corundum", cat().data_version);
+        r.set_amount("Cr", 1e300);
+        r.strength = MAX_STRENGTH;
+        let (t, _) = resolve(&r, cat()).expect("resolves");
+        for b in t.o_ray.iter().chain(&t.e_ray) {
+            assert!(
+                b.peak.is_finite() && f64::from(b.peak) <= MAX_PEAK_PER_MM,
+                "{b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_entries_that_merge_count_as_changed() {
+        use super::super::recipe::RecipeEntry;
+        let max = f64::MAX / 4.0;
+        let mut r = ColorRecipe::new("corundum", cat().data_version);
+        r.entries = vec![
+            RecipeEntry {
+                id: "Cr".into(),
+                amount: max,
+            },
+            RecipeEntry {
+                id: "Cr".into(),
+                amount: max,
+            },
+        ];
+        assert!(
+            r.clamp_amounts(cat()) >= 1,
+            "the merged duplicate is a change"
+        );
     }
 
     #[test]

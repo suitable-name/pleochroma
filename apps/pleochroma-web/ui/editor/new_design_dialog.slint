@@ -27,7 +27,7 @@ export global NewDesignModel {
     in property <[int]> card-group: [];
     in property <[string]> card-designed-for: [];
     // The gears the selected template offers (its own first), the materials (built-in, then
-    // custom) and the optional stone width in millimetres.
+    // custom) and the optional girdle width in millimetres.
     in property <[string]> template-gear-options: [];
     in-out property <int> template-gear-index: 0;
     in property <[string]> template-material-options: [];
@@ -68,7 +68,7 @@ component Rule inherits Rectangle {
 export component NewDesignDialog inherits Rectangle {
     // A template card (any template index >= 1; 0 is Empty) is built from the template's
     // own preform, symmetry and mirror, so the dialog asks only for the gear (among those the
-    // template allows), the material and the stone width; the full form is Empty's.
+    // template allows), the material and the girdle width; the full form is Empty's.
     property <bool> is-template: GalleryModel.selected-index >= 1;
 
     property <bool> half-width-valid: NewDesignModel.preform-half-width.to-float() > 0;
@@ -201,7 +201,7 @@ export component NewDesignDialog inherits Rectangle {
                             wrap: word-wrap;
                         }
 
-                        Lbl { text: "Stone Width in mm (Optional)"; }
+                        Lbl { text: "Girdle Width in mm (Optional)"; }
                         LineEdit {
                             min-width: 0px;
                             placeholder-text: "e.g. 7.0";

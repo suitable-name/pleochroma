@@ -81,6 +81,8 @@ export struct PathsCard {
     rocked_axis: int,
     // The tilt of the rocked picture in degrees, -10 or 10.
     rocked_tilt_deg: int,
+    // The structural moves of the path in this run; more than one shows the "N steps" badge.
+    steps: int,
 }
 
 // The "Your design now" tile (`BaseTileView`). Its pictures are `PathsModel.base_pictures`.
@@ -184,6 +186,19 @@ export struct PathsSheetRow {
     meets: string,
 }
 
+// One step of a path of several steps, a row of the detail page's Steps section.
+export struct PathsStepRow {
+    // 1, 2, 3 ...
+    number: int,
+    // "Culet facets", "Smaller table".
+    phrase: string,
+    // The figure the path addresses after this step, and a figure this step made worse; the
+    // change is against the step before (step 1: against your design).
+    chips: [PathsChip],
+    // The step is the path itself: no "Apply up to Here".
+    last: bool,
+}
+
 export global PathsModel {
     // ===================================================================================
     // The mode of the Optimize tab
@@ -227,6 +242,8 @@ export global PathsModel {
     in-out property <string> seeds_text: "";
     // The run card's refine evaluations, as typed.
     in-out property <string> refine_text: "";
+    // The run card's steps per path, as typed (empty reads as the size's own).
+    in-out property <string> steps_text: "";
     // The run card's seed, as typed.
     in-out property <string> seed_text: "";
     // A control the Simple interface hides is not at its default: the `AdvancedNote` shows
@@ -397,6 +414,8 @@ export global PathsModel {
     callback compare(int);
     // "Apply" of a card or of the preview bar.
     callback apply(int);
+    // "Apply up to Here": the path and the step number.
+    callback apply_step(int, int);
     // The menu of a card: "Save as Variant…", "Keep as Trial", "Explore Further", "Dismiss".
     callback save_as_variant(int);
     callback keep_as_trial(int);
@@ -417,6 +436,8 @@ export global PathsModel {
     in property <[PathsFigureGroup]> detail_groups: [];
     in property <[PathsRegionBar]> detail_regions: [];
     in property <[PathsSheetRow]> detail_sheet: [];
+    // The steps of the selected path; the section shows when there are two or more.
+    in property <[PathsStepRow]> detail_steps: [];
     // The four rock maps (`pattern_map_pair`): "Static When Rocked" and "Viewer's Reflection" of
     // your design and of the path; an empty image shows a frame.
     in property <image> map_base_static;
@@ -433,6 +454,7 @@ export global PathsModel {
     in-out property <bool> detail_regions_open: true;
     in-out property <bool> detail_maps_open: true;
     in-out property <bool> detail_sheet_open: true;
+    in-out property <bool> detail_steps_open: true;
     // "More" on a card (or Enter on the selection): the glue fills the detail properties for the
     // path and starts the trace of a wider display range when it needs one (groups `measuring`).
     callback open_detail(int);

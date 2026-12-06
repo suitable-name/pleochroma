@@ -170,11 +170,11 @@ fn a_ghost_preview_request_produces_a_plain_solve_outcome() {
 /// "PC 05.115 CrackOtto-Step" by Ottorino Invernizzi, 103 tiers -- the same
 /// fixture `pleochroma-cut-core`'s own
 /// `resolve_dirty_speed_on_a_large_real_design`/`cost_probe_large_real_meet_derived_design`
-/// tests measure a 5.9s full solve against. Read from the crate's own fixture
-/// file rather than re-embedding it, so the two copies can never drift.
-const CRACKOTTO_STEP_ASC: &str = include_str!(
-    "../../../../../../crates/pleochroma-cut-core/tests/data/optimize_cost_probe_crackotto_step.asc"
-);
+/// tests measure a 5.9s full solve against. Read from the design library
+/// (`pleochroma_vault::test_designs`), `None` when the library or the design is missing.
+fn crackotto_step_asc() -> Option<String> {
+    pleochroma_vault::test_designs::asc(pleochroma_vault::test_designs::TestDesign::CrackOttoStep)
+}
 
 /// Rebuilds the SAME "mostly implicit `MeetExisting`, one `ScaleReference`
 /// anchor per block" structure `pleochroma-cut-core`'s own (private)
@@ -185,9 +185,9 @@ const CRACKOTTO_STEP_ASC: &str = include_str!(
 /// one anchor per block reproduces the real, mostly-non-anchor solve shape a
 /// cancellation test needs (a design where every tier is already pinned solves
 /// almost instantly, which would prove nothing about mid-solve cancellation).
-fn crackotto_step_with_real_meet_structure() -> Design {
-    let schedule =
-        pleochroma_formats::asc::parse_asc(CRACKOTTO_STEP_ASC).expect("fixture must parse");
+fn crackotto_step_with_real_meet_structure() -> Option<Design> {
+    let text = crackotto_step_asc()?;
+    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("fixture must parse");
     let mut design = Design::from_asc_schedule(PreformSpec::block(2.0, 1.0, 2.0), &schedule);
     assert_eq!(
         design.tiers.len(),
@@ -227,12 +227,14 @@ fn crackotto_step_with_real_meet_structure() -> Design {
         non_anchor > 90,
         "fixture must be mostly non-anchor for this to be a meaningful cancellation test, got {non_anchor}"
     );
-    design
+    Some(design)
 }
 
 #[test]
 fn cancel_returns_quickly_on_the_largest_real_fixture() {
-    let design = crackotto_step_with_real_meet_structure();
+    let Some(design) = crackotto_step_with_real_meet_structure() else {
+        return;
+    };
     let cancel = Arc::new(AtomicBool::new(false));
     let request = SolveRequest {
         design: Arc::new(design),

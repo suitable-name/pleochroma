@@ -154,7 +154,7 @@ fn y_offset_edit(
         return Err("Y-offset must be a finite number.".to_string());
     }
     let mm_per_unit = mm_per_unit.ok_or_else(|| {
-        "Set a girdle diameter and let the design solve before setting a Y-offset in millimeters."
+        "Set a girdle width and let the design solve before setting a Y-offset in millimeters."
             .to_string()
     })?;
     Ok(Some(Edit::SetPreformYOffset {

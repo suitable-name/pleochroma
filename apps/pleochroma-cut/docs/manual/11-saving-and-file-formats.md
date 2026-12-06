@@ -172,7 +172,7 @@ back to the angle table exactly as an unreadable `.asc` does.
 `.asc` has no place to record everything this editor tracks: the rough's
 shape and size, exactly how each tier's meet is stated (not just a
 free-text instruction), which tiers are deliberately detached from their
-symmetric family, the real-world girdle diameter in millimeters, and your
+symmetric family, the real-world girdle width in millimeters, and your
 chosen material/specific-gravity settings.
 
 The **`.psdd` design file** keeps all of that, and it is **one
@@ -563,7 +563,7 @@ value with nothing to print reads "-" rather than a guess.
   example "1.540 (Quartz?)" — a question mark means the material is a guess from
   the index, not a name you set. Whoever stated the range decides how it prints,
   and the material always stays on the row (see "The RI Range Row" below). "Size range" gives
-  the size range in millimeters when one is given, else the girdle diameter
+  the size range in millimeters when one is given, else the girdle width
   you set, else "-". Then the symmetry ("8-fold, mirror" or "8-fold"), the
   index gear ("96 Index") and the shape.
 - **Views.** Four line drawings in a two-by-two grid: crisp facet outlines
@@ -593,9 +593,9 @@ Index lists print index 0 as the gear's tooth count, as the template does:
 "96-24-48-72" on a 96-tooth gear. Other positions keep two digits ("08").
 
 The HTML page's "Additional information" part lists each tier's code, name
-and mast (in millimeters too when a girdle diameter is set, with the
+and mast (in millimeters too when a girdle width is set, with the
 cheater offset when a tier has one, and a concave tier's tool in
-millimeters), then the girdle diameter and the carat estimate.
+millimeters), then the girdle width and the carat estimate.
 
 The plain-text version of the sheet has the same blocks in the same order
 under plain headings, without the four drawings.
@@ -655,7 +655,7 @@ follow it. The plain-text version of the sheet follows the same rules.
   - a tier cut while the stone has no corner yet (the first tier, for
     example) prints its depth ("Cut to depth 2.18 mm.").
 
-  Without a girdle diameter the depths are mast readings: "Set to mast
+  Without a girdle width the depths are mast readings: "Set to mast
   depth 0.6700". A `.asc` export
   writes "Set stone size." on the same girdle tier. The next section says
   what each of these asks of the cutter.
@@ -701,7 +701,7 @@ Some rows have no corner to cut to:
   measurement: with your machine's depth stop or mast reading, or by
   measuring the stone, cut to the depth printed. A small error here moves
   the corners it makes, so expect the meets of the tiers after it to need a
-  little adjusting by eye. Without a girdle diameter the row gives the mast
+  little adjusting by eye. Without a girdle width the row gives the mast
   reading instead: "Set to mast depth 0.6700". The row stays short on
   purpose: a floating design would otherwise repeat "No meet point" on
   nearly every row. The verdict (Chapter 5) lists these tiers.
@@ -781,7 +781,7 @@ Cut away by the snap: P3 (all 10 facets) and C3 (3 of 10 facets)
 Still no meet point: T (0.83 mm off)
 ```
 
-`--max-move` is in mm and needs the design's girdle diameter;
+`--max-move` is in mm and needs the design's girdle width;
 `--max-move-fraction 0.05` gives the limit as a share of the stone's size
 instead (the default is 0.02, that is 2 %). `--dry-run` only reports and
 writes nothing. The tool refuses a result that breaks the stone, as the fix

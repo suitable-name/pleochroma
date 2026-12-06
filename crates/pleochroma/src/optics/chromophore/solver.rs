@@ -57,7 +57,9 @@ use super::{
     catalogue::{ChromophoreCatalogue, ChromophoreData, HostData},
     fermi::{self, FermiInput, FermiMode},
     recipe::{ColorRecipe, ResolvedBands},
-    resolve::{Removal, apply_treatments, effective_concentration, resolve},
+    resolve::{
+        Removal, apply_treatments, effective_concentration, pol_weight, removal_factor, resolve,
+    },
 };
 use crate::{
     color::{
@@ -2073,6 +2075,9 @@ fn add_scaled(dst: &mut [f64], src: &[f64], k: f64) {
 
 /// Unit spectrum of a chromophore (`modes * N`, mm^-1 per unit effective concentration), the
 /// per-band expression of `resolve::collect_bands` at `c_eff = 1`, `strength = 1`.
+///
+/// The forward model leaves out `resolve`'s `MAX_PEAK_PER_MM` f32 rail, which bites only above
+/// 1e4 mm^-1, outside any solver item range.
 fn unit_spectrum_of(
     chromo: &ChromophoreData,
     removals: Option<&Vec<Removal>>,
@@ -2090,22 +2095,9 @@ fn unit_spectrum_of(
         } else {
             linear
         };
-        let mut factor = 1.0;
-        if let Some(rs) = removals {
-            for (bands_nm, f) in rs {
-                if bands_nm.is_empty() || bands_nm.iter().any(|c| (c - band.centre_nm).abs() < 1.0)
-                {
-                    factor *= f;
-                }
-            }
-        }
+        let factor = removal_factor(band, removals);
         let coeff = peak_coeff * factor / 10.0;
-        let weight = |keys: &[&str], default: f64| -> f64 {
-            keys.iter()
-                .find_map(|k| band.pol.get(*k).copied())
-                .unwrap_or(default)
-                .max(0.0)
-        };
+        let weight = |keys: &[&str], default: f64| pol_weight(band, keys, default);
         // (mode index, weight) pairs, in the same eigenmode order as `resolve`.
         let targets: Vec<(usize, f64)> = match optical {
             "biaxial" => vec![
@@ -2202,7 +2194,8 @@ pub struct FantasySolution {
 
 /// Largest legacy band peak the fantasy solver uses.
 const FANTASY_PEAK_MAX: f64 = 20.0;
-/// Smallest non-zero legacy band peak (smaller values are returned as exactly 0).
+/// Smallest legacy band peak the solve searches; a solved peak below twice this value is returned
+/// as exactly 0.
 const FANTASY_PEAK_MIN: f64 = 1e-4;
 
 /// Solves the three `absorption_rgb` band peaks for the D65 color `target_lab`.

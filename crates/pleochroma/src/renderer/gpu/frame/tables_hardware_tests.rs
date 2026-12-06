@@ -33,10 +33,16 @@ const SPP: u32 = 8;
 
 /// The relative difference of the summed luminance of two frames that the tables may cause.
 ///
+/// The two frames come from the plain and the table pipelines of the same GPU renderer, not from
+/// the GPU and the CPU: this test checks the wiring of the table kernels. The per-function
+/// accuracy is pinned elsewhere (`optics::tables::gpu_tests` holds the GPU lookups to the CPU
+/// twins at 1e-5 relative, `optics::tables` tests hold the tables to `f64`).
+///
 /// The tables hold the Fresnel amplitudes to 2e-5 and the exponential to 2.5e-5. A path whose
 /// reflect/transmit draw lies within that of the threshold takes the other branch, so single
-/// pixels may move, but the frame total moves by a small fraction of a percent.
-const FRAME_TOTAL_TOLERANCE: f32 = 0.02;
+/// pixels may move, but the frame total moves by a small fraction of a percent. The bound is
+/// 2e-3; it has not been measured on hardware yet, so a first run may need a re-measure.
+const FRAME_TOTAL_TOLERANCE: f32 = 2.0e-3;
 
 fn total_luminance(frame: &[Vec3]) -> f32 {
     frame.iter().map(|pixel| pixel.y).sum()
@@ -45,6 +51,10 @@ fn total_luminance(frame: &[Vec3]) -> f32 {
 fn assert_frames_agree(plain: &[Vec3], tabled: &[Vec3]) {
     let diff = compare_frames(plain, tabled, SPP);
     assert_eq!(diff.non_finite_pixels, 0, "{diff:?}");
+    assert!(
+        diff.twin_passed(plain.len()),
+        "the table frame is not a twin of the plain frame: {diff:?}"
+    );
     let (a, b) = (total_luminance(plain), total_luminance(tabled));
     assert!(a > 0.0, "the probe must see light");
     assert!(

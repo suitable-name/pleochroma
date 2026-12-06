@@ -735,7 +735,7 @@ pub fn preform_slider(
     let note = if scale_known {
         String::new()
     } else {
-        "Set a Girdle Diameter (Yield section below) to use this slider.".to_owned()
+        "Set a Girdle Width (Yield section below) to use this slider.".to_owned()
     };
     NumberSlider {
         range,

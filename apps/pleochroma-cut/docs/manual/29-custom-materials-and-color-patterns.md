@@ -305,7 +305,7 @@ In **Physics** mode the body color comes from absorption spectroscopy:
   re-settles the charge states instead of applying fixed effects. Its hint says
   how ("Re-sets the charge states at 1750 °C in O2.").
 - **Equivalent path.** The reference light path in millimeters. It defaults to
-  1.5 x the open design's girdle diameter (a rough proxy for the table-to-culet
+  1.5 x the open design's girdle width (a rough proxy for the table-to-culet
   path plus return) and to 5 mm when no design with a size is open.
 - **Swatches.** The computed body color under D65 daylight and under 3200 K
   incandescent light, each unpolarised plus the ordinary, extraordinary and
@@ -390,8 +390,8 @@ defines its own color.", and an already-set override is reported as replacing
 **How colors relate to the stone width.** The built-in colors, the color presets and
 the nine Fantasy swatches are shown as they look face-up in a stone of 7 mm: the
 swatch, the color control's dot and the render agree, and with no stone width set
-the stone is rendered as a 7 mm one. Setting the **Stone Width (mm)** in the Stone tab
-(the design's girdle diameter, the same value as the Preform tab's Girdle Diameter)
+the stone is rendered as a 7 mm one. Setting the **Girdle Width (mm)** in the Stone tab
+(the same value as the Preform tab's Girdle Width)
 scales the color physically from there: a bigger stone is darker and
 more saturated (a 10.87 mm green cubic zirconia stays green, only deeper), a
 smaller one paler. Colors made with the L*C*h editor, the library band rows

@@ -34,7 +34,7 @@ use crate::{
             },
             sampling::{
                 FLUORESCENCE_DIR_U_STREAM, FLUORESCENCE_DIR_V_STREAM, FLUORESCENCE_DISTANCE_STREAM,
-                FLUORESCENCE_EMITTER_STREAM, FLUORESCENCE_EXCITATION_STREAM, discrete_draw,
+                FLUORESCENCE_EMITTER_STREAM, FLUORESCENCE_EXCITATION_STREAM, unit_draw,
             },
             scattering::{NeeContext, ScatterStepOutcome, try_scatter_step},
             surface::EdgeBand,
@@ -47,7 +47,10 @@ use crate::{
             },
         },
     },
-    renderer::path_cache::signature::{BRANCH_SIG_SEED, branch_step, pack_sig},
+    renderer::{
+        env_map::SpectralBasis,
+        path_cache::signature::{BRANCH_SIG_SEED, branch_step, pack_sig},
+    },
 };
 use glam::Vec3;
 
@@ -72,12 +75,6 @@ const FLUORESCENCE_SAMPLING_CAP: f32 = 2.0;
 /// (`lambdas[0] == lambda_hero` identically), but named so the code documents which channel
 /// plays the hero role.
 const HERO_IDX: usize = 0;
-
-/// A `[0, 1]` draw from `rng_seed`'s stream `stream` at `bounce`, in the same form every
-/// other per-bounce draw of this module tree uses.
-fn unit_draw(rng_seed: u32, bounce: u32, stream: u32) -> f32 {
-    (discrete_draw(rng_seed, bounce, stream) as f32) / 4_294_967_295.0
-}
 
 /// Sets every channel's Stokes vector to unpolarized light of `weight` times its
 /// current intensity: the fluorescence emission is isotropic and unpolarized, and so is the
@@ -305,6 +302,29 @@ pub(super) fn trace_spectral_ray_core_reference(
     path.finish_reference()
 }
 
+/// Whether a trace runs the collected (exit-collection) estimator: `estimator` asks for it and
+/// every condition it needs holds.
+fn collect_estimator_active(
+    scene: &TraceScene<'_>,
+    estimator: Estimator,
+    enable_nee: bool,
+    enable_exit_splitting: bool,
+) -> bool {
+    // The collected leaves are weighted over the exit-splitting families, and their
+    // throughput corrections (a rough polish) are not modelled: both must hold.
+    estimator == Estimator::ExitCollection
+        && !enable_nee
+        && enable_exit_splitting
+        && scene.surface.is_ideal()
+        // A leaf of the collected estimator cannot follow a bounce off the glossy tray (it
+        // is a single environment lookup), so a Tray Reflection switches the estimator off.
+        && scene.environment.tray_mirror().is_none()
+        // A stone with tools (concave cuts) runs the branching estimator on every engine: a
+        // collected leaf could re-enter it, and the GPU declines it too, so a hybrid frame
+        // never mixes the two estimators.
+        && scene.tools.is_empty()
+}
+
 impl<'a> PathState<'a> {
     /// The number of iterations of the bounce loop: the scene's `max_bounces`, at most
     /// [`MAX_TRACER_BOUNCES`].
@@ -345,17 +365,8 @@ impl<'a> PathState<'a> {
         // rate) does not apply to it, so a zoned material traces without fluorescence.
         let fluorescent = !fluorescence.is_empty() && material.zoning.is_none();
         let enable_exit_splitting = enable_exit_splitting && !fluorescent;
-        // The collected leaves are weighted over the exit-splitting families, and their
-        // throughput corrections (a rough polish) are not modelled: both must hold.
-        let collect_active = estimator == Estimator::ExitCollection && !enable_nee;
-        let collect_active = collect_active && enable_exit_splitting && scene.surface.is_ideal();
-        // A leaf of the collected estimator cannot follow a bounce off the glossy tray (it
-        // is a single environment lookup), so a Tray Reflection switches the estimator off.
-        let collect_active = collect_active && environment.tray_mirror().is_none();
-        // A stone with tools (concave cuts) runs the branching estimator on every engine: a
-        // collected leaf could re-enter it, and the GPU declines it too, so a hybrid frame
-        // never mixes the two estimators.
-        let collect_active = collect_active && scene.tools.is_empty();
+        let collect_active =
+            collect_estimator_active(&scene, estimator, enable_nee, enable_exit_splitting);
         let (camera_wavelength, camera_weight) = if fluorescent {
             fluorescence.camera_wavelength(hero_rand)
         } else {
@@ -407,6 +418,7 @@ impl<'a> PathState<'a> {
             compat: [u8::MAX; NUM_CHANNELS],
             split_mis_weight: 1.0,
             direction_match,
+            spectral_bases: lambdas.map(SpectralBasis::at),
         };
         let nee_ctx = NeeContext {
             environment,
@@ -673,7 +685,7 @@ impl<'a> PathState<'a> {
         depolarize_and_scale(&mut self.stokes, weight);
         let z = (-2.0f32).mul_add(unit_draw(rng_seed, bounce, FLUORESCENCE_DIR_U_STREAM), 1.0);
         let phi = std::f32::consts::TAU * unit_draw(rng_seed, bounce, FLUORESCENCE_DIR_V_STREAM);
-        #[allow(
+        #[expect(
             clippy::suboptimal_flops,
             reason = "transport results are pinned bit for bit (goldens, twins); a fused `1 - z*z` rounds once and moves the last bit"
         )]
@@ -684,6 +696,7 @@ impl<'a> PathState<'a> {
         self.current_k = new_dir;
         self.prev_plane_normal = None;
         self.lambdas = [vertex.lambda_ex; NUM_CHANNELS];
+        self.exit_split_ctx.spectral_bases = self.lambdas.map(SpectralBasis::at);
         self.record_fluoresce();
         (self.mat_ctx, self.wavelength_cache) = build_ray_context(
             material,

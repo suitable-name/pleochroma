@@ -197,9 +197,13 @@ adaptive-sampling = []
 # default (and left out of the shipped/PGO feature sets) because the physical color mode is
 # out of focus; see `gui::optics::physics_state::PHYSICS_COLOR_UI`.
 physical-color = []
-# Experimental features bundle: activates the physical-color feature set. (Rough colour and
-# colour zoning from rig photos are always built and shown.)
-experimental = ["physical-color"]
+# Experimental features bundle: every feature that is off in shipped builds -- the physical
+# color editor, beam tracing and adaptive sampling (`beam` implies `adaptive-sampling`; both are
+# named so the list reads complete). The PGO scripts' experimental switch (`scripts/pgo-build.ps1
+# -Experimental`, `scripts/pgo-bolt-build.sh --experimental`) turns it on, together with the
+# worker's and the CLI's bundles of the same name. (Rough color and color zoning from rig photos
+# are always built and shown.)
+experimental = ["physical-color", "beam", "adaptive-sampling"]
 
 # Test-only UI harness (`tests/ui_harness`): compiles `crate::harness_support` (forwards to
 # `uiprobe-hooks`: the file-picker answer queue that replaces the native `rfd` dialog,
@@ -227,6 +231,8 @@ uiprobe = { workspace = true, features = ["screenshots", "recording"] }
 pleochroma-cut-core = { workspace = true, features = ["test-fixtures"] }
 # The old-layout import test opens a raw SQLite file.
 rusqlite = { workspace = true }
+# Published designs the tests read from the design library (skipped when it is missing).
+pleochroma-vault = { workspace = true, features = ["test-designs"] }
 
 # The three UI targets run only on command, like the GPU equivalence harness: `test = false`
 # keeps them out of `cargo test` / `--tests` / `--all-targets` (so also out of a workspace

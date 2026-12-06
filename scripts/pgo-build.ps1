@@ -163,6 +163,17 @@
   -SkipTrain is refused; -Parallel runs the combinations as background jobs, one log per
   combination (target\quick-builds\<target>-<cpu>-<gpu>\build.log), as a PGO build does.
   Same as scripts/pgo-bolt-build.sh's --quick.
+.PARAMETER Experimental
+  Off by default. Builds the experimental features in as well: each selected app's
+  `experimental` Cargo feature (pleochroma-cut: the physical color editor, beam tracing and
+  adaptive sampling; pleochroma-worker: beam tiles and adaptive live passes; with -Quick also
+  pleochroma-cli's bundle). The instrumented and the optimised build get the same feature list,
+  so the profile applies as usual. Everything of an experimental build carries the suffix
+  `-experimental` in its combination name: its target directories, its profiles
+  (windows-<cpu>-<gpu>-experimental.profdata, so -SkipTrain never mixes them with a standard
+  profile) and its executables (<binary>-win-<cpu>-<gpu>-experimental.exe, with -Quick
+  <binary>-win-<cpu>-<gpu>-experimental-quick.exe), so it never replaces a standard binary.
+  Combines with every other switch. Same as scripts/pgo-bolt-build.sh's --experimental.
 .PARAMETER DisableSehWorkaround
   Restore LLVM's default machine tail merging instead of the MSVC SEH workaround.
   Use only to check a fixed compiler. Its profiles are kept separately, so -SkipTrain
@@ -196,6 +207,7 @@ param(
     [switch]$Parallel,
     [switch]$Native,
     [switch]$Quick,
+    [switch]$Experimental,
     [switch]$DisableSehWorkaround,
     [int]$MaxMissingFunctionWarnings = 100000
 )
@@ -210,8 +222,15 @@ $pgoProfileDir = Join-Path (Join-Path $root 'pgo-profile') $profileMode
 # BranchFolder's explicit switch also overrides tail merging during block placement.
 # It avoids changing panic semantics or turning off PGO/LTO for the whole application.
 $compatCodegenFlag = if ($DisableSehWorkaround) { '' } else { 'llvm-args=-enable-tail-merge=false' }
+# -Experimental: the apps' `experimental` features (see Get-PgoFeatures). The suffix is part of
+# every combination name, so an experimental build's target directories, profiles and
+# executables stay apart from the standard build's.
+$variantSuffix = if ($Experimental) { '-experimental' } else { '' }
 Write-Host "Windows target: $hostTarget; code generation: $profileMode"
 Write-Host "Profiles: $pgoProfileDir"
+if ($Experimental) {
+    Write-Host "Experimental features: ON (each app's ``experimental`` feature; names end in -experimental)" -ForegroundColor Yellow
+}
 & rustc -vV
 if ($LASTEXITCODE -ne 0) { throw 'Could not identify the active Rust/LLVM toolchain.' }
 # Unit separator: how CARGO_ENCODED_RUSTFLAGS joins individual rustc arguments, so a repo
@@ -321,6 +340,8 @@ $gpuList = if ($Gpu -in @('all', 'both')) { @('gpu', 'cpu') } else { @($Gpu) }
 # features are `gui` and `gpu`, so without it a `cpu` worker would still carry the GPU path.
 # `pleochroma-worker/gui` (the coordinator window) is named here instead; every other package
 # these builds select has no default features.
+# -Experimental (the script's switch, read here) adds each selected app's `experimental`
+# bundle; the list stays one string for both build steps, so parity holds.
 function Get-PgoFeatures([bool]$IncludeCut, [bool]$IncludeWorker, [string]$GpuName) {
     $features = @('pleochroma/serde', 'pleochroma/hdr', 'pleochroma-net/compression')
     if ($IncludeWorker) { $features += @('pleochroma-worker/worker', 'pleochroma-worker/gui') }
@@ -328,6 +349,10 @@ function Get-PgoFeatures([bool]$IncludeCut, [bool]$IncludeWorker, [string]$GpuNa
         $features += 'pleochroma/gpu'
         if ($IncludeCut) { $features += 'pleochroma-cut/gpu' }
         if ($IncludeWorker) { $features += 'pleochroma-worker/gpu' }
+    }
+    if ($Experimental) {
+        if ($IncludeCut) { $features += 'pleochroma-cut/experimental' }
+        if ($IncludeWorker) { $features += 'pleochroma-worker/experimental' }
     }
     return ($features -join ',')
 }
@@ -354,10 +379,11 @@ if ($Quick) {
             'native' { 'native' }
         }
         foreach ($g in $gpuList) {
-            $name = "$c-$g"
+            $name = "$c-$g$variantSuffix"
             $tdir = Join-Path $root "target\quick-builds\$Target-$name"
             $features = Get-PgoFeatures $includeCut $includeWorker $g
             if ($includeCut -and $g -eq 'gpu') { $features += ',pleochroma-cli/gpu' }
+            if ($includeCut -and $Experimental) { $features += ',pleochroma-cli/experimental' }
             $codegenFlags = @('-C', "target-cpu=$targetCpu")
             if ($compatCodegenFlag) { $codegenFlags += @('-C', $compatCodegenFlag) }
             [pscustomobject]@{
@@ -686,7 +712,7 @@ if ($Parallel) {
     # (Test-ProfileWarnings/Test-ProfileHashApplied) likewise runs after Wait-Job, back
     # in this process, rather than inside the job.
     $jobScript = {
-        param($root, $hostTarget, $OutDir, $SkipTrain, $CpuName, $TargetCpu, $SimdCap, $GpuName, $logfile, $profdata, $unitSep, $features, $trainPkgList, $binList, $sharedMerged, $exampleArgs, $dirPrefix, $compatCodegenFlag)
+        param($root, $hostTarget, $OutDir, $SkipTrain, $CpuName, $TargetCpu, $SimdCap, $GpuName, $logfile, $profdata, $unitSep, $features, $trainPkgList, $binList, $sharedMerged, $exampleArgs, $dirPrefix, $compatCodegenFlag, $variantSuffix)
 
         $ErrorActionPreference = 'Stop'
         $null > $logfile # Truncate/create log file
@@ -704,7 +730,7 @@ if ($Parallel) {
             }
         }
 
-        $name = "$CpuName-$GpuName"
+        $name = "$CpuName-$GpuName$variantSuffix"
         $tdir = Join-Path $root "target\$dirPrefix-$name"
         $pdir = Join-Path $tdir 'profiles'
         $localMerged = Join-Path $tdir 'merged.profdata'
@@ -834,7 +860,7 @@ if ($Parallel) {
             'native' { '' }
         }
         foreach ($g in $gpuList) {
-            $name = "$c-$g"
+            $name = "$c-$g$variantSuffix"
             $tdir = Join-Path $root "target\$dirPrefix-$name"
             if (-not (Test-Path $tdir)) { New-Item -ItemType Directory -Force $tdir | Out-Null }
             $logfile = Join-Path $tdir "build.log"
@@ -845,7 +871,7 @@ if ($Parallel) {
 
             $jobArgs = @(
                 $root, $hostTarget, $OutDir, $SkipTrain.IsPresent,
-                $c, $targetCpu, $simdCap, $g, $logfile, $profdata, $unitSep, $features, $trainPkgList, $binList, $sharedMerged, $exampleArgs, $dirPrefix, $compatCodegenFlag
+                $c, $targetCpu, $simdCap, $g, $logfile, $profdata, $unitSep, $features, $trainPkgList, $binList, $sharedMerged, $exampleArgs, $dirPrefix, $compatCodegenFlag, $variantSuffix
             )
             $job = Start-Job -Name $name -ScriptBlock $jobScript -ArgumentList $jobArgs
             $jobs += @{ Job = $job; Name = $name; Log = $logfile; Tdir = $tdir; Profdata = $sharedMerged }
@@ -891,7 +917,7 @@ else {
     function Build-PgoCombination {
         param([string]$CpuName, [string]$TargetCpu, [string]$SimdCap, [string]$GpuName)
 
-        $name = "$CpuName-$GpuName"
+        $name = "$CpuName-$GpuName$variantSuffix"
         $tdir = Join-Path $root "target\$dirPrefix-$name"
         $pdir = Join-Path $tdir 'profiles'
         $localMerged = Join-Path $tdir 'merged.profdata'

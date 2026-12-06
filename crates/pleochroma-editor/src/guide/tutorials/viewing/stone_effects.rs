@@ -1,4 +1,4 @@
-//! The Stone tab's effects: inclusion haze, frosted girdle, edge rounding and stone width, each
+//! The Stone tab's effects: inclusion haze, frosted girdle, edge rounding and girdle width, each
 //! seen in the Path-Traced view.
 
 #![allow(
@@ -27,7 +27,7 @@ fn stone_effects() -> Guide {
     Guide::new(
         "viewing-stone-effects",
         "Stone Effects",
-        "Add haze, a frosted girdle, rounded edges and a stone width to the picture, and see each one in Path-Traced.",
+        "Add haze, a frosted girdle, rounded edges and a girdle width to the picture, and see each one in Path-Traced.",
         GuideCategory::Materials,
     )
     .starting(StartingState::Template(5))
@@ -40,8 +40,8 @@ fn stone_effects() -> Guide {
             "Inclusion Haze is a milky veil inside the stone, from clean to milky.",
             "Frosted Girdle draws the girdle band ground (matt) instead of polished.",
             "Edge Rounding softens the edges between facets from perfectly sharp toward a faint rounded glint.",
-            "Stone Width sets how wide the stone is across the girdle in millimeters. A wider stone looks deeper in color.",
-            "Open the Stone tab in the tab row of the side panel (or press Ctrl+Alt+1): the effects are under Material Effects, and Stone Width is under Size.",
+            "Girdle Width sets how wide the stone is across the girdle in millimeters. A wider stone looks deeper in color.",
+            "Open the Stone tab in the tab row of the side panel (or press Ctrl+Alt+1): the effects are under Material Effects, and Girdle Width is under Size.",
         ])
         .why("They are saved with the design, so it opens the way you left it. Each change is one step in the history and Undo takes it back.")
         .highlight("stone_tab")
@@ -107,16 +107,16 @@ fn stone_effects() -> Guide {
     )
     .step(
         GuideStep::new(
-            "Set the stone width",
+            "Set the girdle width",
             "The width changes the picture's color, not its shape.",
         )
         .actions([
-            "In the Stone tab, scroll to Size and click the Stone Width (mm) field.",
+            "In the Stone tab, scroll to Size and click the Girdle Width (mm) field.",
             "Type a width in millimeters, for example 8, and press Enter. You can type arithmetic too, for example 6.5+0.25.",
         ])
         .check("The line under the field says Saved in the design, with your width.")
-        .why("A bigger stone is physically deeper in color: twice the width, twice the optical density. The built-in colors are tuned for about 7 mm. This is the same value as the Girdle Diameter in the Preform tab.")
-        .goal(event(STONE_WIDTH_SET), "Stone Width set")
+        .why("A bigger stone is physically deeper in color: twice the width, twice the optical density. The built-in colors are tuned for about 7 mm. This is the same value as the Girdle Width in the Preform tab.")
+        .goal(event(STONE_WIDTH_SET), "Girdle Width set")
         .highlight("stone_tab")
         .allow(EFFECTS),
     )
@@ -126,7 +126,7 @@ fn stone_effects() -> Guide {
             "Every effect you set is its own step in the history.",
         )
         .actions([
-            "Click Undo to take the stone width back, and Undo again for the edge rounding, the frosted girdle and the haze. The Stone tab follows each one.",
+            "Click Undo to take the girdle width back, and Undo again for the edge rounding, the frosted girdle and the haze. The Stone tab follows each one.",
             "Save the design: the effects and the width are in the file, and they come back when you open it.",
             "Reset This Tab at the foot of the Stone tab asks you to confirm, then puts every effect back to off as one step. It never changes the material or the shape.",
         ])

@@ -102,7 +102,7 @@ fn walkthrough() -> GuideOverlay {
                 ),
         )
         .step(StepOverlay::of("Yield and rendering (optional)").line(
-            "The carat estimate uses the specific gravity of the material set in the Stone tab unless you type an override. The Girdle Diameter is the same value as the Stone tab's Stone Width; it only changes how deep a colored stone's color looks, so a colorless Diamond looks the same. Click Skip Step if you do not need real units.",
+            "The carat estimate uses the specific gravity of the material set in the Stone tab unless you type an override. The Girdle Width is the same value as the Stone tab's Girdle Width; it only changes how deep a colored stone's color looks, so a colorless Diamond looks the same. Click Skip Step if you do not need real units.",
             "The carat estimate uses the specific gravity of the material set in Design Settings unless you type an override; neither changes the render. Click Skip Step if you do not need real units.",
         ))
         .step(

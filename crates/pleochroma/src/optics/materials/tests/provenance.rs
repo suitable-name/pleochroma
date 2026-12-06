@@ -62,8 +62,14 @@ fn a_few_records_are_pinned() {
     assert!(alexandrite.dispersion.contains("Walling"));
     assert!(alexandrite.absorption_estimated);
 
-    // The four quartz-host entries cite the same dispersion paper.
+    // Amethyst and Citrine cite Quartz's dispersion record; Ametrine names the same Ghosh curve.
     let quartz = optics_provenance("Quartz").expect("Quartz has a record");
+    assert!(
+        optics_provenance("Ametrine")
+            .expect("Ametrine has a record")
+            .dispersion
+            .contains("Ghosh")
+    );
     for name in ["Amethyst", "Citrine"] {
         let record = optics_provenance(name).expect("a quartz-host entry has a record");
         assert_eq!(record.dispersion, quartz.dispersion, "{name}");

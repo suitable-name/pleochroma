@@ -1,7 +1,10 @@
 //! The culet/table side convention, per-index facet names, glued keywords and the
 //! other lenient-read fixes to the `.asc` reader.
 
-use super::super::{AscSchedule, AscTier, parse_asc, to_asc_string};
+use super::{
+    super::{AscSchedule, AscTier, parse_asc, to_asc_string},
+    fixtures::TWO_NAMES_TIER_LINE,
+};
 
 const HDR: &str = "GemCad 5.0\ng 96 0.0\ny 1 n\nI 1.54\n";
 
@@ -63,6 +66,17 @@ fn negative_mast_on_a_nonzero_angle_is_stored_as_its_magnitude_and_warns() {
     assert_eq!(schedule.tiers[0].mast, 0.6);
     assert_eq!(schedule.warnings.len(), 1);
     assert!(schedule.warnings[0].contains("negative mast"));
+}
+
+/// A signed-zero distance counts as negative: `a 0 -0 0` is a culet, and on a nonzero
+/// angle `-0` is just a zero distance, with no warning.
+#[test]
+fn a_negative_zero_mast_is_a_culet_on_a_zero_angle() {
+    assert!(parse_with("a 0 -0 0\n").tiers[0].is_culet());
+    let schedule = parse_with("a -41 -0 0\n");
+    assert_eq!(schedule.tiers[0].angle_deg, -41.0);
+    assert!(!schedule.tiers[0].mast.is_sign_negative());
+    assert_eq!(schedule.warnings, Vec::<String>::new());
 }
 
 /// A tier built by hand as a table with a negative mast is written with the mast's
@@ -209,7 +223,7 @@ fn corpus_tier_lines_round_trip_byte_for_byte() {
 /// `index_names` records each name at the index it follows; `name` folds them.
 #[test]
 fn two_names_on_one_tier_keep_their_positions_and_fold_into_name() {
-    let schedule = parse_with("a -40.00000 0.49897 92 n c 84 76 94 n d 90 86 G Meet girdle\n");
+    let schedule = parse_with(TWO_NAMES_TIER_LINE);
     let tier = &schedule.tiers[0];
     assert_eq!(tier.name, "c/d");
     assert_eq!(

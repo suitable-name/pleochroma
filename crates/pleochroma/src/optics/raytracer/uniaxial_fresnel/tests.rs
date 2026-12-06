@@ -13,14 +13,15 @@ use super::{
     frame::{UniaxialFrame, extraordinary_frame_mode, ordinary_frame_mode, uniaxial_q_roots},
     internal::internal_solve,
     linalg::{solve2, solve2_two_rhs, solve4, solve4_two_rhs},
-    mueller::jones_to_mueller,
+    mueller::{jones_to_mueller, mode_power},
     reference::{
         reference_entry_solve_pair, reference_extraordinary_mode_fields, reference_internal_solve,
         reference_ordinary_mode_fields, reference_poynting_z, reference_poynting_z_unit,
         reference_tangential_components,
     },
 };
-use glam::Vec3;
+use crate::optics::polarization::StokesVector;
+use glam::{Vec3, Vec4};
 
 fn frame_for(ang_deg: f32, c_axis: Vec3) -> UniaxialFrame {
     let theta = ang_deg.to_radians();
@@ -841,4 +842,155 @@ fn solve2_solves_its_system() {
             "system {index}: second right-hand side"
         );
     }
+}
+
+/// `R + T` (Poynting-projected) and the total reflectance `|r_s|^2 + |r_p|^2` of an entry solve
+/// at `ang_deg`, for one incident polarization.
+fn entry_energy_and_reflectance(
+    (n_o, n_e): (f32, f32),
+    c_axis: Vec3,
+    ang_deg: f32,
+    incident_s: bool,
+) -> (f32, f32) {
+    let frame = frame_for(ang_deg, c_axis);
+    let sol = entry_solve(1.0, n_o, n_e, c_axis, &frame, incident_s);
+    let roots = uniaxial_q_roots(n_o, n_e, &frame, frame.sin_i);
+    let fo = reference_ordinary_mode_fields(
+        n_o,
+        c_axis,
+        frame.that,
+        frame.zhat,
+        frame.sin_i,
+        roots.qo_plus,
+    );
+    let fe = reference_extraordinary_mode_fields(
+        n_o,
+        n_e,
+        c_axis,
+        frame.that,
+        frame.zhat,
+        frame.sin_i,
+        roots.qe_plus,
+    );
+    let inc_flux = 0.5 * frame.cos_i;
+    let sz_o = reference_poynting_z(&fo, sol.t_o, frame.zhat);
+    let sz_e = reference_poynting_z(&fe, sol.t_e, frame.zhat);
+    let r_total = sol.r_s.norm_sqr() + sol.r_p.norm_sqr();
+    (r_total + (sz_o + sz_e) / inc_flux, r_total)
+}
+
+/// The frame switches its in-plane axis at `sin_i = 1e-5` (`UniaxialFrame::build`): the entry
+/// solve must conserve energy on both sides of the switch and not jump across it.
+#[test]
+fn the_entry_solve_is_continuous_across_the_normal_incidence_frame_switch() {
+    let c_axis = Vec3::new(0.3, 0.8, 0.5).normalize();
+    // sin_i is about 0.98e-5 (fallback axis) and 1.03e-5 (computed axis).
+    let (below, above) = (5.6e-4f32, 5.9e-4f32);
+    assert!(below.to_radians().sin() < 1e-5 && above.to_radians().sin() > 1e-5);
+    for indices in [(1.925f32, 1.984f32), (2.616, 2.903)] {
+        for incident_s in [true, false] {
+            let (sum_below, r_below) =
+                entry_energy_and_reflectance(indices, c_axis, below, incident_s);
+            let (sum_above, r_above) =
+                entry_energy_and_reflectance(indices, c_axis, above, incident_s);
+            // The neighbouring energy test allows 1e-4.
+            assert!(
+                (sum_below - 1.0).abs() < 1e-4 && (sum_above - 1.0).abs() < 1e-4,
+                "{indices:?} s={incident_s}: R+T {sum_below} / {sum_above}"
+            );
+            assert!(
+                (r_below - r_above).abs() < 1e-5,
+                "{indices:?} s={incident_s}: R {r_below} vs {r_above}"
+            );
+        }
+    }
+}
+
+/// Stokes `(I, Q, U, V)` of the Jones state `(e_s, e_p)` in this crate's convention.
+fn stokes_of(e_s: Cplx, e_p: Cplx) -> Vec4 {
+    let cross = e_s.mul(e_p.conj());
+    Vec4::new(
+        e_s.norm_sqr() + e_p.norm_sqr(),
+        e_s.norm_sqr() - e_p.norm_sqr(),
+        2.0 * cross.re,
+        -2.0 * cross.im,
+    )
+}
+
+/// A complex non-diagonal Jones matrix acts on a Stokes vector exactly as its Mueller matrix.
+#[test]
+#[expect(
+    clippy::similar_names,
+    reason = "j_ss/j_sp/j_ps/j_pp are the established Jones element names"
+)]
+fn the_mueller_matrix_of_a_complex_jones_matrix_maps_stokes_like_the_jones_matrix() {
+    let c = |re: f32, im: f32| Cplx { re, im };
+    let j_ss = c(0.7, -0.2);
+    let j_sp = c(-0.3, 0.45);
+    let j_ps = c(0.25, 0.6);
+    let j_pp = c(-0.55, -0.35);
+    let m = jones_to_mueller(j_ss, j_sp, j_ps, j_pp);
+    for (e_s, e_p) in [
+        (c(1.0, 0.0), c(0.0, 0.0)),
+        (c(0.0, 0.0), c(1.0, 0.0)),
+        (c(0.6, 0.3), c(-0.4, 0.8)),
+        (c(-0.2, 0.9), c(0.5, -0.7)),
+    ] {
+        let out_s = j_ss.mul(e_s).add(j_sp.mul(e_p));
+        let out_p = j_ps.mul(e_s).add(j_pp.mul(e_p));
+        let want = stokes_of(out_s, out_p);
+        let got = m * stokes_of(e_s, e_p);
+        for (component, (g, w)) in got.to_array().iter().zip(want.to_array()).enumerate() {
+            assert!(
+                (g - w).abs() < 1e-5,
+                "state ({e_s:?}, {e_p:?}) component {component}: got {g}, expected {w}"
+            );
+        }
+    }
+}
+
+/// The power fraction of one mode: half the flux ratio for an unpolarized input, the s or p
+/// share for a linear one, and finite for a zero incident flux.
+#[test]
+fn mode_power_weights_the_amplitudes_by_the_stokes_state() {
+    let t_s = Cplx { re: 0.6, im: 0.3 };
+    let t_p = Cplx { re: -0.2, im: 0.5 };
+    let (mode_flux, inc_flux) = (0.8f32, 1.3f32);
+    let ratio = mode_flux / inc_flux;
+    let close = |got: f32, want: f32| (got - want).abs() <= 1e-6 * want.abs().max(1.0);
+    let unpolarized = mode_power(
+        t_s,
+        t_p,
+        mode_flux,
+        inc_flux,
+        StokesVector::new(1.0, 0.0, 0.0, 0.0),
+    );
+    assert!(close(
+        unpolarized,
+        ratio * 0.5 * (t_s.norm_sqr() + t_p.norm_sqr())
+    ));
+    let s_only = mode_power(
+        t_s,
+        t_p,
+        mode_flux,
+        inc_flux,
+        StokesVector::new(1.0, 1.0, 0.0, 0.0),
+    );
+    assert!(close(s_only, ratio * t_s.norm_sqr()));
+    let p_only = mode_power(
+        t_s,
+        t_p,
+        mode_flux,
+        inc_flux,
+        StokesVector::new(1.0, -1.0, 0.0, 0.0),
+    );
+    assert!(close(p_only, ratio * t_p.norm_sqr()));
+    let no_flux = mode_power(
+        t_s,
+        t_p,
+        mode_flux,
+        0.0,
+        StokesVector::new(1.0, 0.0, 0.0, 0.0),
+    );
+    assert!(no_flux.is_finite());
 }

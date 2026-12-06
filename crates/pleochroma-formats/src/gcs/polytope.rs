@@ -11,7 +11,7 @@
 const CLIP_EPS: f64 = 1e-10;
 
 /// Consecutive polygon points closer than this are merged, for a solid of reach 1.
-const MERGE_EPS: f64 = 1e-9;
+pub(super) const MERGE_EPS: f64 = 1e-9;
 
 /// One half-space `normal·x <= offset` with a unit `normal`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,6 +70,8 @@ fn start_square(plane: HalfSpace, half: f64) -> Vec<[f64; 3]> {
     let u = cross(n, axis);
     let u = scale(u, dot(u, u).sqrt().recip());
     let v = cross(n, u);
+    // `recip()` above is safe: the writer passes unit normals, and the least-aligned axis
+    // gives `|n x axis| >= sqrt(2/3)`, so `u` is never near zero.
     let centre = scale(n, plane.offset);
     [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)]
         .iter()
@@ -133,6 +135,9 @@ fn merge_close_points(polygon: Vec<[f64; 3]>, eps: f64) -> Vec<[f64; 3]> {
 ///
 /// [`PolytopeError::Unbounded`] when the half-spaces do not enclose a bounded
 /// solid, [`PolytopeError::Empty`] when they have an empty intersection.
+///
+/// `Unbounded` means a face point lies beyond `0.5·half = 500·reach`: a bounded solid with
+/// a vertex farther out (nearly parallel planes) is reported `Unbounded` as well.
 pub(super) fn polytope_faces(planes: &[HalfSpace]) -> Result<Vec<Vec<[f64; 3]>>, PolytopeError> {
     let reach = planes
         .iter()

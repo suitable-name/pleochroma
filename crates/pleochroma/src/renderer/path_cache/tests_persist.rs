@@ -10,7 +10,10 @@ use glam::Mat4;
 
 use super::{
     key::{CACHE_FORMAT_VERSION, CacheKey, CacheKeyInputs},
-    persist::{CacheMeta, KeyFolder, RebuildReason, read_meta, unix_now},
+    persist::{
+        CacheMeta, KeyFolder, RebuildReason, UNFINISHED_GRACE_SECS, read_meta, unix_now,
+        within_grace,
+    },
     positions::BuildSettings,
     tests_support::{Rig, glass},
 };
@@ -322,6 +325,20 @@ fn an_unfinished_folder_used_a_moment_ago_is_left_alone() {
 }
 
 #[test]
+fn the_grace_period_ends_exactly_at_the_limit() {
+    let now = 10_000;
+    assert_eq!(UNFINISHED_GRACE_SECS, 600);
+    assert!(within_grace(now, now - 599));
+    assert!(!within_grace(now, now - 600));
+    assert!(!within_grace(now, now - 601));
+    // A folder stamped in the future has age zero.
+    assert!(within_grace(now, now + 5));
+    // The clock before the epoch reads 0: every unfinished folder looks fresh.
+    assert!(within_grace(0, 1000));
+    assert!(within_grace(0, 0));
+}
+
+#[test]
 fn delete_removes_the_folder() {
     let root = TempDir::new("delete");
     let (key, meta) = sample_meta(CacheCompression::Zstd);
@@ -477,6 +494,25 @@ mod tiles {
             load_cache(root.path(), &key).err(),
             Some(RebuildReason::Corrupt { tile: 1, .. })
         ));
+    }
+
+    #[test]
+    fn a_tile_that_cannot_be_read_for_another_reason_keeps_the_folder() {
+        let root = TempDir::new("transient");
+        let folder = write_all(root.path(), CacheCompression::None, &[0, 1, 2, 3]);
+        // A directory where the file belongs: opening it fails, but not with "not found".
+        fs::remove_file(folder.tile_path(0)).expect("removes");
+        fs::create_dir(folder.tile_path(0)).expect("creates a directory");
+        let (key, _) = sample_meta(CacheCompression::None);
+        let reopened = KeyFolder::open(root.path(), &key).expect("opens");
+        assert!(matches!(
+            reopened.load_all().err(),
+            Some(RebuildReason::Corrupt { tile: 0, .. })
+        ));
+        assert!(
+            folder.dir().is_dir(),
+            "a transient read error keeps the cache"
+        );
     }
 
     #[test]

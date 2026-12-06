@@ -1,7 +1,10 @@
 //! Tests for [`super::super::MeetInstruction`] parsing (via the crate-private
 //! `parse_meet_instruction`) and [`super::super::AscTier::names`].
 
-use super::super::{MeetInstruction, meet_instruction::parse_meet_instruction, parse_asc};
+use super::{
+    super::{MeetInstruction, meet_instruction::parse_meet_instruction, parse_asc},
+    fixtures::ASC_TWO_NAMES_ONE_TIER,
+};
 
 #[test]
 fn parses_meet_instruction_with_comma_separated_names() {
@@ -154,12 +157,45 @@ fn classifies_real_corpus_notes_text() {
     assert_eq!(parse_meet_instruction(""), None);
 }
 
+/// The centerpoint and girdle-meet-point spellings, and the verb-first precedence: a leading
+/// Meet verb wins over every other reading.
+#[test]
+fn classifies_centerpoint_spellings_and_pins_the_meet_first_rule() {
+    for text in ["Cut to TCP", "Cut to PCP", "PCP", "Cut to center point"] {
+        assert_eq!(
+            parse_meet_instruction(text),
+            Some(MeetInstruction::CutToCenterpoint),
+            "{text}"
+        );
+    }
+    assert_eq!(
+        parse_meet_instruction("Girdle meet point"),
+        Some(MeetInstruction::GirdleMeetPoint)
+    );
+    assert_eq!(
+        parse_meet_instruction("Meetpoints C1 C2"),
+        Some(MeetInstruction::Meet(vec![
+            "C1".to_string(),
+            "C2".to_string()
+        ]))
+    );
+    // The verb runs first: `girdle` is a name the meet solver resolves to the girdle tier.
+    assert_eq!(
+        parse_meet_instruction("Meet girdle point"),
+        Some(MeetInstruction::Meet(vec!["girdle".to_string()]))
+    );
+    assert_eq!(
+        parse_meet_instruction("Meet GMP"),
+        Some(MeetInstruction::Meet(vec!["GMP".to_string()]))
+    );
+    assert!(matches!(
+        parse_meet_instruction("Meet P1, set stone size"),
+        Some(MeetInstruction::Meet(names)) if names[0] == "P1"
+    ));
+}
+
 #[test]
 fn tier_names_splits_joined_names() {
-    let schedule = parse_asc(
-        "GemCad 5.0\ng 96 0.0\ny 1 n\nI 1.72\nH Test\n\
-         a -40.00000 0.49897 92 n c 84 76 94 n d 90 86 G Meet girdle\n",
-    )
-    .expect("must parse");
+    let schedule = parse_asc(ASC_TWO_NAMES_ONE_TIER).expect("must parse");
     assert_eq!(schedule.tiers[0].names(), vec!["c", "d"]);
 }

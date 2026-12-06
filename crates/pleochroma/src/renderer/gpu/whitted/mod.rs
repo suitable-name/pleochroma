@@ -13,7 +13,8 @@ pub use native_dispatch::{WhittedGpuRange, WhittedGpuTurnLimits};
 mod pipeline;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
-#[cfg(target_arch = "wasm32")]
+// Also built for the tests, which drive its slot on the native device.
+#[cfg(any(target_arch = "wasm32", test))]
 mod web_dispatch;
 
 pub use buffers::WhittedGpuScene;
@@ -21,6 +22,32 @@ pub use pipeline::WhittedGpuRenderer;
 
 pub const SHADER_SOURCE: &str = include_str!(concat!(env!("OUT_DIR"), "/whitted.generated.wgsl"));
 pub const STORAGE_BUFFERS: u32 = 4;
+/// Buffer bindings (storage and uniform) of the kernel in all.
+pub const TOTAL_BINDINGS: u32 = 7;
+
+/// Whether a device with `limits` can bind the kernel: [`STORAGE_BUFFERS`] storage buffers and
+/// [`TOTAL_BINDINGS`] buffers in all.
+pub(super) const fn limits_admit(limits: &wgpu::Limits) -> bool {
+    limits.max_storage_buffers_per_shader_stage >= STORAGE_BUFFERS
+        && limits.max_buffers_and_acceleration_structures_per_shader_stage >= TOTAL_BINDINGS
+}
+
+/// Refuses a readback that holds a NaN or an infinity: the scene produced it, so the renderer
+/// stays in use.
+///
+/// # Errors
+///
+/// [`WhittedGpuError::NonFinite`] when a value is not finite.
+pub(super) fn check_finite(floats: &[f32]) -> Result<(), WhittedGpuError> {
+    if floats.iter().all(|value| value.is_finite()) {
+        Ok(())
+    } else {
+        Err(WhittedGpuError::NonFinite(
+            "Ray-Traced GPU returned non-finite output".into(),
+        ))
+    }
+}
+
 /// Hard native slot capacity (768 KiB per output or staging buffer).
 #[cfg(not(target_arch = "wasm32"))]
 pub const CHUNK_PIXELS: u32 = 65_536;
@@ -37,7 +64,7 @@ pub use crate::renderer::buffers::whitted::WHITTED_KERNEL_HASH;
 /// four-storage-buffer limits.
 #[cfg_attr(
     target_arch = "wasm32",
-    allow(
+    expect(
         clippy::future_not_send,
         reason = "wgpu's web backend futures are inherently !Send (browser-side Rc \
                   handles); wasm32-unknown-unknown has no second thread regardless"

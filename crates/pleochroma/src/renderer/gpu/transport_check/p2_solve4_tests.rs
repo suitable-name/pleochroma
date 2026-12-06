@@ -2,7 +2,6 @@
 //! (`super`): its case generators, the rolled reference WGSL and the comparison.
 
 use super::{SHADER_SRC, compute};
-use crate::renderer::gpu::GpuContext;
 
 /// Floats per case: 4x4 complex `A` (32), complex `b1` (8), complex `b2` (8).
 const CASE_FLOATS: usize = 48;
@@ -319,20 +318,36 @@ fn relative_deviation(rolled: &[u32], unrolled: &[u32]) -> f64 {
     if scale > 0.0 { worst / scale } else { worst }
 }
 
+/// The production `solve4` stays the generated constant-index unrolled form (no GPU needed).
+///
+/// A dynamic index into a function-scope array crashes AMD/FXC, so the production solvers must
+/// not become the rolled loops. Without this guard the GPU comparison below would still pass
+/// if production went back to the rolled form, since both sides would then be the same loops.
+#[test]
+fn production_solve4_is_the_unrolled_generated_region() {
+    assert!(
+        SHADER_SRC.contains("// BEGIN GENERATED solve4 (tools/unroll_solve4.py)"),
+        "the generated solve4 region marker is missing"
+    );
+    let start = SHADER_SRC
+        .find("fn solve4_single(")
+        .expect("`fn solve4_single(` is in the production shader");
+    let end = SHADER_SRC
+        .find("fn solve4_two_rhs(")
+        .expect("`fn solve4_two_rhs(` is in the production shader");
+    assert!(start < end, "solve4_single must precede solve4_two_rhs");
+    assert!(
+        !SHADER_SRC[start..end].contains("for ("),
+        "production `solve4_single` contains a loop: it must stay unrolled"
+    );
+}
+
 #[test]
 fn unrolled_solve4_matches_rolled() {
-    let ctx = match GpuContext::acquire() {
-        Ok(ctx) => ctx,
-        Err(error) => {
-            assert!(
-                std::env::var("PLEOCHROMA_REQUIRE_GPU")
-                    .ok()
-                    .is_none_or(|v| v != "1"),
-                "PLEOCHROMA_REQUIRE_GPU=1 but no usable GPU adapter: {error}"
-            );
-            println!("skipping unrolled_solve4: no GPU adapter");
-            return;
-        }
+    let Some(ctx) =
+        crate::renderer::gpu::test_support::context_or_skip("unrolled_solve4_matches_rolled")
+    else {
+        return;
     };
     let cases = build_cases();
     let total = cases.len();

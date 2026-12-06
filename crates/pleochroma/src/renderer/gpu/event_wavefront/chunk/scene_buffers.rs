@@ -1,8 +1,8 @@
 //! Persistent GPU-side scene buffers of the event wavefront renderer.
 //!
-//! TODO: fold this into `frame::scene_buffers::FrameSceneBuffers`, which it duplicates. That
-//! needs `EventWavefrontRenderer` (accumulate.rs) to hand over a `SceneBufferInputs`, which
-//! lies outside the chunk module.
+//! The HDR environment build and the update inputs are shared with
+//! `frame::scene_buffers::FrameSceneBuffers`. TODO: fold the rest of this into it (the params
+//! buffer, `planes_len` and the write-on-change bookkeeping, which the frame copy lacks).
 
 use wgpu::BufferUsages;
 
@@ -12,7 +12,10 @@ use crate::{
     renderer::{
         buffers::{GpuCameraParams, GpuGemMaterial, GpuTransportParams},
         env_map_gpu::HdrEnvGpuData,
-        gpu::{compute, frame::OpticsTablesGpu},
+        gpu::{
+            compute,
+            frame::{HdrEnvKey, OpticsTablesGpu, SceneBufferInputs, build_hdr_env, hdr_env_key},
+        },
     },
 };
 
@@ -42,7 +45,7 @@ pub struct SceneBuffers {
     pub hdr_env: HdrEnvGpuData,
     /// Map id and dimensions of the uploaded map (`EnvironmentMap::id`, width, height); `None`
     /// while the dummy is bound.
-    pub hdr_env_identity: Option<(u64, usize, usize)>,
+    pub hdr_env_identity: Option<HdrEnvKey>,
     /// The optics lookup table buffer of the material being rendered, bound at
     /// `OPTICS_TABLES_BINDING` of the kernels compiled for a class with
     /// `material_class::OPTICS_TABLES`. Empty (nothing built) otherwise.
@@ -74,16 +77,8 @@ impl SceneBuffers {
         facet_finishes: &[u32],
         environment: EnvironmentSource<'_>,
     ) -> Result<Self, EwError> {
-        let (hdr_env, hdr_env_identity) = match environment {
-            EnvironmentSource::HdrMap { map, .. } => {
-                if !HdrEnvGpuData::fits_storage_binding(device, map) {
-                    return Err(EwError::UnsupportedEnvironment);
-                }
-                let id = (map.id(), map.width(), map.height());
-                (HdrEnvGpuData::upload(device, map), Some(id))
-            }
-            EnvironmentSource::Studio { .. } => (HdrEnvGpuData::dummy(device), None),
-        };
+        let (hdr_env, hdr_env_identity) =
+            build_hdr_env(device, environment).map_err(|_| EwError::UnsupportedEnvironment)?;
 
         Ok(Self {
             camera: compute::upload(
@@ -141,20 +136,19 @@ impl SceneBuffers {
     ///
     /// [`EwError::UnsupportedEnvironment`] if an HDR environment map does not fit a storage
     /// binding of the device.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors `SceneBuffers::new` plus device and queue; the planned fold into `frame::SceneBufferInputs` (see the module note) replaces this argument list"
-    )]
     pub fn update(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        camera_params: &GpuCameraParams,
-        material: &GpuGemMaterial,
-        planes: &[GpuFacetPlane],
-        facet_finishes: &[u32],
-        environment: EnvironmentSource<'_>,
+        inputs: &SceneBufferInputs<'_>,
     ) -> Result<(), EwError> {
+        let SceneBufferInputs {
+            camera_params,
+            material,
+            planes,
+            facet_finishes,
+            environment,
+        } = *inputs;
         let camera_bytes = bytemuck::bytes_of(camera_params);
         if camera_bytes != self.uploaded.camera.as_slice() {
             queue.write_buffer(&self.camera, 0, camera_bytes);
@@ -202,20 +196,12 @@ impl SceneBuffers {
         }
 
         let new_identity = match environment {
-            EnvironmentSource::HdrMap { map, .. } => Some((map.id(), map.width(), map.height())),
+            EnvironmentSource::HdrMap { map, .. } => Some(hdr_env_key(map)),
             EnvironmentSource::Studio { .. } => None,
         };
         if new_identity != self.hdr_env_identity {
-            let (hdr_env, hdr_env_identity) = match environment {
-                EnvironmentSource::HdrMap { map, .. } => {
-                    if !HdrEnvGpuData::fits_storage_binding(device, map) {
-                        return Err(EwError::UnsupportedEnvironment);
-                    }
-                    let id = (map.id(), map.width(), map.height());
-                    (HdrEnvGpuData::upload(device, map), Some(id))
-                }
-                EnvironmentSource::Studio { .. } => (HdrEnvGpuData::dummy(device), None),
-            };
+            let (hdr_env, hdr_env_identity) =
+                build_hdr_env(device, environment).map_err(|_| EwError::UnsupportedEnvironment)?;
             self.hdr_env = hdr_env;
             self.hdr_env_identity = hdr_env_identity;
         }

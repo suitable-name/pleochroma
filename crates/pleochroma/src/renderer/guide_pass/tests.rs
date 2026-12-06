@@ -313,3 +313,56 @@ fn guide_buffers_encode_tool_facet_ids_above_the_plane_count() {
     );
     assert!(guides.facet_id.iter().all(|&id| id <= first_tool_id));
 }
+
+/// The six planes of the cube with half-width 1: +X, -X, +Y (index 2), -Y (index 3), +Z, -Z.
+fn unit_cube_soa() -> PlanesSoA32 {
+    let planes: Vec<GpuFacetPlane> = [
+        Vec3::X,
+        Vec3::NEG_X,
+        Vec3::Y,
+        Vec3::NEG_Y,
+        Vec3::Z,
+        Vec3::NEG_Z,
+    ]
+    .into_iter()
+    .map(|axis| GpuFacetPlane::new(axis, -1.0))
+    .collect();
+    build_plane_soa(&planes)
+}
+
+#[test]
+fn a_normal_incidence_ray_signs_its_entry_and_exit_facets() {
+    let soa = unit_cube_soa();
+    let ray = Ray {
+        origin: Vec3::new(0.1, 5.0, 0.2),
+        dir: Vec3::NEG_Y,
+    };
+    let first = intersect_stone_soa(ray, &soa, soa.len(), &[]).expect("the ray meets +Y");
+    assert_eq!(first.facet_idx, 2);
+    // Straight down: the ray enters +Y (2) and leaves through -Y (3) without a reflection.
+    let expected = fnv_mix(fnv_mix(0x811c_9dc5, 2), 3 | SIG_EXIT_BIT).max(1);
+    assert_eq!(path_signature(ray, &first, &soa, &[], 1.76), expected);
+    // No refraction without an index above 1: no signature.
+    assert_eq!(path_signature(ray, &first, &soa, &[], 1.0), 0);
+    assert_eq!(path_signature(ray, &first, &soa, &[], f32::NAN), 0);
+}
+
+#[test]
+fn a_slanted_ray_with_a_total_reflection_signs_a_longer_chain() {
+    let soa = unit_cube_soa();
+    // Enters +Y near the +X edge at 45 degrees: the refracted ray meets +X at an angle beyond
+    // the critical one and reflects before it leaves through -Y.
+    let ray = Ray {
+        origin: Vec3::new(-2.1, 4.0, 0.2),
+        dir: Vec3::new(1.0, -1.0, 0.0).normalize(),
+    };
+    let first = intersect_stone_soa(ray, &soa, soa.len(), &[]).expect("the ray meets +Y");
+    assert_eq!(first.facet_idx, 2);
+    let exit_only = fnv_mix(fnv_mix(0x811c_9dc5, 2), 3 | SIG_EXIT_BIT).max(1);
+    let signature = path_signature(ray, &first, &soa, &[], 1.76);
+    assert_ne!(signature, 0);
+    assert_ne!(
+        signature, exit_only,
+        "the reflection at +X changes the chain"
+    );
+}

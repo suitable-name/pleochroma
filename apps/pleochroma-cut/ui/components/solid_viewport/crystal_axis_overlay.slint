@@ -1,6 +1,6 @@
 import { Theme } from "../../theme.slint";
 import { CrystalAxisModel } from "../../models/crystal_axis.slint";
-import { RenderEffectsModel } from "../../models/render_effects.slint";
+import { RenderEffectsModel, SilkLine } from "../../models/render_effects.slint";
 import { SettingsModel } from "../../models/settings.slint";
 import { ViewportModel } from "../../models/viewport.slint";
 import { SolidPreviewModel } from "../../models/solid_preview.slint";
@@ -40,6 +40,88 @@ component AxisMarker inherits Rectangle {
     }
 }
 
+// The label at the upper end of a read-only line (Y, the optic axes): no handle, as these follow
+// from the two axes that have one.
+component AxisLabel inherits Text {
+    in property <length> tip_x;
+    in property <length> tip_y;
+    in property <color> label_color;
+
+    x: root.tip_x + 4px;
+    y: root.tip_y - 14px * ManipulateModel.handle_scale;
+    font-size: 11px * (1.0 + (ManipulateModel.handle_scale - 1.0) * 0.5);
+    font-weight: 700;
+    color: root.label_color;
+}
+
+// One read-only line through the stone's centre, solid or dashed. Coordinates are already on
+// the screen (the caller applies the Diagram view's zoom and pan).
+component AxisLine inherits Rectangle {
+    in property <length> x0;
+    in property <length> y0;
+    in property <length> x1;
+    in property <length> y1;
+    in property <color> line_color;
+    in property <bool> dashed: false;
+
+    // A dashed line is DASHES dashes with gaps of the same length between them.
+    property <int> dashes: 9;
+
+    x: 0px;
+    y: 0px;
+    width: 100%;
+    height: 100%;
+
+    if !root.dashed: Path {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: self.width / 1px;
+        viewbox-height: self.height / 1px;
+        stroke: root.line_color.transparentize(0.15);
+        stroke-width: 1.5px * ManipulateModel.handle_scale;
+        MoveTo {
+            x: root.x0 / 1px;
+            y: root.y0 / 1px;
+        }
+        LineTo {
+            x: root.x1 / 1px;
+            y: root.y1 / 1px;
+        }
+    }
+    if root.dashed: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        for i in root.dashes: dash := Path {
+            property <float> start: 2 * i / (2 * root.dashes - 1);
+            property <float> end: (2 * i + 1) / (2 * root.dashes - 1);
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            viewbox-x: 0;
+            viewbox-y: 0;
+            viewbox-width: self.width / 1px;
+            viewbox-height: self.height / 1px;
+            stroke: root.line_color.transparentize(0.2);
+            stroke-width: 1.5px * ManipulateModel.handle_scale;
+            MoveTo {
+                x: (root.x0 + (root.x1 - root.x0) * dash.start) / 1px;
+                y: (root.y0 + (root.y1 - root.y0) * dash.start) / 1px;
+            }
+            LineTo {
+                x: (root.x0 + (root.x1 - root.x0) * dash.end) / 1px;
+                y: (root.y0 + (root.y1 - root.y0) * dash.end) / 1px;
+            }
+        }
+    }
+}
+
 // The Crystal Axis (and the Second Axis of a biaxial stone) drawn over the stone: a line across
 // it with a drag handle at the upper end. Positions come from `CrystalAxisModel` in the
 // viewport's logical coordinates (UNZOOMED in the Diagram view, where `zoom`, `pan_x` and
@@ -60,6 +142,16 @@ export component CrystalAxisOverlay inherits Rectangle {
 
     property <color> axis_color: Theme.accent-purple;
     property <color> second_color: Theme.accent-emerald;
+    property <color> third_color: Theme.accent-cyan;
+    property <color> optic_color: Theme.text-primary;
+    // A biaxial stone shows its second axis; its axes are then named X, Y, Z, not "c-axis".
+    property <bool> biaxial: root.live ? CrystalAxisModel.live_second_visible : CrystalAxisModel.second_visible;
+    property <[SilkLine]> third_lines: root.live ? CrystalAxisModel.live_third_lines : CrystalAxisModel.third_lines;
+    property <[SilkLine]> optic_lines: root.live ? CrystalAxisModel.live_optic_lines : CrystalAxisModel.optic_lines;
+    // The Diagram view's zoom and pan apply to the editor's lines, not to a view-only picture's.
+    property <float> line_zoom: root.live ? 1.0 : root.zoom;
+    property <length> line_pan_x: root.live ? 0px : root.pan_x;
+    property <length> line_pan_y: root.live ? 0px : root.pan_y;
 
     property <length> axis_sx0: root.live ? CrystalAxisModel.live_axis_x0 : CrystalAxisModel.axis_x0 * root.zoom + root.pan_x;
     property <length> axis_sy0: root.live ? CrystalAxisModel.live_axis_y0 : CrystalAxisModel.axis_y0 * root.zoom + root.pan_y;
@@ -139,18 +231,47 @@ export component CrystalAxisOverlay inherits Rectangle {
         }
     }
 
+    // The read-only lines of a biaxial stone: Y (beta), solid, and the two optic axes, dashed.
+    for line in root.third_lines: AxisLine {
+        x0: line.x0 * root.line_zoom + root.line_pan_x;
+        y0: line.y0 * root.line_zoom + root.line_pan_y;
+        x1: line.x1 * root.line_zoom + root.line_pan_x;
+        y1: line.y1 * root.line_zoom + root.line_pan_y;
+        line_color: root.third_color;
+    }
+    for line in root.optic_lines: AxisLine {
+        x0: line.x0 * root.line_zoom + root.line_pan_x;
+        y0: line.y0 * root.line_zoom + root.line_pan_y;
+        x1: line.x1 * root.line_zoom + root.line_pan_x;
+        y1: line.y1 * root.line_zoom + root.line_pan_y;
+        line_color: root.optic_color;
+        dashed: true;
+    }
+    for line in root.third_lines: AxisLabel {
+        tip_x: line.x1 * root.line_zoom + root.line_pan_x;
+        tip_y: line.y1 * root.line_zoom + root.line_pan_y;
+        label_color: root.third_color;
+        text: "Y (β)";
+    }
+    for line in root.optic_lines: AxisLabel {
+        tip_x: line.x1 * root.line_zoom + root.line_pan_x;
+        tip_y: line.y1 * root.line_zoom + root.line_pan_y;
+        label_color: root.optic_color;
+        text: "Optic axis";
+    }
+
     AxisMarker {
         tip_x: root.axis_tx;
         tip_y: root.axis_ty;
         marker_color: root.axis_color;
-        letter: root.live ? "c-axis" : "Axis";
+        letter: root.biaxial ? "Z (γ)" : "c-axis";
         active: !root.live && CrystalAxisModel.hovered == 0;
     }
-    if (root.live ? CrystalAxisModel.live_second_visible : CrystalAxisModel.second_visible): AxisMarker {
+    if root.biaxial: AxisMarker {
         tip_x: root.second_tx;
         tip_y: root.second_ty;
         marker_color: root.second_color;
-        letter: "2nd";
+        letter: "X (α)";
         active: !root.live && CrystalAxisModel.hovered == 1;
     }
 }

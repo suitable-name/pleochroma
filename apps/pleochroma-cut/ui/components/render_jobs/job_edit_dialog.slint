@@ -404,7 +404,7 @@ export component JobEditDialog inherits Rectangle {
                                 selected(value) => { JobEditModel.material_chosen(value); }
                             }
                         }
-                        EditNote { text: "A new material resets the haze, crystal axes and the material's own inclusions and color zones. Stone width, edge rounding, lighting, camera and output folder are kept."; }
+                        EditNote { text: "A new material resets the haze, crystal axes and the material's own inclusions and color zones. Girdle width, edge rounding, lighting, camera and output folder are kept."; }
                         if JobEditModel.material_note != "": EditNote {
                             text: JobEditModel.material_note;
                             color: Theme.accent-amber;

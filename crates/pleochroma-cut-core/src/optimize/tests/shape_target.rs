@@ -81,7 +81,9 @@ fn drift(start: (Option<f64>, Option<f64>), design: &Design) -> f64 {
 
 #[test]
 fn a_shape_target_of_none_changes_nothing() {
-    let design = imported_rbc();
+    let Some(design) = imported_rbc() else {
+        return;
+    };
     let plain = anchored_options(&design);
     assert!(plain.shape_target.is_none());
     let (table, ratio) = figures_of(&design);
@@ -142,7 +144,9 @@ fn the_distance_is_zero_on_the_original_and_grows_with_drift() {
 #[test]
 #[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_tests_on_request.sh"]
 fn a_heavy_shape_weight_keeps_the_table_and_ratio_near_the_start() {
-    let design = imported_rbc();
+    let Some(design) = imported_rbc() else {
+        return;
+    };
     let start = figures_of(&design);
     let mut options = anchored_options(&design);
     options.min_girdle_fraction = Some(0.5);

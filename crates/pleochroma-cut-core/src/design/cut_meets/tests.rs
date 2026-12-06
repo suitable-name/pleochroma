@@ -13,29 +13,14 @@ use crate::{
     templates::TEMPLATES,
 };
 use pleochroma::geometry::meet_solver::MeetConstraint;
+use pleochroma_vault::test_designs::{self, TestDesign};
 
 /// PC 45.140, Cam's Portuguese, by Greg Ninedorf (2014), assigned to the public domain by its
-/// own header: a true meet-point design, cut girdle first. Inlined verbatim (the crate has no
-/// fixtures folder).
-pub(super) const CAMS_PORTUGUESE: &str = "\
-GemCad 5.0_2017
-g 96 0.0
-y 12 y
-I 2.16
-H PC 45.140  Cam's Portuguese
-H by Greg Ninedorf, 2014
-H Copyright assigned to the public domain.
-a -90.00000 1.07325 96 n 1 88 80 72 64 56 48 40 32 24 16 8 G Set the size and shape
-a -61.71792 0.79638 96 n 2 88 80 72 64 56 48 40 32 24 16 8 G Set the girdle line
-a -51.97569 0.68189 92 n 3 84 76 68 60 52 44 36 28 20 12 4 G Meet the girdle line
-a -47.01841 0.65290 96 n 4 88 80 72 64 56 48 40 32 24 16 8 G Meet 2
-a -42.00000 0.64937 92 n 5 84 76 68 60 52 44 36 28 20 12 4 G Meet 3
-a 32.00000 0.88823 96 n a 8 16 24 32 40 48 56 64 72 80 88 G Set the girdle width
-a 28.00000 0.85428 4 n b 12 20 28 36 44 52 60 68 76 84 92 G Meet the girdle
-a 23.00000 0.83175 96 n c 8 16 24 32 40 48 56 64 72 80 88 G Meet a
-a 0.00000 0.68812 96 n t G Meet b
-F This design works for R.I. 1.76 - 2.16
-";
+/// own header: a true meet-point design, cut girdle first. Read from the design library
+/// (`pleochroma_vault::test_designs`); `None` when it is missing, and the test skips itself.
+pub(super) fn cams_portuguese() -> Option<String> {
+    test_designs::asc(TestDesign::CamsPortuguese)
+}
 
 /// An earlier Pentalume Sapphire design, whose depths an optimizer set freely, so a cutter
 /// finds some of its tiers float. It is not the published
@@ -129,7 +114,10 @@ fn row_text(sheet: &CuttingSheet, code: &str) -> (String, Option<f64>) {
 /// as the codes of the rows ("Meet 2" is "Meet P1"); a note that names no tier stays verbatim.
 #[test]
 fn cams_portuguese_meets_on_the_stone_cut_so_far() {
-    let design = design_from_asc(CAMS_PORTUGUESE);
+    let Some(text) = cams_portuguese() else {
+        return;
+    };
+    let design = design_from_asc(&text);
     let solved = design.solve().expect("every imported tier is pinned");
     let meets = design.cut_meets(&solved).expect("the stone closes");
     assert_eq!(
@@ -181,7 +169,10 @@ fn cams_portuguese_meets_on_the_stone_cut_so_far() {
 /// print their codes.
 #[test]
 fn cams_portuguese_without_notes_prints_its_computed_meets() {
-    let mut design = design_from_asc(CAMS_PORTUGUESE);
+    let Some(text) = cams_portuguese() else {
+        return;
+    };
+    let mut design = design_from_asc(&text);
     for tier in &mut design.tiers {
         tier.original_notes = None;
     }

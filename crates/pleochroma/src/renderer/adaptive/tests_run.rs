@@ -3,63 +3,10 @@
 use glam::Vec3;
 
 use super::{
-    AdaptiveRun, AdaptiveSettings, AdaptiveSettingsError, NoiseMetric, Pass, tests_metric::unit,
+    AdaptiveRun, AdaptiveSettings, AdaptiveSettingsError, LiveTiles,
+    tests_metric::unit,
+    tests_support::{HEIGHT, WIDTH, clean_left_noisy_right, settings, trace_pass},
 };
-
-/// Frame of three 16-pixel tiles in a row.
-const WIDTH: u32 = 48;
-const HEIGHT: u32 = 16;
-
-/// Absolute-metric settings with the given sample counts.
-const fn settings(
-    pass_spp: u32,
-    min_spp: u32,
-    max_spp: u32,
-    target_noise: f32,
-) -> AdaptiveSettings {
-    AdaptiveSettings {
-        target_noise,
-        metric: NoiseMetric::AbsoluteDeltaE,
-        min_spp,
-        max_spp,
-        pass_spp,
-        tile: 16,
-    }
-}
-
-/// Samples that are exactly 0.5 in the left two tiles and wild noise in the right one.
-fn clean_left_noisy_right(x: u32, y: u32, sample: u32) -> Vec3 {
-    if x < 32 {
-        Vec3::splat(0.5)
-    } else {
-        Vec3::splat(unit(y * WIDTH + x, sample) * 4.0)
-    }
-}
-
-/// Traces `pass` with `value(x, y, sample)` into the buffers, as the pass contract says.
-fn trace_pass(
-    pass: &Pass,
-    width: u32,
-    value: &dyn Fn(u32, u32, u32) -> Vec3,
-    sum: &mut [Vec3],
-    half_b: &mut [Vec3],
-) {
-    for &tile in pass.live.indices() {
-        let (x0, y0, x1, y1) = pass.live.tile_rect(tile);
-        for y in y0..y1 {
-            for x in x0..x1 {
-                let pixel = (y * width + x) as usize;
-                for sample in pass.first_sample..pass.first_sample + pass.spp {
-                    let v = value(x, y, sample);
-                    sum[pixel] += v;
-                    if !sample.is_multiple_of(2) {
-                        half_b[pixel] += v;
-                    }
-                }
-            }
-        }
-    }
-}
 
 #[test]
 fn an_invalid_setting_is_rejected_when_the_run_starts() {
@@ -273,6 +220,43 @@ fn growing_passes_stay_multiples_of_an_odd_pass_size_and_end_at_the_cap() {
         before = end;
     }
     assert_eq!(ends.last(), Some(&60));
+}
+
+#[test]
+fn a_zero_sized_frame_has_no_pass_and_no_counts() {
+    let mut run = AdaptiveRun::new(settings(16, 16, 64, 0.05), 0, 0).expect("valid");
+    assert!(run.next_pass().is_none());
+    assert_eq!(run.pixel_counts(), [] as [u32; 0]);
+}
+
+#[test]
+fn a_one_pixel_frame_has_one_tile_of_one_pixel() {
+    let mut run = AdaptiveRun::new(settings(16, 16, 64, 0.05), 1, 1).expect("valid");
+    let pass = run.next_pass().expect("a pass");
+    assert_eq!(pass.live.tile_rect(0), (0, 0, 1, 1));
+}
+
+#[test]
+fn a_tile_index_far_outside_the_frame_gives_a_clipped_rectangle() {
+    let live = LiveTiles::all(WIDTH, HEIGHT, 16);
+    let (x0, y0, x1, y1) = live.tile_rect(u32::MAX);
+    assert!(x0 <= x1 && x1 <= WIDTH, "x {x0}..{x1}");
+    assert!(y0 <= y1 && y1 <= HEIGHT, "y {y0}..{y1}");
+}
+
+#[test]
+fn a_run_stops_before_the_sample_index_overflows_and_keeps_its_tiles_live() {
+    let mut run = AdaptiveRun::new(settings(16, 16, 64, 0.05), 16, 16)
+        .expect("valid")
+        .with_sample_offset(u32::MAX - 20);
+    let first = run.next_pass().expect("a pass");
+    assert_eq!(first.first_sample, u32::MAX - 20);
+    run.finish_pass_with_tile_errors(&[f32::INFINITY]);
+    assert!(
+        run.next_pass().is_none(),
+        "the next pass would pass u32::MAX"
+    );
+    assert!(!run.map().is_done(), "stopped by the index, not converged");
 }
 
 #[test]

@@ -2,25 +2,20 @@
 //!
 //! The checks cover the three per-channel helpers in
 //! `renderer/shaders/transport_physics/08_exit_splitting.wgsl`: `compute_channel_transmission`,
-//! `compute_uniaxial_exit_transmission` and `narrow_compat`.
-//!
-//! # Why the CPU side is a transcription
-//!
-//! The CPU originals cannot be called from the renderer tree. `compute_channel_transmission`
-//! is `pub(super)` to `optics::raytracer::refraction`, `compute_uniaxial_exit_transmission`
-//! is private to `refraction::uniaxial_internal`, and `narrow_compat` is `pub(super)` to
-//! `refraction`. So the `cpu_*` functions below transcribe them, with the same operations
-//! and `mul_add` sites. They are built on the real `MuellerMatrix`, `StokesVector` and `Cplx`
-//! primitives, so only the glue arithmetic is duplicated.
+//! `compute_uniaxial_exit_transmission` and `narrow_compat`. Each `cpu_*` function below calls the
+//! real CPU function, so the reference cannot drift from the code the tracer runs.
 
 use glam::Vec3;
 
 use crate::{
     optics::{
-        polarization::{MuellerMatrix, StokesVector},
+        polarization::StokesVector,
         raytracer::{
-            refraction::{R_UNPOL_PDF_MAX, R_UNPOL_PDF_MIN, directions_match},
-            uniaxial_fresnel::Cplx,
+            refraction::{
+                ChannelTransmissionInputs, DirectionMatch, compute_channel_transmission,
+                compute_uniaxial_exit_transmission, context::narrow_compat, directions_match,
+            },
+            uniaxial_fresnel::{Cplx, InternalPolarizationSolution},
         },
     },
     renderer::gpu::compute,
@@ -153,38 +148,20 @@ fn push_total_internal_reflection_channel_cases(
     }
 }
 
-/// Transcription of `refraction::compute_channel_transmission`; see the module doc for why.
-/// Calls the real `MuellerMatrix::fresnel_transmission`, `StokesVector::apply_matrix` and
-/// `scale`, so only the glue arithmetic is duplicated.
+/// The real `refraction::compute_channel_transmission` on one case, with no lookup tables (the
+/// closed Fresnel forms, which the kernel mirrors).
 fn cpu_compute_channel_transmission(c: &ChannelTransmissionCase) -> [f32; 5] {
-    let n1k = c.n1k;
-    let n2k = c.n2k;
-    let cos_i = c.cos_i;
-    let cos_t_k = c.cos_t_k;
-    let r_unpol = c.r_unpol;
-    let entering_anisotropic = c.entering_anisotropic != 0;
-    let azimuth = (c.azimuth_valid != 0).then_some((c.cos_2psi_x, c.sin_2psi_x));
-    let incident_stokes_k = StokesVector::new(c.stokes_i, c.stokes_q, c.stokes_u, c.stokes_v);
-
-    let t_perp_k = (2.0 * n1k * cos_i) / f32::mul_add(n2k, cos_t_k, n1k * cos_i);
-    let t_par_k = (2.0 * n1k * cos_i) / f32::mul_add(n1k, cos_t_k, n2k * cos_i);
-    let trans_matrix_k =
-        MuellerMatrix::fresnel_transmission(n1k, n2k, cos_i, cos_t_k, t_perp_k, t_par_k);
-    let incident_k = if entering_anisotropic && let Some((cos_2psi_x, sin_2psi_x)) = azimuth {
-        let i_k = incident_stokes_k.i;
-        StokesVector::new(i_k, i_k * cos_2psi_x, i_k * sin_2psi_x, 0.0)
-    } else {
-        incident_stokes_k
+    let inputs = ChannelTransmissionInputs {
+        n1k: c.n1k,
+        n2k: c.n2k,
+        cos_i: c.cos_i,
+        cos_t_k: c.cos_t_k,
+        r_unpol: c.r_unpol,
+        entering_anisotropic: c.entering_anisotropic != 0,
+        entry_mode_azimuth2: (c.azimuth_valid != 0).then_some((c.cos_2psi_x, c.sin_2psi_x)),
+        incident_stokes_k: StokesVector::new(c.stokes_i, c.stokes_q, c.stokes_u, c.stokes_v),
     };
-    let transmitted = incident_k
-        .apply_matrix(&trans_matrix_k)
-        .scale(1.0 / (1.0 - r_unpol));
-    let r_perp_k =
-        f32::mul_add(n2k, -cos_t_k, n1k * cos_i) / f32::mul_add(n2k, cos_t_k, n1k * cos_i);
-    let r_par_k =
-        f32::mul_add(n1k, -cos_t_k, n2k * cos_i) / f32::mul_add(n1k, cos_t_k, n2k * cos_i);
-    let r_unpol_k = (0.5 * r_par_k.mul_add(r_par_k, r_perp_k * r_perp_k))
-        .clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
+    let (transmitted, r_unpol_k) = compute_channel_transmission(&inputs, None);
     [
         transmitted.i,
         transmitted.q,
@@ -329,33 +306,32 @@ fn build_uniaxial_exit_transmission_cases() -> Vec<UniaxialExitTransmissionCase>
     cases
 }
 
-/// Transcription of `compute_uniaxial_exit_transmission` (`refraction::uniaxial_internal`);
-/// see the module doc for why. Uses the real `Cplx` `scale`, `norm_sqr`, `mul` and `conj`.
+/// The real `refraction::compute_uniaxial_exit_transmission` on one case. The solution carries
+/// only the fields the function reads (`t_s`, `t_p` and their fluxes); the reflected-mode
+/// fields are zero.
 fn cpu_compute_uniaxial_exit_transmission(c: &UniaxialExitTransmissionCase) -> [f32; 5] {
-    let t_s = Cplx {
-        re: c.t_s_re,
-        im: c.t_s_im,
+    let zero = Cplx { re: 0.0, im: 0.0 };
+    let solution = InternalPolarizationSolution {
+        r_o: zero,
+        r_e: zero,
+        t_s: Cplx {
+            re: c.t_s_re,
+            im: c.t_s_im,
+        },
+        t_p: Cplx {
+            re: c.t_p_re,
+            im: c.t_p_im,
+        },
+        flux_ro: 0.0,
+        flux_re: 0.0,
+        flux_ts: c.flux_ts,
+        flux_tp: c.flux_tp,
+        flux_inc: c.flux_inc,
+        o_hat: Vec3::ZERO,
+        e_hat: Vec3::ZERO,
     };
-    let t_p = Cplx {
-        re: c.t_p_re,
-        im: c.t_p_im,
-    };
-    let flux_inc = c.flux_inc.max(1e-12);
-    let t_perp_n = t_s.scale((c.flux_ts / flux_inc).sqrt());
-    let t_par_n = t_p.scale((c.flux_tp / flux_inc).sqrt());
-    let i_unit = t_perp_n.norm_sqr() + t_par_n.norm_sqr();
-    let q_unit = t_perp_n.norm_sqr() - t_par_n.norm_sqr();
-    let cross = t_perp_n.mul(t_par_n.conj());
-    let u_unit = 2.0 * cross.re;
-    let v_unit = -2.0 * cross.im;
-    let incident_i = c.incident_i;
-    let transmitted = StokesVector::new(
-        incident_i * i_unit,
-        incident_i * q_unit,
-        incident_i * u_unit,
-        incident_i * v_unit,
-    )
-    .scale(1.0 / (1.0 - c.r_branch));
+    let (transmitted, i_unit) =
+        compute_uniaxial_exit_transmission(solution, c.r_branch, c.incident_i);
     [
         transmitted.i,
         transmitted.q,
@@ -537,32 +513,17 @@ fn build_narrow_compat_cases() -> Vec<NarrowCompatCase> {
     cases
 }
 
-/// Transcription of `refraction::narrow_compat`, specialized to hero index 0 as in the WGSL
-/// mirror. See the module doc for why it is not a direct call.
+/// The real `refraction::context::narrow_compat` on one case, with hero index 0 as in the WGSL
+/// mirror and the exact-bound direction rule (`directions_match`) the kernel applies.
 fn cpu_narrow_compat(case: &NarrowCompatCase) -> [u32; 8] {
     let dirs: [Option<Vec3>; 8] = std::array::from_fn(|k| {
         let d = case.dirs[k];
         (d[3] > 0.5).then(|| Vec3::new(d[0], d[1], d[2]))
     });
     let hero_match: [bool; 8] = std::array::from_fn(|k| (case.hero_match_mask >> k) & 1 != 0);
-    let mut compat = [0xFFu32; 8];
-    for a in 0..8 {
-        for b in (a + 1)..8 {
-            // `b > a`, so the hero (index 0) is only ever `a`.
-            let matches = if a == 0 {
-                hero_match[b]
-            } else if let (Some(da), Some(db)) = (dirs[a], dirs[b]) {
-                directions_match(da, db)
-            } else {
-                true
-            };
-            if !matches {
-                compat[a] &= !(1u32 << b);
-                compat[b] &= !(1u32 << a);
-            }
-        }
-    }
-    compat
+    let mut compat = [u8::MAX; 8];
+    narrow_compat(&mut compat, &dirs, 0, hero_match, DirectionMatch::Exact);
+    compat.map(u32::from)
 }
 
 /// Runs the narrow compat check against the CPU reference.

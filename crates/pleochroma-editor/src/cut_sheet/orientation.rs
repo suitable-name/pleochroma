@@ -65,6 +65,44 @@ pub struct AxisDiagram {
     pub side_centre: (f64, f64),
     /// The axis in the vertical plane of the axis, leaning right by its tilt.
     pub side_axis: AxisLine,
+    /// The two optic axes of a biaxial stone, drawn dashed; `None` for a uniaxial stone.
+    pub optic: Option<[OpticLines; 2]>,
+}
+
+/// One optic axis in both views of the diagram.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OpticLines {
+    /// Its projection onto the table; `None` when it points at the viewer.
+    pub top: Option<AxisLine>,
+    /// Its projection onto the side view's plane (the vertical plane of the Crystal Axis).
+    pub side: AxisLine,
+}
+
+/// A line shorter than this, in direction units, is drawn as a point at the viewer.
+const POINT_AT_VIEWER: f64 = 0.01;
+
+/// `direction` (model frame, any sign) in both views, seen with the side view's plane at
+/// `azimuth_deg`. Lines are foreshortened like the top view's Crystal Axis.
+fn optic_lines(direction: glam::DVec3, azimuth_deg: f64, diagram: &AxisDiagram) -> OpticLines {
+    let d = if direction.y < 0.0 {
+        -direction
+    } else {
+        direction
+    };
+    let (sin_p, cos_p) = azimuth_deg.to_radians().sin_cos();
+    let along = d.x.mul_add(cos_p, d.z * sin_p);
+    OpticLines {
+        top: (d.x.hypot(d.z) > POINT_AT_VIEWER).then_some(AxisLine {
+            centre: diagram.top_centre,
+            direction: (d.x, d.z),
+            reach: diagram.top_radius * 0.9,
+        }),
+        side: AxisLine {
+            centre: diagram.side_centre,
+            direction: (along, -d.y),
+            reach: diagram.side_axis.reach,
+        },
+    }
 }
 
 impl AxisDiagram {
@@ -94,7 +132,7 @@ pub fn axis_diagram(block: &SheetOrientation) -> AxisDiagram {
     let (sin_p, cos_p) = axis.azimuth_deg().to_radians().sin_cos();
     let top_centre = (95.0, 98.0);
     let top_radius = 70.0;
-    AxisDiagram {
+    let mut diagram = AxisDiagram {
         size: (WIDTH, HEIGHT),
         top_centre,
         top_radius,
@@ -109,7 +147,54 @@ pub fn axis_diagram(block: &SheetOrientation) -> AxisDiagram {
             direction: (sin_t, -cos_t),
             reach: 80.0,
         },
+        optic: None,
+    };
+    diagram.optic = block
+        .optic_axes()
+        .map(|axes| axes.map(|direction| optic_lines(direction, axis.azimuth_deg(), &diagram)));
+    diagram
+}
+
+/// Ink of the optic axes: thinner and dashed, so they read apart from the Crystal Axis in print.
+const OPTIC_INK: &str = "#1d4ed8";
+
+/// The dashed optic axes of `geometry` in both views, and their legend.
+fn optic_axes_svg(out: &mut String, geometry: &AxisDiagram) {
+    let Some(optic) = geometry.optic else {
+        return;
+    };
+    let dashed = |out: &mut String, line: AxisLine| {
+        let (from, to) = line.ends();
+        let _ = write!(
+            out,
+            "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{OPTIC_INK}\" \
+             stroke-width=\"1.5\" stroke-dasharray=\"5 4\"/>",
+            n(from.0),
+            n(from.1),
+            n(to.0),
+            n(to.1),
+        );
+    };
+    for lines in optic {
+        if let Some(line) = lines.top {
+            dashed(out, line);
+        } else {
+            let (cx, cy) = geometry.top_centre;
+            let _ = write!(
+                out,
+                "<circle cx=\"{}\" cy=\"{}\" r=\"10\" fill=\"none\" stroke=\"{OPTIC_INK}\" \
+                 stroke-width=\"1.5\" stroke-dasharray=\"4 3\"/>",
+                n(cx),
+                n(cy),
+            );
+        }
+        dashed(out, lines.side);
     }
+    let _ = write!(
+        out,
+        "<text x=\"4\" y=\"12\" text-anchor=\"start\" font-size=\"11\" fill=\"{OPTIC_INK}\" \
+         font-family=\"Helvetica, Arial, sans-serif\">Dashed: optic axes</text>"
+    );
 }
 
 /// The axis line with a dot at the positive end.
@@ -220,6 +305,7 @@ pub(super) fn orientation_svg(block: &SheetOrientation) -> String {
         n(f.1),
     );
     axis_line(&mut out, geometry.side_axis);
+    optic_axes_svg(&mut out, &geometry);
     label(&mut out, (side.0, 184.0), "middle", "Side view (table up)");
     out.push_str("</svg>");
     out

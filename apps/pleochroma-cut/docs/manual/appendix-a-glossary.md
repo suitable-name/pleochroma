@@ -250,6 +250,19 @@ count). Changing a design's gear remaps every tier's indices (Chapter 6).
 **Girdle** — The narrow band at a stone's widest point, separating crown
 from pavilion.
 
+**Girdle thickness** — How thick the girdle band is, measured at the girdle
+line where the girdle facets meet (a range when the girdle is not level).
+Set it with **Girdle** in a tier's **Meets** row on the Tier tab, in
+millimeters or as a share of the stone's width (Chapter 4, "Setting the
+Girdle Size").
+
+**Girdle width** — The stone's width across the girdle in millimeters: its real
+size, and the short side of a long outline. Set in the Preform tab's Yield group
+(**Girdle Width (mm)**) or the Stone tab's Size (**Girdle Width**); it is the same
+value in both (Chapter 4, "Setting the Girdle Size"). It sets how deep a colored
+stone's color looks; when it is not set the colors are shown for 7 mm (Chapters 2
+and 6).
+
 **Ground finish** — A facet that scatters light like frost instead of reflecting it as a mirror: a rough surface. The finer grain is Ground (Fine), the coarser Ground (Coarse); a frosted facet is a ground one (Chapter 26).
 
 **Head shadow** — How much of the sky your own head hides when you look
@@ -462,10 +475,8 @@ edit changes that tier list, until Solve runs again (Chapter 5).
 
 **Stone Shadow** — The optional shadow and colored caustic light cast by the stone onto a backdrop touching its culet. Studio lights only; off by default.
 
-**Stone width** — The width of the stone across the girdle in millimeters: the
-design's girdle diameter, set in the Stone tab (the same value as the Preform tab's
-Girdle Diameter). It sets how deep a colored stone's color looks; when it is not set
-the colors are shown for 7 mm (Chapters 2 and 6).
+**Stone width** — In ratios such as D/W and in the color-pattern sizes, the finished
+stone's width: the **Girdle width** (Chapters 2 and 16).
 
 **Surface finish** — How well a tier or a single facet is polished, or how coarsely it is ground: Ideal, Mirror, Fine, Commercial, Prepolish, Ground (Fine), Ground (Coarse) or Custom. A real polish scatters a little light into a halo stretched across its scratches; a ground finish scatters like frost (Chapter 26).
 
@@ -477,7 +488,7 @@ the colors are shown for 7 mm (Chapters 2 and 6).
 
 **Yield** — What fraction of the rough preform's volume ends up in the
 finished stone, and the resulting estimated carat weight — the inspector's
-Preform tab computes both once a girdle diameter is set (Chapter 4). The
+Preform tab computes both once a girdle width is set (Chapter 4). The
 carat estimate uses the specific gravity of the design's material, set in
 the Design Settings panel (Chapter 6), unless a Specific Gravity Override
 is typed.

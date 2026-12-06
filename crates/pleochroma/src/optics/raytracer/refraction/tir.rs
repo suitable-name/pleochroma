@@ -2,7 +2,7 @@
 //! bounce applier.
 
 use super::{
-    R_UNPOL_PDF_MAX, R_UNPOL_PDF_MIN, context::RayMaterialContext,
+    R_UNPOL_PDF_MAX, R_UNPOL_PDF_MIN, UNIAXIAL_AXIS_GATE_SIN2, context::RayMaterialContext,
     geometry::BounceRefractionGeometry,
 };
 use crate::optics::{
@@ -76,7 +76,7 @@ pub(in crate::optics::raytracer) fn apply_tir_bounce(
     // boundary system is singular there, so this falls through to the scalar per-channel
     // loop below, as `dispatch::try_dispatch_uniaxial_bounce` does for internal events.
     if let Some(frame) = geo.uniaxial_frame
-        && k_hat.cross(ctx.c_axis).length_squared() > 1e-6
+        && k_hat.cross(ctx.c_axis).length_squared() > UNIAXIAL_AXIS_GATE_SIN2
     {
         // Uniaxial closed-form solve. `apply_tir_bounce` is reachable only from inside
         // the gem, so every channel's incident state is a single eigenmode (o or e,
@@ -161,4 +161,67 @@ pub(in crate::optics::raytracer) fn apply_tir_bounce(
         }
     }
     (k_hat - 2.0 * k_hat.dot(normal) * normal, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::optics::{materials::GemMaterial, raytracer::uniaxial_fresnel::UniaxialFrame};
+
+    /// In the uniaxial branch a channel past its own critical angle reflects all of its energy, so
+    /// its Stokes state and `path_pdf` stay untouched; the hero still reports the o/e split.
+    #[test]
+    fn uniaxial_tir_leaves_a_channel_past_its_critical_angle_unchanged() {
+        let zircon = GemMaterial::by_name("Zircon").expect("Zircon must be a built-in material");
+        let n_o = zircon.dispersion.evaluate(589.3);
+        let n_e = zircon.extraordinary_index_at(589.3, n_o);
+        let c_axis = Vec3::Y;
+        // 70 degrees is far past the critical angle of zircon (about 31 degrees).
+        let (sin_i, cos_i) = 70.0f32.to_radians().sin_cos();
+        let k_hat = Vec3::new(sin_i, 0.0, cos_i);
+        let normal = Vec3::new(0.0, 0.0, -1.0);
+        let frame = UniaxialFrame::build(k_hat, normal, c_axis, cos_i, sin_i);
+        let ctx = RayMaterialContext {
+            material: &zircon,
+            lambdas: [589.3f32; NUM_CHANNELS],
+            hero_idx: 0,
+            c_axis,
+            is_anisotropic: true,
+            enable_internal_mode_coupling: true,
+        };
+        let geo = BounceRefractionGeometry {
+            cos_i,
+            sin_i,
+            n1_ch: [n_o; NUM_CHANNELS],
+            n2_ch: [1.0; NUM_CHANNELS],
+            n_o_ch: [n_o; NUM_CHANNELS],
+            n_e_ch: [n_e; NUM_CHANNELS],
+            sin2_t_ch: [2.0; NUM_CHANNELS],
+            uniaxial_frame: Some(frame),
+            ..BounceRefractionGeometry::default()
+        };
+        let start = StokesVector::new(1.0, 0.5, 0.25, 0.1);
+        let mut stokes = [start; NUM_CHANNELS];
+        let mut path_pdf = [0.7f32; NUM_CHANNELS];
+        let (new_k, p_o) = apply_tir_bounce(
+            &ctx,
+            &geo,
+            None,
+            false,
+            k_hat,
+            normal,
+            &mut stokes,
+            &mut path_pdf,
+        );
+        assert_eq!(new_k, k_hat - 2.0 * k_hat.dot(normal) * normal);
+        let p_o = p_o.expect("the hero reports the exact ordinary probability");
+        assert!((0.0..=1.0).contains(&p_o), "p_o {p_o}");
+        for k in 0..NUM_CHANNELS {
+            assert_eq!(stokes[k].i.to_bits(), start.i.to_bits(), "channel {k} i");
+            assert_eq!(stokes[k].q.to_bits(), start.q.to_bits(), "channel {k} q");
+            assert_eq!(stokes[k].u.to_bits(), start.u.to_bits(), "channel {k} u");
+            assert_eq!(stokes[k].v.to_bits(), start.v.to_bits(), "channel {k} v");
+            assert_eq!(path_pdf[k].to_bits(), 0.7f32.to_bits(), "channel {k} pdf");
+        }
+    }
 }

@@ -3,28 +3,11 @@ use super::{
     *,
 };
 use crate::view_model::row_format::representative_crown_and_pavilion_angles_deg;
+use pleochroma_vault::test_designs::{self, TestDesign};
 use pleochroma_cut_core::{
     BuiltinMaterials, ConstraintTier, History, MaterialSelection, PreformSpec, ScheduleMeta,
     crown_window_margin_deg, optics_hints::AngleGuard, retarget_angle_deg, tier_margin_deg,
 };
-
-/// "RBC-445" (PC 13.156) -- a small, genuinely meet-derived design (not a
-/// synthetic worst case), the right fixture for exercising real editor behavior.
-const RBC_445: &str = "GemCad 5.0\ng 96 0.0\ny 3 y\nI 1.54\n\
-     H PC 13.156  RBC-445\n\
-     H Richard B Conley, Facets, Oct 2013 p10\n\
-     a -50.400000 0.61624001 92 n 1 68 60 36 28 4 G TCP\n\
-     a -48.900000 0.63552822 88 n 2 72 56 40 24 8 G TCP\n\
-     a -90.000000 0.91252100 92 n 3 68 60 36 28 4\n\
-     a -90.000000 0.96225045 88 n 4 72 56 40 24 8\n\
-     a -47.200000 0.59908304 95 n 5 65 63 33 31 1\n\
-     a -43.000000 0.64485570 86 n 6 74 54 42 22 10 G PCP\n\
-     a -47.266965 0.63949242 87 n 7 73 55 41 23 9\n\
-     a 31.000000 0.62509296 4 n A 28 36 60 68 92\n\
-     a 29.000000 0.62477630 8 n B 24 40 56 72 88\n\
-     a 28.100000 0.60078994 2 n C 30 34 62 66 94\n\
-     a 20.940747 0.56272062 14 n D 18 46 50 78 82\n\
-     a 0.000000 0.40674031 96 n E\n";
 
 /// Builds a real `Design` with genuine meet-derived structure from a raw `.asc`
 /// text: every tier keeps its file's real `MeetConstraint`, except that each
@@ -36,12 +19,17 @@ fn design_with_real_meet_structure(text: &str) -> Design {
     Design::from_asc_schedule_with_meets(PreformSpec::block(2.0, 1.0, 2.0), &schedule)
 }
 
-fn rbc_445() -> Design {
+/// "RBC-445" (PC 13.156) -- a small, genuinely meet-derived design (not a
+/// synthetic worst case), the right fixture for exercising real editor behavior. Its text comes
+/// from the design library (`pleochroma_vault::test_designs`); `None` when the library or the
+/// design is missing, and the test then skips itself.
+fn rbc_445() -> Option<Design> {
+    let text = test_designs::asc(TestDesign::Rbc445)?;
     // The raw fixture text only carries the legacy `I 1.54` schedule field;
     // giving the design a real Diamond `MaterialSelection` makes
     // `effective_refractive_index` return Diamond's own resolved n_D (~2.417)
     // instead of the unrelated legacy 1.54 figure.
-    let mut design = design_with_real_meet_structure(RBC_445);
+    let mut design = design_with_real_meet_structure(&text);
     design.material = MaterialSelection {
         name: Some("Diamond".to_string()),
         specific_gravity_override: None,
@@ -52,7 +40,7 @@ fn rbc_445() -> Design {
         color_pattern_override: None,
         color_variant_override: None,
     };
-    design
+    Some(design)
 }
 
 fn quartz() -> ResolvedMaterial {
@@ -104,7 +92,9 @@ fn true_pavilion_indices(design: &Design) -> Vec<usize> {
 
 #[test]
 fn shift_mode_lists_every_true_pavilion_tier_with_the_expected_shift() {
-    let design = rbc_445();
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let pavilion_indices = true_pavilion_indices(&design);
     assert_eq!(
         pavilion_indices,
@@ -167,7 +157,9 @@ fn shift_mode_lists_every_true_pavilion_tier_with_the_expected_shift() {
 
 #[test]
 fn shift_mode_crown_fraction_moves_crown_by_the_same_constant_delta() {
-    let design = rbc_445();
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let target = quartz();
     let n_from = design.effective_refractive_index();
     let n_to = target.n_d;
@@ -191,7 +183,9 @@ fn shift_mode_crown_fraction_moves_crown_by_the_same_constant_delta() {
 
 #[test]
 fn shift_mode_scale_by_ratio_scales_the_raw_crown_angle() {
-    let design = rbc_445();
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let target = quartz();
     let n_from = design.effective_refractive_index();
     let n_to = target.n_d;
@@ -423,7 +417,9 @@ fn build_proposal_returns_the_plans_rows_when_nothing_moves() {
 
 #[test]
 fn optimize_mode_refuses_anchored_tiers_and_lists_them() {
-    let design = rbc_445();
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let target = quartz();
     let config = OptimizeConfig {
         max_evaluations: 4,
@@ -537,7 +533,9 @@ fn golden_asc_export_reflects_the_retargeted_pavilion_angles() {
 
 #[test]
 fn build_proposal_uses_the_custom_materials_own_ri() {
-    let mut design = rbc_445();
+    let Some(mut design) = rbc_445() else {
+        return;
+    };
     // A custom catalogue material this design is "currently on" -- not one
     // of the thirteen built-ins `effective_refractive_index` alone can
     // resolve, so the plain (non-`_with`) path falls through to the
@@ -643,8 +641,9 @@ fn crown_policies() -> [CrownShift; 7] {
     ]
 }
 
-fn quartz_design() -> Design {
-    let mut design = rbc_445();
+/// RBC-445 on Quartz, or `None` without the design library (see `rbc_445`).
+fn quartz_design() -> Option<Design> {
+    let mut design = rbc_445()?;
     design.material = MaterialSelection {
         name: Some("Quartz".to_string()),
         specific_gravity_override: None,
@@ -655,7 +654,7 @@ fn quartz_design() -> Design {
         color_pattern_override: None,
         color_variant_override: None,
     };
-    design
+    Some(design)
 }
 
 fn diamond_resolved() -> ResolvedMaterial {

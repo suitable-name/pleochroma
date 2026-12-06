@@ -9,14 +9,17 @@
 //!    admitted too. When nothing is admitted, at most the control with the best utility is, when it
 //!    is not worse than the base: the app labels it "Angles only".
 //! 2. **Identical stones.** Of two finalists with the same planes hash only the better one stays.
-//! 3. **Dominance.** A finalist is dropped when another of the same family is at least as good on
-//!    the target gain and on every guarded figure.
-//! 4. **Descriptor and greedy pick.** First the highest utility; then repeatedly the finalist that
+//! 3. **Each extra step must pay.** A finalist of more than one step is dropped when one of its
+//!    shorter prefixes is still admitted (it survived step 2) and the finalist does not beat it by
+//!    [`MIN_STEP_GAIN`] for every step it adds. Prefixes dropped by an earlier step do not count.
+//! 4. **Dominance.** A finalist is dropped when another with the same lead family (the family of
+//!    the first step) is at least as good on the target gain and on every guarded figure.
+//! 5. **Descriptor and greedy pick.** First the highest utility; then repeatedly the finalist that
 //!    maximises `utility - lambda * max similarity to the picked set`, cosine similarity on the
 //!    [`descriptor`].
-//! 5. **Caps.** At most [`MAX_PER_FAMILY`] paths per family, and at most half of `max_paths` that
-//!    address the same weakness.
-//! 6. **Order shown.** By the weakness addressed (the base's most severe first), then by utility.
+//! 6. **Caps.** At most [`MAX_PER_FAMILY`] paths per lead family, and at most half of `max_paths`
+//!    that address the same weakness.
+//! 7. **Order shown.** By the weakness addressed (the base's most severe first), then by utility.
 //!
 //! Ties are broken by the lower index everywhere, so the result does not depend on anything but the
 //! figures and their order.
@@ -30,7 +33,12 @@ use super::{
         YIELD_SCALE_PCT,
     },
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Each structural step past the first must add at least this much utility to be shown.
+///
+/// Start value until the calibration.
+pub const MIN_STEP_GAIN: f32 = 0.05;
 
 /// The weight of the similarity penalty in the greedy pick.
 ///
@@ -88,6 +96,15 @@ const SIGN_SLOTS: usize = 3;
 pub struct Contender {
     /// The family of the move that made it.
     pub family: MoveFamily,
+    /// The family of the path's first step in this run (for a one-step path, `family`).
+    pub lead_family: MoveFamily,
+    /// Every family of the path's steps in this run (for a one-step path, `{family}`).
+    pub chain_families: BTreeSet<MoveFamily>,
+    /// The steps of the path in this run (1 for a one-step path).
+    pub steps: usize,
+    /// When the path has more than one step, the contenders among its shorter prefixes:
+    /// `(index into the contender list, steps of that prefix)`.
+    pub prefixes: Vec<(usize, usize)>,
     /// The weakness it addresses.
     pub target: WeaknessKind,
     /// Its utility.
@@ -152,18 +169,20 @@ fn relative_percent(was: f64, now: f64) -> f32 {
 
 /// The descriptor of a finalist (blueprint 4.4, step 3).
 ///
-/// It holds the family (one-hot, weight
+/// It holds the families (multi-hot: every family of the chain sets its slot to
 /// [`DESCRIPTOR_FAMILY_WEIGHT`]), the blocks touched (crown, pavilion, girdle), the sign of the
 /// facet-count change and the normalised `deltas` of [`figure_deltas`].
 #[must_use]
 pub fn descriptor(
-    family: MoveFamily,
+    families: &BTreeSet<MoveFamily>,
     blocks: [bool; BLOCK_SLOTS],
     facet_change: i32,
     deltas: [f32; DELTA_COUNT],
 ) -> [f32; DESCRIPTOR_LEN] {
     let mut vector = [0.0_f32; DESCRIPTOR_LEN];
-    vector[family.index()] = DESCRIPTOR_FAMILY_WEIGHT;
+    for family in families {
+        vector[family.index()] = DESCRIPTOR_FAMILY_WEIGHT;
+    }
     let family_end = MoveFamily::ALL.len();
     for (slot, touched) in blocks.into_iter().enumerate() {
         if touched {
@@ -241,6 +260,30 @@ fn one_per_stone(contenders: &[Contender], indices: &[usize]) -> Vec<usize> {
     kept
 }
 
+/// Step 3: drops every finalist of several steps that does not beat an admitted prefix of its own
+/// by [`MIN_STEP_GAIN`] for each step it adds.
+///
+/// A prefix counts when it is in `indices` (the set that reached this step), whatever this step
+/// drops from it.
+fn paying_steps(contenders: &[Contender], indices: &[usize]) -> Vec<usize> {
+    indices
+        .iter()
+        .copied()
+        .filter(|&at| {
+            let contender = &contenders[at];
+            contender.steps <= 1
+                || !contender.prefixes.iter().any(|&(prefix, steps)| {
+                    indices.contains(&prefix)
+                        && contender.utility
+                            < MIN_STEP_GAIN.mul_add(
+                                contender.steps.saturating_sub(steps) as f32,
+                                contenders[prefix].utility,
+                            )
+                })
+        })
+        .collect()
+}
+
 /// The guarded worsening of `figure` in `contender`; a figure it does not list reads 0.
 fn guard_of(contender: &Contender, figure: GuardedFigure) -> f32 {
     contender
@@ -255,7 +298,7 @@ fn guard_of(contender: &Contender, figure: GuardedFigure) -> f32 {
 fn dominates(better: (usize, &Contender), worse: (usize, &Contender)) -> bool {
     let (at_better, first) = better;
     let (at_worse, second) = worse;
-    if first.family != second.family || first.gain < second.gain {
+    if first.lead_family != second.lead_family || first.gain < second.gain {
         return false;
     }
     let mut strictly = first.gain > second.gain;
@@ -273,7 +316,7 @@ fn dominates(better: (usize, &Contender), worse: (usize, &Contender)) -> bool {
     strictly || at_better < at_worse
 }
 
-/// Step 3: drops every finalist some other of its family dominates.
+/// Step 4: drops every finalist some other of its lead family dominates.
 fn undominated(contenders: &[Contender], indices: &[usize]) -> Vec<usize> {
     indices
         .iter()
@@ -297,7 +340,7 @@ fn breaks_cap(contenders: &[Contender], picked: &[usize], at: usize, max_paths: 
     let candidate = &contenders[at];
     let same_family = picked
         .iter()
-        .filter(|&&held| contenders[held].family == candidate.family)
+        .filter(|&&held| contenders[held].lead_family == candidate.lead_family)
         .count();
     let same_target = picked
         .iter()
@@ -306,7 +349,7 @@ fn breaks_cap(contenders: &[Contender], picked: &[usize], at: usize, max_paths: 
     same_family >= MAX_PER_FAMILY || same_target >= weakness_cap(max_paths)
 }
 
-/// The greedy pick of step 4 under the caps of step 5, in the order picked.
+/// The greedy pick of step 5 under the caps of step 6, in the order picked.
 fn greedy(contenders: &[Contender], alive: &[usize], max_paths: usize) -> Vec<usize> {
     let mut picked: Vec<usize> = Vec::new();
     let mut remaining: Vec<usize> = alive.to_vec();
@@ -332,12 +375,13 @@ fn greedy(contenders: &[Contender], alive: &[usize], max_paths: usize) -> Vec<us
     picked
 }
 
-/// The paths of a result, as indices into `contenders`, in the order shown (step 6).
+/// The paths of a result, as indices into `contenders`, in the order shown (step 7).
 #[must_use]
 pub fn select_paths(contenders: &[Contender], rules: &SelectionRules<'_>) -> Vec<usize> {
     let passing = admitted(contenders, rules.nothing_fired);
     let unique = one_per_stone(contenders, &passing);
-    let alive = undominated(contenders, &unique);
+    let paying = paying_steps(contenders, &unique);
+    let alive = undominated(contenders, &paying);
     let mut picked = greedy(contenders, &alive, rules.max_paths);
     let place = |kind: WeaknessKind| {
         rules

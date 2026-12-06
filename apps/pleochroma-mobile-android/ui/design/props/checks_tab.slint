@@ -402,12 +402,12 @@ component ChecksBody inherits PageScroll {
     }
 
     SettingBlock {
-        title: "Girdle Diameter";
-        info-body: "Real girdle diameter in millimeters, used for the carat estimate and for the color depth of the picture. It is the same value as Stone Width on the Stone tab. Use Clear Value to leave it unset.";
+        title: "Girdle Width";
+        info-body: "Real girdle width in millimeters: the stone's width across the girdle, the short side of a long outline. Used for the carat estimate and for the color depth of the picture. It is the same value as Girdle Width on the Stone tab. Use Clear Value to leave it unset.";
 
         NumberField {
             key: "checks-girdle-mm";
-            caption: "Girdle Diameter";
+            caption: "Girdle Width";
             text <=> PropsModel.preform-girdle-mm;
             placeholder: "not set";
             unit: "mm";

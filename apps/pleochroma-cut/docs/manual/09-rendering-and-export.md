@@ -535,7 +535,7 @@ Frosted Girdle, Edge Rounding) belong to the design (Chapter 2, the Stone tab). 
 render uses the open design's values: the live picture, exports, saved-lighting images,
 the tilt video and render jobs. A render job freezes them with the stone, so a queued
 job renders the way the stone looked when you queued it, whatever you change afterwards. The newer effects (Inclusions, Surface Finish, Abraded Edges and Play-of-Color, Chapters 26 to 28) belong to the design in the same way. Your Faceting Machine preference, which gives the scratch direction of a polish (Chapter 17), is frozen into a queued job with the stone.
-A catalog row you are only browsing is drawn with the girdle diameter its design file
+A catalog row you are only browsing is drawn with the girdle width its design file
 sets (the default width of 7 mm when it sets none) and no effects, unless you set
 view-only effects in the Stone tab. The library's preview thumbnails and tilt curves use
 that same width, and the material the design file names, so a design looks the same in

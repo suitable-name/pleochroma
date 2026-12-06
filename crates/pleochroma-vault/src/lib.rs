@@ -29,3 +29,8 @@ pub mod local;
 /// Plain data models: `FacetingDiagramDetail`, `AngleSetting`, `AttachedFile`, search and
 /// range filters.
 pub mod model;
+/// Published designs for the workspace's tests, read from the design library.
+///
+/// Only with the `test-designs` feature (tests and examples).
+#[cfg(feature = "test-designs")]
+pub mod test_designs;

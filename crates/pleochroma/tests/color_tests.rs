@@ -786,6 +786,79 @@ fn every_space_maps_its_own_white_to_unit_linear_rgb() {
     }
 }
 
+/// Each space's published primaries land on one channel of its linear RGB.
+///
+/// A primary at `Y = 1` projects to a linear RGB whose own channel is the dominant one (above
+/// 1, since a primary is one channel of a unit-luminance white) and whose other two channels
+/// are zero. The primaries are the ones the matrix doc in `ColorSpace::xyz_to_rgb_matrix`
+/// names.
+#[test]
+fn every_space_maps_its_published_primaries_onto_one_channel() {
+    // The matrices carry seven digits and the primaries three decimals; a primary's other
+    // channels are zero to well under this.
+    const OFF_CHANNEL_TOLERANCE: f32 = 1e-3;
+    // (space, [R, G, B] primary xy)
+    let published: [(ColorSpace, [(f32, f32); 3]); 4] = [
+        (
+            ColorSpace::Srgb,
+            [(0.640, 0.330), (0.300, 0.600), (0.150, 0.060)],
+        ),
+        (
+            ColorSpace::DisplayP3,
+            [(0.680, 0.320), (0.265, 0.690), (0.150, 0.060)],
+        ),
+        (
+            ColorSpace::Rec2020,
+            [(0.708, 0.292), (0.170, 0.797), (0.131, 0.046)],
+        ),
+        (
+            ColorSpace::AcesCg,
+            [(0.713, 0.293), (0.165, 0.830), (0.128, 0.044)],
+        ),
+    ];
+    for (space, primaries) in published {
+        for (channel, (x, y)) in primaries.into_iter().enumerate() {
+            let rgb = space.xyz_to_linear(xyz_from_xy(x, y, 1.0)).to_array();
+            assert!(
+                rgb[channel] > 1.0,
+                "{space:?}: primary {channel} should dominate its own channel, got {rgb:?}"
+            );
+            for (other, value) in rgb.into_iter().enumerate() {
+                if other != channel {
+                    assert!(
+                        value.abs() < OFF_CHANNEL_TOLERANCE,
+                        "{space:?}: primary {channel} leaks {value} into channel {other}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A zero exposure encodes to black, and an infinite one to finite, in-range values.
+#[test]
+fn degenerate_aces_exposures_encode_to_black_or_finite_values() {
+    let xyz = xyz_from_xy(0.3127, 0.3290, 0.5);
+    for &space in &ALL_SPACES {
+        assert_eq!(
+            space.encode(xyz, ToneMap::AcesFilmic { exposure: 0.0 }),
+            [0, 0, 0, 255],
+            "{space:?}: zero exposure"
+        );
+        let infinite = ToneMap::AcesFilmic {
+            exposure: f32::INFINITY,
+        };
+        assert_eq!(space.encode(xyz, infinite)[3], 255);
+        let unquantized = space.encode_unquantized_with(xyz, infinite, HighlightRule::Whiten);
+        for value in unquantized {
+            assert!(
+                value.is_finite() && (0.0..=1.0).contains(&value),
+                "{space:?}: infinite exposure gave {unquantized:?}"
+            );
+        }
+    }
+}
+
 /// CIE XYZ of chromaticity `(x, y)` at luminance `big_y`.
 fn xyz_from_xy(x: f32, y: f32, big_y: f32) -> Vec3 {
     Vec3::new(x / y * big_y, big_y, (1.0 - x - y) / y * big_y)

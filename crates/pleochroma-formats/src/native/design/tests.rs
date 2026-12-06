@@ -274,9 +274,9 @@ fn the_writer_refuses_a_version_below_what_the_content_needs() {
     // open the file and show a different stone.
     let mut file = sample();
     file.tiers[1] = file.tiers[1].clone().with_meet_pick(vec![
-        MeetPickFacetTable { tier: 0, at: 0.0 },
-        MeetPickFacetTable { tier: 0, at: 24.0 },
-        MeetPickFacetTable { tier: 1, at: 12.0 },
+        MeetPickFacetTable::new(0, 0.0),
+        MeetPickFacetTable::new(0, 24.0),
+        MeetPickFacetTable::new(1, 12.0),
     ]);
     assert_eq!(file.version, DESIGN_VERSION);
     assert!(matches!(
@@ -591,9 +591,9 @@ fn a_plane_set_preform_keeps_the_highest_version_with_concave_tiers_and_relation
 fn picked_sample() -> DesignFile {
     let mut file = sample();
     file.tiers[1] = file.tiers[1].clone().with_meet_pick(vec![
-        MeetPickFacetTable { tier: 0, at: 0.0 },
-        MeetPickFacetTable { tier: 0, at: 24.0 },
-        MeetPickFacetTable { tier: 1, at: 12.0 },
+        MeetPickFacetTable::new(0, 0.0),
+        MeetPickFacetTable::new(0, 24.0),
+        MeetPickFacetTable::new(1, 12.0),
     ]);
     file.version = file.needed_version();
     file
@@ -757,6 +757,94 @@ fn a_file_without_a_pick_never_writes_the_key_and_keeps_its_bytes() {
         to_string(&parse(&text).expect("parses")).expect("serializes"),
         text
     );
+}
+
+/// The writer refuses a legacy `format` and a frame without concave tiers; the reader accepts
+/// both texts.
+#[test]
+fn the_writer_refuses_a_legacy_format_and_a_frame_without_concave_tiers() {
+    let mut legacy = sample();
+    legacy.format = LEGACY_DESIGN_FORMAT.to_string();
+    assert!(matches!(
+        to_string(&legacy),
+        Err(DesignFileError::InvalidField {
+            field: "format",
+            ..
+        })
+    ));
+    assert!(parse(&raw_text(&legacy)).is_ok());
+
+    let mut framed = sample();
+    framed.concave_frame = CONCAVE_FRAME_V1.to_string();
+    assert!(matches!(
+        to_string(&framed),
+        Err(DesignFileError::InvalidField {
+            field: "concave_frame",
+            ..
+        })
+    ));
+    assert!(parse(&raw_text(&framed)).is_ok());
+}
+
+/// The writer refuses a refractive-index override that is not above 1 and a concave tool that
+/// is not positive; the reader opens both.
+#[test]
+fn the_writer_refuses_numbers_the_reader_accepts() {
+    let mut low = sample();
+    low.material.refractive_index_override = Some(0.9);
+    assert!(matches!(
+        to_string(&low),
+        Err(DesignFileError::InvalidField {
+            field: "material.refractive_index_override",
+            ..
+        })
+    ));
+    assert!(parse(&raw_text(&low)).is_ok());
+
+    let mut tool = concave_tier("P8");
+    tool.diameter_ratio = 0.0;
+    let thin = sample().with_concave_tiers(vec![tool]);
+    assert!(matches!(
+        to_string(&thin),
+        Err(DesignFileError::ConcaveTierMissingGeometry { index: 0 })
+    ));
+    assert!(parse(&raw_text(&thin)).is_ok());
+}
+
+/// A truncated body keeps a readable header, and the version of a newer file is judged first.
+#[test]
+fn a_truncated_body_keeps_its_header_and_a_newer_version_wins() {
+    let text = to_string(&sample()).expect("serializes");
+    let cut = text.find("[[tiers]]").expect("the sample has tiers");
+    let broken = format!("{}[[tiers]]\nname = ", &text[..cut]);
+    assert!(matches!(check_header(&broken), Ok(1)));
+    assert!(matches!(parse(&broken), Err(DesignFileError::Parse(_))));
+    let newer = broken.replacen("version = 1", "version = 7", 1);
+    assert!(matches!(
+        check_header(&newer),
+        Err(DesignFileError::UnsupportedVersion {
+            found: 7,
+            supported: DESIGN_VERSION_TARGET_KINDS
+        })
+    ));
+    assert!(matches!(
+        parse(&newer),
+        Err(DesignFileError::UnsupportedVersion { found: 7, .. })
+    ));
+}
+
+/// A byte-order mark does not change what a file reads as, and `[source]` is not number-checked.
+#[test]
+fn a_bom_is_skipped_and_a_non_finite_source_figure_opens() {
+    let text = to_string(&sample()).expect("serializes");
+    let with_bom = format!("\u{feff}{text}");
+    assert_eq!(
+        parse(&with_bom).expect("a BOM is skipped"),
+        parse(&text).expect("parses")
+    );
+    assert_eq!(detect_kind(with_bom.as_bytes()), FileKind::Design);
+    let nan = format!("{text}\n[source]\nvol_w3 = nan\n");
+    assert!(parse(&nan).is_ok());
 }
 
 #[test]

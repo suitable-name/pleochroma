@@ -238,3 +238,174 @@ fn stone_geometry_counts_planes_and_tools_and_reports_convexity() {
     assert!(!carved.is_convex());
     assert_eq!(carved.facet_count(), 2);
 }
+
+#[test]
+fn with_sweep_none_clears_the_stroke_lane() {
+    let t = base_tool(ToolKind::Cylinder).with_sweep(ToolSweep::None, 0.3, Vec3::X);
+    assert_eq!(t.profile[2], 0.0);
+    assert_eq!(t.sweep_dir, [0.0; 4]);
+    let swept = base_tool(ToolKind::Cylinder).with_sweep(ToolSweep::AlongAxis, 0.3, Vec3::X);
+    assert_eq!(swept.profile[2], 0.3);
+}
+
+#[test]
+fn a_stroke_lane_under_no_sweep_changes_no_result() {
+    let mut rng = Rng(0x1234_5678);
+    for kind in [
+        ToolKind::Ball,
+        ToolKind::Cylinder,
+        ToolKind::Frustum,
+        ToolKind::Bicone,
+    ] {
+        let clean = base_tool(kind);
+        let mut stroked = clean;
+        stroked.profile[2] = 0.3;
+        let centre = clean.centre();
+        for _ in 0..500 {
+            let from = centre + rng.unit_vec() * 3.0;
+            let aim = centre + rng.unit_vec() * 0.5;
+            let ray = Ray {
+                origin: from,
+                dir: (aim - from).normalize(),
+            };
+            assert_eq!(
+                stroked
+                    .ray_interval(ray)
+                    .map(|(c, d)| (c.to_bits(), d.to_bits())),
+                clean
+                    .ray_interval(ray)
+                    .map(|(c, d)| (c.to_bits(), d.to_bits())),
+                "{kind:?}"
+            );
+            let p = centre + rng.unit_vec() * 0.6;
+            assert_eq!(stroked.contains(p), clean.contains(p), "{kind:?}");
+        }
+    }
+}
+
+/// At the seam where the swept ball's end sphere and its cylinder both read zero, the first
+/// piece in the list (the sphere, with its radial normal) wins; an unknown kind falls back to `+Z`.
+#[test]
+fn outward_normal_breaks_seam_ties_by_piece_order_and_falls_back_for_an_unknown_kind() {
+    let swept =
+        ToolPrimitive::ball(Vec3::ZERO, 0.25).with_sweep(ToolSweep::AlongAxis, 0.5, Vec3::ZERO);
+    assert_eq!(swept.outward_normal(Vec3::new(0.25, 0.0, 0.5)), Vec3::X);
+
+    let mut unknown = base_tool(ToolKind::Ball);
+    unknown.kind = 9;
+    assert_eq!(unknown.outward_normal(Vec3::ZERO), Vec3::Z);
+}
+
+/// Checks `tool.ray_interval(ray)` against `contains` at samples along the ray.
+fn assert_interval_matches_contains(tool: &ToolPrimitive, ray: Ray, label: &str) {
+    let interval = tool.ray_interval(ray);
+    let scale = tool.origin[3].max(tool.profile[0]).max(tool.profile[1]);
+    for i in 0..200u32 {
+        let t = 6.0 * (i as f32 + 0.5) / 200.0;
+        let p = ray.origin + ray.dir * t;
+        if tool.boundary_gap(p) < 1e-3 * scale {
+            continue;
+        }
+        let inside = interval.is_some_and(|(c, d)| t >= c && t <= d);
+        assert_eq!(
+            inside,
+            tool.contains(p),
+            "{label}: t={t} interval={interval:?}"
+        );
+    }
+}
+
+#[test]
+fn a_ray_parallel_to_a_generator_takes_the_linear_branch() {
+    // Generators of this frustum rise 0.2 in radius per unit of axis; a ray in the
+    // x-z plane along `(0.2, 0, 1)` is parallel to the +x one, and starts at
+    // x = -0.3 so that it crosses the whole cap range inside the cone.
+    let tool = ToolPrimitive::frustum(Vec3::ZERO, Vec3::Z, 0.2, 0.4, 0.5);
+    let ray = Ray {
+        origin: Vec3::new(-0.3, 0.0, -2.0),
+        dir: Vec3::new(0.2, 0.0, 1.0).normalize(),
+    };
+    let (lo, hi) = tool.ray_interval(ray).expect("the ray crosses the frustum");
+    assert!(hi > lo);
+    assert_interval_matches_contains(&tool, ray, "parallel to a generator");
+}
+
+#[test]
+fn a_tangent_ray_reports_no_interval() {
+    let tool = ToolPrimitive::ball(Vec3::ZERO, 0.5);
+    let ray = Ray {
+        origin: Vec3::new(0.5, 0.0, -2.0),
+        dir: Vec3::Z,
+    };
+    assert_eq!(tool.ray_interval(ray), None);
+}
+
+#[test]
+fn a_ray_steeper_than_the_cone_keeps_the_whole_cap_range() {
+    // The axis ray never leaves the double cone: no roots, the cap range is inside.
+    let ray = Ray {
+        origin: Vec3::new(0.0, 0.0, -2.0),
+        dir: Vec3::Z,
+    };
+    let (lo, hi) = interval::frustum_interval(ray, Vec3::ZERO, Vec3::Z, 0.5, 0.2, 0.4)
+        .expect("the axis ray is inside");
+    assert!(
+        (lo - 1.5).abs() < 1e-5 && (hi - 2.5).abs() < 1e-5,
+        "{lo} {hi}"
+    );
+}
+
+#[test]
+fn a_ray_along_the_sweep_direction_crosses_the_wedge_and_its_end_cylinders() {
+    let ray = Ray {
+        origin: Vec3::new(-2.0, 0.0, 0.0),
+        dir: Vec3::X,
+    };
+    let (lo, hi) = interval::wedge_interval(ray, Vec3::ZERO, Vec3::Z, Vec3::X, 0.5, 0.25, 0.3, 0.3)
+        .expect("the ray runs through the wedge");
+    assert!(
+        (lo - 1.75).abs() < 1e-5 && (hi - 2.25).abs() < 1e-5,
+        "{lo} {hi}"
+    );
+
+    let tool = ToolPrimitive::cylinder(Vec3::ZERO, Vec3::Z, 0.3, 0.5).with_sweep(
+        ToolSweep::AcrossAxis,
+        0.25,
+        Vec3::X,
+    );
+    let (lo, hi) = tool.ray_interval(ray).expect("the swept tool is hit");
+    assert!(
+        (lo - 1.45).abs() < 1e-4 && (hi - 2.55).abs() < 1e-4,
+        "{lo} {hi}"
+    );
+    assert_interval_matches_contains(&tool, ray, "swept cylinder along its sweep");
+}
+
+#[test]
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "the radii sit 0.9e-6 and 1.1e-6 either side of the tolerance, so the rounding of the separate multiply and add is part of the test"
+)]
+fn validate_tolerances_sit_where_the_docs_say() {
+    let good = ToolPrimitive::cylinder(Vec3::ZERO, Vec3::Z, 0.3, 0.5);
+
+    let mut t = good;
+    t.axis[2] = 1.0 + 0.9e-4;
+    assert_eq!(t.validate(), Ok(()));
+    t.axis[2] = 1.0 + 1.1e-4;
+    assert_eq!(t.validate(), Err(ToolPrimitiveError::AxisNotUnit));
+
+    let across = good.with_sweep(ToolSweep::AcrossAxis, 0.3, Vec3::X);
+    let mut t = across;
+    t.sweep_dir[2] = 0.9e-4;
+    assert_eq!(t.validate(), Ok(()));
+    t.sweep_dir[2] = 1.1e-4;
+    assert_eq!(t.validate(), Err(ToolPrimitiveError::AxisNotUnit));
+
+    let radius = good.origin[3];
+    let mut t = good;
+    t.profile[1] = radius + 0.9e-6 * radius;
+    assert_eq!(t.validate(), Ok(()));
+    t.profile[1] = radius + 1.1e-6 * radius;
+    assert_eq!(t.validate(), Err(ToolPrimitiveError::InconsistentRadii));
+}

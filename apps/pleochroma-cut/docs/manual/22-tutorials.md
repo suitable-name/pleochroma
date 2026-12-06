@@ -259,7 +259,7 @@ Section **Meets, Relations and Concave Tiers**:
   Standard Round Brilliant, whose crown and pavilion each keep other tiers with an exact
   scale value, so the stone still solves when one tier leaves its depth to the solver.
 - **Meets in Millimeters** states a depth, a table width and a girdle thickness in
-  millimeters, after giving the stone a girdle diameter.
+  millimeters, after giving the stone a girdle width.
 - **Pin to Mast** freezes the depth the solver found as an exact scale value. It also
   starts from the Standard Round Brilliant.
 - **Adopt Imported Meets** switches the tiers of an imported design from pinned depths to
@@ -287,7 +287,7 @@ Section **Solving and Checking**:
   as one undo step.
 - **The Preform Tab** reads the stone's proportions, changes the rough's size and solves
   again.
-- **Yield and Carat Weight** sets the material and the girdle diameter and reads the yield
+- **Yield and Carat Weight** sets the material and the girdle width and reads the yield
   and the carat weight.
 
 Section **Improving a Design**:
@@ -331,7 +331,7 @@ Section **Materials and Color**:
 - **Custom Materials** defines a material with the Material Editor's two sliders.
 - **Materials from Coefficients** types a Sellmeier or Cauchy curve and reads its
   readout and warnings.
-- **Stone Effects** adds haze, a frosted girdle, rounded edges and a stone width to the
+- **Stone Effects** adds haze, a frosted girdle, rounded edges and a girdle width to the
   picture, and shows each one in the Path-Traced view.
 - **Make a Watermelon Tourmaline** gives a custom material a Watermelon Color Pattern in
   the Color Pattern Editor (**Start From...**, then Watermelon), picks its colors with
@@ -578,5 +578,5 @@ browser) and **Reset Tutorial Progress** (in Preferences) clear the Done marks.
   **Skip Step**. It appears in place of **Next** on a step the program cannot do for you,
   and after **Next** has tried and the step is still open.
 - **Next does not guess.** It types only the values the step lists. A step that leaves a
-  value to you (the girdle diameter of your own stone, a file to open, a facet to drag)
+  value to you (the girdle width of your own stone, a file to open, a facet to drag)
   shows **Skip Step** instead.

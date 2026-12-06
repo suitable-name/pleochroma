@@ -288,7 +288,7 @@ Without --keep-look the table also says whether each candidate keeps the design'
   --preset NAME      balanced (default), brilliance, low-windowing, low-extinction,
                      keep-weight, lighten-dark or intensify-pale. The last two also steer the
                      face-up tone (lighter, or a stronger color) of a colored material,
-                     sized by the design's girdle diameter.
+                     sized by the design's girdle width.
   --budget N         Evaluations of the coordinate stage (default 800), shared by all starts.
   --starts N         Starting arrangements to try, 1 to 32 (default 8). Each start gets at least
                      four sweeps of the free tiers; a budget too small for that runs fewer
@@ -321,8 +321,9 @@ Without --keep-look the table also says whether each candidate keeps the design'
 
 const EXPLORE: &str = "\
 Usage: pleochroma-cli explore <design> [--material NAME | --ri N]
-                              [--budget quick|standard|thorough] [--rate-tilt 30|90]
-                              [--paths N] [--seed N] [--moves LIST] [--block pavilion|crown]
+                              [--budget quick|standard|thorough] [--steps N]
+                              [--rate-tilt 30|90] [--paths N] [--seed N] [--moves LIST]
+                              [--block pavilion|crown]
                               [--keep-outline yes|no] [--keep-meets yes|no]
                               [--add-facets yes|no] [--remove-merge yes|no]
                               [--table-crown yes|no]
@@ -347,7 +348,12 @@ there is no --lighting. explore takes one design.
   --ri N            Score in a material of this refractive index.
   --budget SIZE     quick, standard (default) or thorough: how many designs are tried and how far
                     each is refined. Quick tries at most six move types and does not refine.
-  --rate-tilt DEG   The range the tilt is rated over, 30 (default) or 90 degrees from table up.
+                    Quick makes one move per path, standard up to three and thorough up to five.
+  --steps N         The most moves one path holds, 1 to 5 (default: the run size's own). Each
+                    step carries the best designs of the step before on and tries moves on them.
+                    The JSON lists every step of a path in steps, and the progress lines name
+                    the step.
+  --rate-tilt DEG  The range the tilt is rated over, 30 (default) or 90 degrees from table up.
                     The tilt rows are headed \"Rated tilt, to ±30°\" (or ±90°), and the JSON and
                     the CSV carry tilt_rating_range_deg. There is no --tilt-range: the displayed
                     tilt average of a path is metrics --tilt --tilt-range DEG on the design
@@ -478,7 +484,7 @@ that still have no meet point:
   P2  0.7662 -> 0.7598  (moved 0.03 mm, now meets P1, G1)
   Cut away by the snap: P3 (all 10 facets) and C3 (3 of 10 facets)
   Still no meet point: T (0.83 mm off)
-Distances are in millimeters when the design has a girdle diameter, else a share of the
+Distances are in millimeters when the design has a girdle width, else a share of the
 stone's size (1.2 % of the stone's size).
 
 The nearest point can be another point than the designer meant, and the new depths can cut
@@ -504,7 +510,7 @@ validate).
 Exit codes: 0 every tier but the anchors meets a point and nothing was cut away;
 4 some tier still has no meet point, or the snap cut facets away (the snapped design is
 still written); 1 the command line is wrong, or --max-move is given for a design without a
-girdle diameter; 2 the design does not solve or close, before or after the snap, or the snap
+girdle width; 2 the design does not solve or close, before or after the snap, or the snap
 would break the stone (nothing is written); 3 a file could not be read or written.
 ";
 
@@ -1331,7 +1337,7 @@ mod tests {
             "its depth (\"Cut to depth 2.81 mm.\")",
             "Still no meet point: T (0.83 mm off)",
             "(moved 0.03 mm, now meets P1, G1)",
-            "girdle diameter",
+            "girdle width",
             "nothing is written",
             "4 some tier still has no meet point, or the snap cut facets away",
             "Cut away by the snap: P3 (all 10 facets) and C3 (3 of 10 facets)",

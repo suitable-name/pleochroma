@@ -156,7 +156,7 @@ impl EventWavefrontRenderer {
         let packed = pack_planes_and_tools(scene.planes, tools);
         let kernels =
             needed_kernels_with_surface(material_class, scene, self.surface.needs_ground_arm());
-        self.reset_timing_for(scene, &packed, material_class, kernels.len());
+        self.reset_timing_for(scene, &packed, material_class, &kernels);
         self.check_uncaptured_error()?;
 
         let pixels = live_pixel_indices(live);

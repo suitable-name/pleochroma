@@ -45,6 +45,11 @@ const FRAME_ROTATION_ULP_BUDGET: u32 = 16;
 /// sweep's `2 * psi` reaches `+-4 PI`. Measured
 /// differences stay below 9.3e-6, while a wrong matrix (a transposed rotation, a swapped
 /// sign) is off by up to `2 * |sin(2 * psi)|`, far above this floor.
+///
+/// The 9.3e-6 figure is a measurement on one adapter and driver (not recorded here; the owner
+/// notes it with the next measurement). The sweep is kept at `+-2 PI` because production psi
+/// comes from `atan2` and reaches `|2 * psi| <= 2 PI`. A failure on a new driver means
+/// re-measuring this floor, not a bug in the matrix.
 const FRAME_ROTATION_ABS_FLOOR: f32 = 1e-5;
 
 fn build_frame_rotation_cases() -> Vec<FrameRotationCase> {

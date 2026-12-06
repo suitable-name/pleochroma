@@ -226,7 +226,7 @@ pub enum Perform {
     },
     /// The Stone tab: pick this material (it applies at once).
     Material(String),
-    /// The Preform tab: type this Girdle Diameter and press Enter (the yield inputs apply on Enter
+    /// The Preform tab: type this Girdle Width and press Enter (the yield inputs apply on Enter
     /// or when the field is left).
     Yield {
         /// The girdle diameter in millimetres.

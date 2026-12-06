@@ -116,9 +116,12 @@ impl Cplx {
             im: r * theta.sin(),
         };
         if out.re < 0.0 {
+            // A principal root never has `re < 0`: this is `cos(pi/2)` rounding noise next to
+            // the negative real axis, where `im` is the forward (positive) branch whichever
+            // side of the axis the input sits on. Both parts take their magnitude.
             out = Self {
                 re: -out.re,
-                im: -out.im,
+                im: out.im.abs(),
             };
         }
         if out.re.abs() < 1e-9 && out.im < 0.0 {
@@ -248,5 +251,59 @@ impl std::ops::Add for CVec3 {
     #[inline]
     fn add(self, o: Self) -> Self {
         Self::add(self, o)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cplx;
+
+    #[test]
+    fn a_negative_real_root_is_pure_imaginary_and_a_positive_one_is_real() {
+        let evanescent = Cplx { re: -4.0, im: 0.0 }.sqrt_forward_branch();
+        assert_eq!(
+            (evanescent.re.to_bits(), evanescent.im.to_bits()),
+            (0.0f32.to_bits(), 2.0f32.to_bits())
+        );
+        let propagating = Cplx::re(4.0).sqrt_forward_branch();
+        assert_eq!(
+            (propagating.re.to_bits(), propagating.im.to_bits()),
+            (2.0f32.to_bits(), 0.0f32.to_bits())
+        );
+    }
+
+    #[test]
+    fn a_slightly_complex_negative_input_keeps_the_forward_branch() {
+        let root = Cplx {
+            re: -4.0,
+            im: 1.0e-3,
+        }
+        .sqrt_forward_branch();
+        assert!(root.re >= 0.0 && root.im > 0.0, "{root:?}");
+    }
+
+    #[test]
+    fn a_tiny_imaginary_part_next_to_the_negative_real_axis_keeps_the_forward_branch() {
+        for im in [1.0e-30f32, -1.0e-30] {
+            let root = Cplx { re: -4.0, im }.sqrt_forward_branch();
+            assert!(root.re >= 0.0 && root.re < 1.0e-6, "im = {im}: {root:?}");
+            assert!((root.im - 2.0).abs() < 1.0e-5, "im = {im}: {root:?}");
+        }
+    }
+
+    #[test]
+    fn the_square_root_squares_back_on_a_grid_with_a_non_negative_real_part() {
+        for re in [-3.0f32, -0.5, 0.5, 3.0] {
+            for im in [-3.0f32, -0.5, 0.5, 3.0] {
+                let z = Cplx { re, im };
+                let w = z.sqrt_forward_branch();
+                assert!(w.re >= 0.0, "z = {z:?}: root {w:?}");
+                let back = w.mul(w).sub(z);
+                assert!(
+                    back.re.abs() < 1e-5 && back.im.abs() < 1e-5,
+                    "z = {z:?}: root {w:?} squares to a gap {back:?}"
+                );
+            }
+        }
     }
 }

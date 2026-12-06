@@ -2,7 +2,7 @@
 //! whose header values `.asc` would reject, and facets or vertices missing a required
 //! attribute.
 
-use super::{GCS_OCTABAR_X_EXCERPT, GCS_SPEC_EXAMPLE};
+use super::{GCS_SPEC_EXAMPLE, gcs_octabar_x_excerpt};
 use crate::{
     asc::{AscParseError, AscSchedule, parse_asc, to_asc_string},
     gcs::{
@@ -82,8 +82,11 @@ fn non_finite_numbers_are_rejected_with_a_typed_error() {
     }
 }
 
-/// A finite but huge number overflows the first product it meets (`angle * teeth`, an
-/// `n·v` sum), so it is rejected at parse like `nan`.
+/// A finite but huge number could overflow the first product it meets (an `n·v` sum), so
+/// every numeric attribute is bounded: `MAX_MAGNITUDE` (1e6, in `parse.rs`) rejects `2e6`
+/// like `nan`. A stored `index_angle` is the exception in kind only: `GcsFacet::index`
+/// reduces it mod 360 first, so `index_angle * 96` would not overflow (see the next test),
+/// but the bound still applies at parse.
 #[test]
 fn huge_finite_numbers_are_rejected_with_a_typed_error() {
     for huge in ["1e307", "-1e307", "2e6"] {
@@ -95,7 +98,7 @@ fn huge_finite_numbers_are_rejected_with_a_typed_error() {
             ),
             "tier depth {huge}"
         );
-        // A flat facet reads its stored index angle: `index_angle * 96` would be infinite.
+        // A flat facet reads its stored index angle; the bound rejects it here.
         let facet = format!(r#"nx="0" ny="0" nz="1" index_angle="{huge}""#);
         assert!(
             matches!(
@@ -185,7 +188,8 @@ fn a_design_with_non_finite_numbers_converts_to_a_writable_schedule() {
 /// read as that end.
 #[test]
 fn a_tier_angle_outside_zero_to_one_eighty_is_rejected() {
-    for bad in ["181", "-1", "360", "-90"] {
+    // 180.0015 and -0.0015 lie beyond `ANGLE_TOLERANCE` (1e-3, `parse.rs`).
+    for bad in ["181", "-1", "360", "-90", "180.0015", "-0.0015"] {
         let tier = format!(r#"angle="{bad}" depth="0.5""#);
         assert!(
             matches!(
@@ -200,6 +204,8 @@ fn a_tier_angle_outside_zero_to_one_eighty_is_rejected() {
         ("0", 0.0),
         ("180.00000000000003", 180.0),
         ("-0.00000000000001", 0.0),
+        ("180.0005", 180.0),
+        ("-0.0005", 0.0),
     ] {
         let tier = format!(r#"angle="{text}" depth="0.5""#);
         let design = parse_gcs(&file_with(&tier, FACET, VERTEX)).expect("an end of the range");
@@ -253,7 +259,10 @@ fn mis_nested_markup_is_an_error() {
     );
     assert_eq!(
         parse_gcs(&unclosed_facet).map(|_| ()),
-        Err(GcsParseError::UnterminatedElement { name: "facet" })
+        Err(GcsParseError::UnterminatedElement {
+            name: "facet",
+            line: 2
+        })
     );
     let unclosed_tier = format!(
         r#"<GemCutStudio version="1000"><index gear="96"/>
@@ -262,13 +271,19 @@ fn mis_nested_markup_is_an_error() {
     );
     assert_eq!(
         parse_gcs(&unclosed_tier).map(|_| ()),
-        Err(GcsParseError::UnterminatedElement { name: "tier" })
+        Err(GcsParseError::UnterminatedElement {
+            name: "tier",
+            line: 2
+        })
     );
     let unclosed_render = r#"<GemCutStudio version="1000"><index gear="96"/>
         <render refractive_index="1.5"><color r="1"/></GemCutStudio>"#;
     assert_eq!(
         parse_gcs(unclosed_render).map(|_| ()),
-        Err(GcsParseError::UnterminatedElement { name: "render" })
+        Err(GcsParseError::UnterminatedElement {
+            name: "render",
+            line: 2
+        })
     );
 }
 
@@ -294,14 +309,18 @@ fn the_content_of_an_unknown_wrapper_is_read_in_its_place() {
 /// attribute's value.
 #[test]
 fn an_attribute_without_a_quoted_value_is_malformed() {
-    for tier in [
-        r#"angle=30 depth="0.5""#,
-        r#"angle depth="0.5""#,
-        r#"angle="30" depth"#,
+    for (tier, bad_key) in [
+        (r#"angle=30 depth="0.5""#, "angle"),
+        (r#"angle depth="0.5""#, "angle"),
+        (r#"angle="30" depth"#, "depth"),
     ] {
         let result = parse_gcs(&file_with(tier, FACET, VERTEX));
+        // The tier sits on line 2 of `file_with`.
         assert!(
-            matches!(result, Err(GcsParseError::MalformedAttribute { .. })),
+            matches!(
+                result,
+                Err(GcsParseError::MalformedAttribute { line: 2, ref key }) if key == bad_key
+            ),
             "{tier}: {:?}",
             result.map(|_| ())
         );
@@ -333,15 +352,157 @@ fn non_finite_index_and_render_attributes_are_rejected() {
         parse_gcs(index),
         Err(GcsParseError::IndexAttributeNotNumeric { attr: "gear", .. })
     ));
-    let render = r#"<GemCutStudio version="1000"><index gear="96"/>
-        <render refractive_index="inf"/></GemCutStudio>"#;
-    assert!(matches!(
-        parse_gcs(render),
-        Err(GcsParseError::RenderAttributeNotNumeric {
-            attr: "refractive_index",
-            ..
-        })
-    ));
+    for key in ["refractive_index", "dispersion", "clarity", "density"] {
+        let render = format!(
+            r#"<GemCutStudio version="1000"><index gear="96"/>
+        <render {key}="inf"/></GemCutStudio>"#
+        );
+        assert!(
+            matches!(
+                parse_gcs(&render),
+                Err(GcsParseError::RenderAttributeNotNumeric { attr, .. }) if attr == key
+            ),
+            "render {key}"
+        );
+    }
+    for key in ["r", "g", "b"] {
+        let render = format!(
+            r#"<GemCutStudio version="1000"><index gear="96"/>
+        <render refractive_index="1.5"><color {key}="nan"/></render></GemCutStudio>"#
+        );
+        assert!(
+            matches!(
+                parse_gcs(&render),
+                Err(GcsParseError::ColorAttributeNotNumeric { attr, .. }) if attr == key
+            ),
+            "color {key}"
+        );
+    }
+}
+
+/// A second `<index>`, `<render>`, `<info>` or `<color>` replaces the first: the last
+/// wins, and each override is warned about once.
+#[test]
+fn duplicate_elements_override_with_a_warning() {
+    let two_colors = r#"<GemCutStudio version="1000"><index gear="96"/>
+        <render refractive_index="1.5"><color r="0.1" g="0.1" b="0.1"/><color r="0.9" g="0.8" b="0.7"/></render></GemCutStudio>"#;
+    let design = parse_gcs(two_colors).expect("two colors parse");
+    let color = design.render.expect("the render").color;
+    assert_eq!((color.r, color.g, color.b), (0.9, 0.8, 0.7));
+    assert_eq!(design.warnings.len(), 1, "{:?}", design.warnings);
+    assert!(design.warnings[0].contains("duplicate <color>"));
+
+    let two_indexes =
+        r#"<GemCutStudio version="1000"><index gear="64"/><index gear="96"/></GemCutStudio>"#;
+    let design = parse_gcs(two_indexes).expect("two indexes parse");
+    assert_eq!(design.index.gear, 96);
+    assert_eq!(design.warnings.len(), 1, "{:?}", design.warnings);
+    assert!(design.warnings[0].contains("duplicate <index>"));
+
+    let two_renders = r#"<GemCutStudio version="1000"><index gear="96"/>
+        <render refractive_index="1.5"/><render refractive_index="1.7"/></GemCutStudio>"#;
+    let design = parse_gcs(two_renders).expect("two renders parse");
+    assert_eq!(design.render.expect("the render").refractive_index, 1.7);
+    assert_eq!(design.warnings.len(), 1, "{:?}", design.warnings);
+
+    let two_infos = r#"<GemCutStudio version="1000"><index gear="96"/>
+        <info title="first"/><info title="second"/></GemCutStudio>"#;
+    let design = parse_gcs(two_infos).expect("two infos parse");
+    assert_eq!(
+        design.info.expect("the info").title.as_deref(),
+        Some("second")
+    );
+    assert_eq!(design.warnings.len(), 1, "{:?}", design.warnings);
+}
+
+/// Tags after the closing `</GemCutStudio>` are not read; one warning says so.
+#[test]
+fn tags_after_the_root_close_are_ignored_with_a_warning() {
+    let content = format!(
+        r#"{}<tier angle="1" depth="1"/>"#,
+        file_with(TIER, FACET, VERTEX)
+    );
+    let design = parse_gcs(&content).expect("trailing tags are tolerated");
+    assert_eq!(design.tiers.len(), 1, "the trailing tier must not be read");
+    assert_eq!(design.warnings.len(), 1, "{:?}", design.warnings);
+    assert!(design.warnings[0].contains("1 tag(s) after </GemCutStudio> ignored"));
+}
+
+/// A fractional `<index>` integer is read as the nearest whole number, with a warning
+/// (it is never rejected: existing files keep opening).
+#[test]
+fn a_fractional_index_integer_is_rounded_with_a_warning() {
+    let content = r#"<GemCutStudio version="1000"><index gear="64.5"/></GemCutStudio>"#;
+    let design = parse_gcs(content).expect("a fractional gear still parses");
+    assert_eq!(design.index.gear, 65);
+    assert_eq!(design.warnings.len(), 1, "{:?}", design.warnings);
+    assert!(design.warnings[0].contains("not a whole number"));
+
+    let whole = r#"<GemCutStudio version="1000"><index gear="64.0"/></GemCutStudio>"#;
+    assert_eq!(
+        parse_gcs(whole).expect("parses").warnings,
+        Vec::<String>::new()
+    );
+}
+
+/// A lone carriage return (a classic Mac line ending, which the decoder leaves alone)
+/// counts as a line break in the line numbers.
+#[test]
+fn a_lone_carriage_return_counts_as_a_line_break() {
+    let content = "<GemCutStudio version=\"1000\">\r<index gear=\"96\"/>\r<tier angle=\"30\"";
+    assert_eq!(
+        parse_gcs(content).map(|_| ()),
+        Err(GcsParseError::UnterminatedTag { line: 3 })
+    );
+    // A CRLF pair is one break.
+    let crlf = "<GemCutStudio version=\"1000\">\r\n<index gear=\"96\"/>\r\n<tier angle=\"30\"";
+    assert_eq!(
+        parse_gcs(crlf).map(|_| ()),
+        Err(GcsParseError::UnterminatedTag { line: 3 })
+    );
+}
+
+/// Attributes need not be separated by whitespace; tolerated on purpose.
+#[test]
+fn attributes_without_separating_whitespace_read_as_two() {
+    let design = parse_gcs(&file_with(r#"angle="30"depth="0.5""#, FACET, VERTEX))
+        .expect("glued attributes are tolerated");
+    assert_eq!(design.tiers[0].angle_deg, 30.0);
+    assert_eq!(design.tiers[0].depth, 0.5);
+}
+
+/// A negative `depth` is stored as its magnitude in the `.asc` schedule, with a warning.
+#[test]
+fn a_negative_depth_converts_to_a_positive_mast_with_a_warning() {
+    let design = parse_gcs(&file_with(r#"angle="30" depth="-0.5""#, FACET, VERTEX))
+        .expect("a negative depth parses");
+    assert_eq!(design.tiers[0].depth, -0.5);
+    let schedule = gcs_to_asc_schedule(&design);
+    assert_eq!(schedule.tiers[0].mast, 0.5);
+    let warned = schedule
+        .warnings
+        .iter()
+        .filter(|w| w.contains("negative depth"))
+        .count();
+    assert_eq!(warned, 1, "{:?}", schedule.warnings);
+}
+
+/// `shape`, `size_min` and `size_max` have no `.asc` home: one warning names those present.
+#[test]
+fn info_attributes_without_an_asc_home_are_named_in_one_warning() {
+    let content = r#"<GemCutStudio version="1000"><index gear="96"/>
+        <tier angle="40" depth="0.9" name="C1"><facet nx="0" ny="-0.64" nz="0.77"/></tier>
+        <render refractive_index="1.5"/>
+        <info shape="Octagon" size_min="5" ri_min="1.7"/></GemCutStudio>"#;
+    let schedule = gcs_to_asc_schedule(&parse_gcs(content).expect("parses"));
+    let notes: Vec<&String> = schedule
+        .warnings
+        .iter()
+        .filter(|w| w.contains("not carried into .asc"))
+        .collect();
+    assert_eq!(notes.len(), 1, "{:?}", schedule.warnings);
+    assert!(notes[0].contains("shape, size_min"), "{}", notes[0]);
+    assert!(!notes[0].contains("size_max"), "{}", notes[0]);
 }
 
 /// The search for the `;` ending an entity is bounded, so a run of ampersands decodes
@@ -356,7 +517,9 @@ fn a_hundred_thousand_ampersands_decode_in_linear_time() {
         let start = Instant::now();
         let design = parse_gcs(&content).expect("an ampersand flood still parses");
         let elapsed = start.elapsed();
-        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
+        // Linear time is a millisecond or two; a quadratic scan of 100 000 ampersands would
+        // take minutes, so a generous bound still separates the two on a loaded machine.
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
         let title = design.info.and_then(|info| info.title).expect("the title");
         assert_eq!(title, format!("{amps}{tail}"));
     }
@@ -378,10 +541,12 @@ fn entities_decode_within_the_search_window_only() {
 
 #[test]
 fn converted_fixtures_reparse_as_asc() {
-    for (name, text) in [
-        ("octabar excerpt", GCS_OCTABAR_X_EXCERPT),
-        ("spec example", GCS_SPEC_EXAMPLE),
-    ] {
+    let octabar = gcs_octabar_x_excerpt();
+    let mut fixtures = vec![("spec example", GCS_SPEC_EXAMPLE)];
+    if let Some(text) = &octabar {
+        fixtures.insert(0, ("octabar excerpt", text.as_str()));
+    }
+    for (name, text) in fixtures {
         let schedule = gcs_to_asc_schedule(&parse_gcs(text).expect(name));
         let reparsed = reparse(&schedule);
         assert_eq!(reparsed.tiers.len(), schedule.tiers.len(), "{name}");

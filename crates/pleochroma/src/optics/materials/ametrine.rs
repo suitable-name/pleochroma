@@ -33,7 +33,8 @@ pub const AMETRINE_AMETHYST_FE_PPMA: f64 = 28.7;
 ///
 /// No measurement anchors this strength: the catalogue has no iron measurement of an ametrine's
 /// citrine sector, and the conversion fractions are treatment yields. At this iron the half
-/// matches the Citrine built-in's color, and the amethyst half stays at the measured Anahi iron.
+/// is close to the Citrine built-in's color: that entry is a fitted band table, this half a
+/// catalogue recipe, matched by eye and held to a hue window by `tests/ametrine.rs`. The amethyst half stays at the measured Anahi iron.
 /// More iron makes most of the stone orange, since most light crosses both halves; less iron
 /// tips the stone toward pink.
 pub const AMETRINE_CITRINE_FE_PPMA: f64 = 11.0;

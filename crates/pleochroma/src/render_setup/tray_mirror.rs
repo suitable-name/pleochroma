@@ -33,6 +33,43 @@ impl TrayMirrorOff {
     }
 }
 
+/// Why a scene is outside the tray's scope (shared by the Stone Shadow and the Tray Reflection).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayScopeOff {
+    /// An HDR panorama.
+    Hdr,
+    /// The ASET contrast view.
+    Aset,
+    /// A UV lamp.
+    UvLamp,
+    /// A studio light without a lit backdrop (As Lit).
+    NoBackdrop,
+}
+
+/// Checks that the scene is a studio light with a lit backdrop, in the order the scope is judged.
+///
+/// # Errors
+/// Returns the first restriction the scene hits: not a studio light, ASET, a UV lamp, or a
+/// backdrop that is NaN or not above 0.
+pub fn tray_scope(environment: EnvironmentSource<'_>) -> Result<(), TrayScopeOff> {
+    let EnvironmentSource::Studio {
+        preset, backdrop, ..
+    } = environment
+    else {
+        return Err(TrayScopeOff::Hdr);
+    };
+    if preset == LightingPreset::Aset {
+        return Err(TrayScopeOff::Aset);
+    }
+    if preset.is_uv_lamp() {
+        return Err(TrayScopeOff::UvLamp);
+    }
+    if backdrop.is_nan() || backdrop <= 0.0 {
+        return Err(TrayScopeOff::NoBackdrop);
+    }
+    Ok(())
+}
+
 /// The mirror for this stone at head-on reflectance `reflection`.
 ///
 /// `Ok(None)` when `reflection` is 0 (or not above 0, NaN included): the reflection is off and
@@ -53,16 +90,7 @@ pub fn tray_mirror_for(
     if reflection.is_nan() || reflection <= 0.0 {
         return Ok(None);
     }
-    let EnvironmentSource::Studio {
-        preset, backdrop, ..
-    } = environment
-    else {
-        return Err(TrayMirrorOff::NeedsStudioBackdrop);
-    };
-    if preset == LightingPreset::Aset || preset.is_uv_lamp() || backdrop.is_nan() || backdrop <= 0.0
-    {
-        return Err(TrayMirrorOff::NeedsStudioBackdrop);
-    }
+    tray_scope(environment).map_err(|_| TrayMirrorOff::NeedsStudioBackdrop)?;
     let plane_y = tray_plane_y(geom).ok_or(TrayMirrorOff::DegenerateStone)?;
     TrayMirror::new(plane_y, reflection)
         .map(Some)

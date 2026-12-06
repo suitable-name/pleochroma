@@ -297,6 +297,7 @@ fn run_recoupling_trials(
         compat: [u8::MAX; NUM_CHANNELS],
         split_mis_weight: 1.0,
         direction_match: DirectionMatch::default(),
+        spectral_bases: ctx.lambdas.map(crate::renderer::env_map::SpectralBasis::at),
     };
     let nee = NeeContext {
         environment: env,

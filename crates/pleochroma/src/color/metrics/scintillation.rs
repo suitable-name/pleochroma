@@ -403,3 +403,33 @@ pub fn scintillation_yaw_term_for_calibration(
         .mul_add(yaw_pct - rock_pct, rock.scintillation_pct)
         .clamp(0.0, 100.0)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        geometry::{cuts::StandardGemCuts, tool::StoneGeometry},
+        optics::raytracer::LightingPreset,
+    };
+
+    /// The calibration pass takes the yaw-minus-rock difference on the assumption that its rock
+    /// value is the temporal term of the main pass, bit for bit.
+    #[test]
+    fn the_calibration_rock_value_is_the_main_passes_temporal_term() {
+        let planes = StandardGemCuts::standard_round_brilliant();
+        let material = GemMaterial::diamond();
+        let environment = LightingPreset::RingLights.studio(1.0, 0.85, 0.95);
+        let prepared =
+            PreparedEval::new(StoneGeometry::planes_only(&planes), &material, environment)
+                .expect("a stone with planes prepares");
+        for (yaw, pitch) in [(0.0, std::f32::consts::FRAC_PI_2), (0.6, 0.45)] {
+            let (_, rock_pct) = temporal_pcts_yaw_and_rock(&prepared, yaw, pitch);
+            let main_pct = super::super::evaluate::main_pass_temporal_pct(&prepared, yaw, pitch);
+            assert_eq!(
+                rock_pct.to_bits(),
+                main_pct.to_bits(),
+                "pose ({yaw}, {pitch})"
+            );
+        }
+    }
+}

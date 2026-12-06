@@ -34,6 +34,25 @@ fn by_name_round_trips_every_builtin_material() {
         );
     }
 }
+/// The case-insensitive substring test compares bytes, which is only right for ASCII names.
+#[test]
+fn every_builtin_name_is_ascii() {
+    for m in GemMaterial::all_materials() {
+        assert!(m.name.is_ascii(), "{}", m.name);
+    }
+}
+/// By-name edges: letter case inside a longer query, punctuation around the name, and a full
+/// material name beating an alias in the same query.
+#[test]
+fn by_name_edges_inner_case_punctuation_and_alias_order() {
+    let m = GemMaterial::by_name("fine BLUE sApPhIrE").expect("inner-word case");
+    assert_eq!(m.name, "Sapphire");
+    let m = GemMaterial::by_name("(Sapphire)!").expect("punctuation");
+    assert_eq!(m.name, "Sapphire");
+    let m = GemMaterial::by_name("Sphene Cubic Zirconia").expect("a name beats an alias");
+    assert_eq!(m.name, "Cubic Zirconia");
+    assert!(GemMaterial::by_name("").is_none());
+}
 /// The substring fallback is what lets a diagram title carry extra words.
 #[test]
 fn by_name_still_matches_a_name_embedded_in_a_longer_string() {

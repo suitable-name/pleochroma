@@ -19,8 +19,8 @@ android {
         applicationId = "com.indicatrixsuite.mobile"
         minSdk = 28
         targetSdk = 37
-        versionCode = 20
-        versionName = "0.12.3"
+        versionCode = 21
+        versionName = "0.12.4"
 
         ndk {
             abiFilters += rustAbis

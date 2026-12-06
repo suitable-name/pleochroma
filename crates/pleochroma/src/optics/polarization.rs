@@ -348,6 +348,55 @@ mod frame_rotation_tests {
     }
 }
 
+#[cfg(test)]
+mod fresnel_transmission_tests {
+    use super::*;
+
+    /// At a vanishing incidence cosine the guard keeps every entry finite, and with a zero
+    /// transmitted cosine they are all zero.
+    #[test]
+    fn the_grazing_guard_keeps_the_matrix_finite_and_zero() {
+        let m = MuellerMatrix::fresnel_transmission(1.0, 1.5, 0.0, 0.0, 0.0, 0.0);
+        for value in m.to_cols_array() {
+            assert!(value.is_finite(), "{value}");
+            assert_eq!(value, 0.0);
+        }
+    }
+
+    /// At n 1 to 1.5 and 45 degrees the off-diagonal and the U/V entries follow the
+    /// closed-form amplitude coefficients.
+    #[test]
+    fn the_matrix_follows_the_closed_form_at_forty_five_degrees() {
+        let (n1, n2) = (1.0f32, 1.5f32);
+        let cos_i = std::f32::consts::FRAC_1_SQRT_2;
+        let sin_t = std::f32::consts::FRAC_1_SQRT_2 / n2;
+        let cos_t = sin_t.mul_add(-sin_t, 1.0).sqrt();
+        let t_s = 2.0 * n1 * cos_i / n1.mul_add(cos_i, n2 * cos_t);
+        let t_p = 2.0 * n1 * cos_i / n2.mul_add(cos_i, n1 * cos_t);
+        let factor = n2 * cos_t / (n1 * cos_i);
+        let (perpendicular, parallel) = (t_s * t_s * factor, t_p * t_p * factor);
+        let m = MuellerMatrix::fresnel_transmission(n1, n2, cos_i, cos_t, t_s, t_p);
+        assert!(
+            0.5_f32
+                .mul_add(-(perpendicular - parallel), m.col(0).y)
+                .abs()
+                < 1e-6,
+            "{}",
+            m.col(0).y
+        );
+        assert!(
+            (t_s * t_p).mul_add(-factor, m.col(2).z).abs() < 1e-6,
+            "{}",
+            m.col(2).z
+        );
+        assert!(
+            (m.col(0).x - f32::midpoint(perpendicular, parallel)).abs() < 1e-6,
+            "{}",
+            m.col(0).x
+        );
+    }
+}
+
 /// Pins the Fresnel/TIR sign conventions in this file against pleochroism
 /// (`birefringence::AbsorptionTensor3`), rather than only checking each subsystem is
 /// internally self-consistent in isolation.

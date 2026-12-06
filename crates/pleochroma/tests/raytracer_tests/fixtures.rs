@@ -3,10 +3,65 @@
 use glam::Vec3;
 use pleochroma::{
     color::cie1931::CIE_1931_Y_INTEGRAL_5NM,
-    geometry::{ToolPrimitive, cuts::STANDARD_ROUND_BRILLIANT_GIRDLE_FACETS},
-    optics::raytracer::{Camera, FacetFinish, Ray, cie_1931_cmf, hash_u32},
+    geometry::{GpuFacetPlane, ToolPrimitive, cuts::STANDARD_ROUND_BRILLIANT_GIRDLE_FACETS},
+    optics::{
+        materials::GemMaterial,
+        raytracer::{
+            Camera, FacetFinish, LightingPreset, Ray, cie_1931_cmf, hash_u32, trace_spectral_ray,
+        },
+    },
     renderer::env_map::rgb_to_spectral_radiance,
 };
+
+/// Whether this build runs on the platform the bit goldens are pinned on: x86_64 Windows with
+/// the MSVC toolchain. Another toolchain or libm rounds a `powf` or `exp` a few ULP differently
+/// without any physics change. The optimisation level cannot be detected with `cfg!`; the
+/// goldens hold for the optimised test profile (`[profile.test.package.pleochroma]`).
+pub const GOLDENS_PINNED_HERE: bool = cfg!(all(
+    target_arch = "x86_64",
+    target_os = "windows",
+    target_env = "msvc"
+));
+
+/// Asserts a golden comparison on the pinned platform; elsewhere prints the outcome and skips
+/// the bit comparison (the caller asserts finiteness on every platform).
+pub fn assert_golden(matches: bool, message: &str) {
+    if GOLDENS_PINNED_HERE {
+        assert!(matches, "{message}");
+    } else {
+        println!("goldens pinned on x86_64-windows-msvc; skipped (matches: {matches})\n{message}");
+    }
+}
+
+/// Mean XYZ of `material` through one fixed `ray` under `preset`'s studio light, over `samples`
+/// spectral samples.
+///
+/// The seed of sample `i` is `hash_u32(seed_salt ^ hash_u32(i ^ 0x9E37_79B9))` and the hero
+/// random its hash; callers compare two lights with one `seed_salt`, so both draw the same seeds.
+pub fn fixed_ray_mean_xyz(
+    material: &GemMaterial,
+    planes: &[GpuFacetPlane],
+    ray: Ray,
+    preset: LightingPreset,
+    samples: u32,
+    seed_salt: u32,
+) -> Vec3 {
+    let mut xyz_sum = Vec3::ZERO;
+    for i in 0..samples {
+        let seed = hash_u32(seed_salt ^ hash_u32(i ^ 0x9E37_79B9));
+        xyz_sum += trace_spectral_ray(
+            ray,
+            planes,
+            material,
+            12,
+            preset.studio(1.0, 0.85, 0.95),
+            seed,
+            (hash_u32(seed) as f32) / 4_294_967_295.0,
+            None,
+        );
+    }
+    xyz_sum / samples as f32
+}
 
 /// Pixels per side of the square furnace grid.
 pub const FURNACE_GRID: usize = 12;

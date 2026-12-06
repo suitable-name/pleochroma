@@ -510,6 +510,11 @@ fn stored_f32_values_return_their_exact_bits() {
         -0.0,
         16_777_217.0,
         1.0e-30,
+        -f32::from_bits(1),
+        -f32::MIN_POSITIVE,
+        f32::MIN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
     ];
     values.extend((0..2000_u32).map(|i| f32::from_bits(0x3f00_0000 + i.wrapping_mul(7919))));
     for v in values {
@@ -518,6 +523,135 @@ fn stored_f32_values_return_their_exact_bits() {
         let back = color.body_color().expect("color stored");
         assert_eq!(back.map(f32::to_bits), [v.to_bits(); 3], "{v:e}");
     }
+}
+
+/// A non-finite input comes back unchanged: finiteness is the caller's check.
+#[test]
+fn stored_f64_passes_non_finite_through() {
+    assert!(stored_f64(f32::NAN).is_nan());
+    assert_eq!(stored_f64(f32::INFINITY), f64::INFINITY);
+    assert_eq!(stored_f64(f32::NEG_INFINITY), f64::NEG_INFINITY);
+}
+
+/// The scalars every hand-written `[material.custom]` table of the tests below starts with.
+const CUSTOM_SCALARS: &str = "mean_ri = 1.5\ndispersion_delta = 0.01\nbirefringence_delta = 0.0\n\
+                              crystal_system = \"Cubic\"\noptical_character = \"Isotropic\"\n";
+
+/// A hand-written file whose `[material]` holds a `[material.custom]` table with `custom_body`
+/// after the required scalars.
+fn with_custom_table(custom_body: &str) -> String {
+    hand_written(5, BLOCK_PREFORM, "").replace(
+        "name = \"Diamond\"\n",
+        &format!("name = \"Diamond\"\n\n[material.custom]\n{CUSTOM_SCALARS}{custom_body}\n"),
+    )
+}
+
+/// A key a newer build added inside a leaf table is kept by a read and a write, for each of the
+/// leaf tables: the ray bands, a color variant band, a meet pick entry, a surface facet entry
+/// and `[source]`.
+#[test]
+fn an_unknown_key_inside_a_leaf_table_round_trips() {
+    let ray_bands = with_custom_table(
+        "\n[material.custom.absorption_ray_bands_per_mm]\no = [[500.0, 40.0, 0.2]]\n\
+         e = [[510.0, 40.0, 0.1]]\nfuture = 1\n",
+    );
+    let variant_band = hand_written(5, BLOCK_PREFORM, "").replace(
+        "name = \"Diamond\"\n",
+        "name = \"Diamond\"\n\n[material.color_variant]\nkey = \"custom\"\nlabel = \"C\"\n\
+         unit = \"per_mm\"\nreference_path_mm = 7.0\npleochroic = false\n\
+         o_ray = [{ center_nm = 550.0, width_nm = 40.0, peak = 0.3, shape = \"wavelength\", \
+         future = 1 }]\n",
+    );
+    let meet_pick = hand_written(
+        5,
+        BLOCK_PREFORM,
+        "meet_pick = [{ tier = 0, at = 1.0, future = 1 }, { tier = 0, at = 2.0 }, \
+         { tier = 0, at = 3.0 }]\n",
+    );
+    let surface_facet = hand_written(
+        5,
+        BLOCK_PREFORM,
+        "surface_facets = [{ at = 12.0, surface = \"Fine\", future = 1 }]\n",
+    );
+    let source = format!(
+        "{}\n[source]\nvol_w3 = 0.6\nfuture = 1\n",
+        hand_written(5, BLOCK_PREFORM, "")
+    );
+    for text in [
+        &ray_bands,
+        &variant_band,
+        &meet_pick,
+        &surface_facet,
+        &source,
+    ] {
+        let written = write(&read(text));
+        assert!(written.contains("future = 1"), "{written}");
+        assert_eq!(write(&read(&written)), written);
+    }
+    let parsed = read(&ray_bands);
+    let rays = parsed
+        .material
+        .custom
+        .as_ref()
+        .and_then(|custom| custom.absorption_ray_bands_per_mm.as_ref())
+        .expect("ray bands");
+    assert_eq!(rays.unknown.get("future"), Some(&toml::Value::Integer(1)));
+}
+
+/// A dispersion table with a key this build does not know is kept whole under the material's
+/// own `unknown` and reads as no model; the same table without the key reads as a model.
+#[test]
+fn a_dispersion_table_with_an_extra_key_is_parked_whole() {
+    let cauchy = "\n[material.custom.dispersion_model]\nkind = \"cauchy\"\na = 1.7\nb = 0.006\n\
+                  c = 0.0\n";
+    let exact = read(&with_custom_table(cauchy));
+    let custom = exact.material.custom.as_ref().expect("snapshot");
+    assert!(custom.dispersion_model.is_some());
+    assert!(!custom.unknown.contains_key("dispersion_model"));
+
+    let extended = read(&with_custom_table(&format!("{cauchy}d = 0.1\n")));
+    let custom = extended.material.custom.as_ref().expect("snapshot");
+    assert_eq!(custom.dispersion_model, None);
+    assert!(custom.unknown["dispersion_model"].is_table());
+    let written = write(&extended);
+    assert!(written.contains("d = 0.1"), "{written}");
+    assert_eq!(write(&read(&written)), written);
+}
+
+/// A color recipe with a key this build does not know is parked the same way, and setting a
+/// recipe replaces the parked one.
+#[test]
+fn a_color_recipe_with_an_extra_key_is_parked_whole() {
+    let recipe = "\n[material.custom.color_recipe]\nrecipe_json = \"{}\"\n\
+                  fallback_rgb = [0.1, 0.2, 0.3]\n";
+    let exact = read(&with_custom_table(recipe));
+    let custom = exact.material.custom.as_ref().expect("snapshot");
+    assert!(custom.color_recipe.is_some());
+
+    let extended = read(&with_custom_table(&format!("{recipe}future = 1\n")));
+    let custom = extended.material.custom.clone().expect("snapshot");
+    assert_eq!(custom.color_recipe, None);
+    assert!(custom.unknown["color_recipe"].is_table());
+    assert!(write(&extended).contains("future = 1"));
+    let replaced = custom.with_color_recipe(Some(ColorRecipeDto {
+        recipe_json: "{}".to_owned(),
+        fallback_rgb: [0.0; 3],
+    }));
+    assert!(!replaced.unknown.contains_key("color_recipe"));
+}
+
+/// A history table that holds only an unknown key is not empty, so a caller does not drop it.
+#[test]
+fn a_history_table_with_only_an_unknown_key_is_not_empty() {
+    let mut unknown = toml::Table::new();
+    unknown.insert("x".to_owned(), toml::Value::Integer(1));
+    let table = HistoryTable {
+        entries: Vec::new(),
+        unknown,
+    };
+    assert!(!table.is_empty());
+    assert!(sample_file().with_history(table).history.is_some());
+    assert!(HistoryTable::new(Vec::new()).is_empty());
 }
 
 /// A material with no custom snapshot must not even write a `[material.custom]`
@@ -973,9 +1107,9 @@ fn meet_pick_round_trips_through_toml_text() {
         tier("P3", NativeMeetConstraint::MeetExisting)
             .with_tier_id(Some(3))
             .with_meet_pick(vec![
-                MeetPickFacetTable { tier: 4, at: 12.0 },
-                MeetPickFacetTable { tier: 5, at: 18.0 },
-                MeetPickFacetTable { tier: 2, at: 12.0 },
+                MeetPickFacetTable::new(4, 12.0),
+                MeetPickFacetTable::new(5, 18.0),
+                MeetPickFacetTable::new(2, 12.0),
             ]),
         tier("P4", NativeMeetConstraint::MeetExisting).with_tier_id(Some(4)),
     ];
@@ -988,9 +1122,9 @@ fn meet_pick_round_trips_through_toml_text() {
     assert_eq!(
         parsed.tiers[0].meet_pick,
         vec![
-            MeetPickFacetTable { tier: 4, at: 12.0 },
-            MeetPickFacetTable { tier: 5, at: 18.0 },
-            MeetPickFacetTable { tier: 2, at: 12.0 },
+            MeetPickFacetTable::new(4, 12.0),
+            MeetPickFacetTable::new(5, 18.0),
+            MeetPickFacetTable::new(2, 12.0),
         ]
     );
     assert_eq!(parsed.tiers[1].meet_pick, [] as [MeetPickFacetTable; 0]);

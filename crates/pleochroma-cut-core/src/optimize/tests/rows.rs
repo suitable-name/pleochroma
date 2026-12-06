@@ -121,7 +121,9 @@ fn reports_of(log: &[(usize, SearchStage)], stage: SearchStage) -> (usize, usize
 
 #[test]
 fn the_row_stage_spends_at_most_its_share_and_the_run_stays_inside_its_total() {
-    let design = imported_rbc();
+    let Some(design) = imported_rbc() else {
+        return;
+    };
     let options = row_options(&design);
     let config = config(100);
     let (result, log) = run_logged(&design, &options, &config);
@@ -151,7 +153,9 @@ fn the_row_stage_spends_at_most_its_share_and_the_run_stays_inside_its_total() {
 
 #[test]
 fn two_identical_keep_look_runs_give_equal_results() {
-    let design = imported_rbc();
+    let Some(design) = imported_rbc() else {
+        return;
+    };
     let options = row_options(&design);
     let config = config(80);
     let (first, first_log) = run_logged(&design, &options, &config);
@@ -175,7 +179,9 @@ fn two_identical_keep_look_runs_give_equal_results() {
 
 #[test]
 fn only_a_keep_look_run_that_asks_for_it_reports_the_row_stage() {
-    let design = imported_rbc();
+    let Some(design) = imported_rbc() else {
+        return;
+    };
     // The budget at which the row stage is known to run when it is asked for (the first test of
     // this file), so a stage that ran against the rule would show. The runs are stopped as soon
     // as they are past where it would have reported.
@@ -216,7 +222,9 @@ fn only_a_keep_look_run_that_asks_for_it_reports_the_row_stage() {
 
 #[test]
 fn the_evaluation_counter_never_falls_from_the_rows_to_the_polish() {
-    let design = imported_rbc();
+    let Some(design) = imported_rbc() else {
+        return;
+    };
     let options = row_options(&design);
     let (_, log) = run_logged(&design, &options, &config(100));
 

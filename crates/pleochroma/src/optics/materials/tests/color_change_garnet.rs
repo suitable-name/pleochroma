@@ -87,7 +87,6 @@ fn color_change_garnet_shifts_clearly_and_redder_under_incandescent() {
 
     let (dl, da, db) = (d65[0] - inc[0], d65[1] - inc[1], d65[2] - inc[2]);
     let de76 = db.mul_add(db, da.mul_add(da, dl * dl)).sqrt();
-    println!("[colour-change garnet] D65 Lab={d65:.1?}  3200K Lab={inc:.1?}  dE76={de76:.1}");
 
     assert!(
         de76 > 8.0,

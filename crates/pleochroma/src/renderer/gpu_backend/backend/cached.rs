@@ -32,10 +32,10 @@ use crate::{
         adaptive::LiveTiles,
         buffers::GpuSurfaceScene,
         gpu::{
-            GpuFrameError, GpuFrameRenderer, GpuFrameScene,
+            GpuFrameRenderer, GpuFrameScene,
             frame::{
-                CachedSlabJob, CachedSlabProgress, ChunkCursor, ChunkTurnOutcome, LiveSums,
-                SlabGeometry, TurnRequest, classify_material,
+                CachedSlabJob, CachedSlabProgress, ChunkCursor, LiveSums, SlabGeometry,
+                TurnRequest, classify_material,
             },
         },
         gpu_backend::{
@@ -287,7 +287,7 @@ impl GpuBackend {
             stage_delay: cache.stage_delay(),
             cpu_completion: cache.cpu_completion(),
         };
-        let outcome = self.run_step_turns(mutex, |renderer| {
+        let outcome = self.run_step_turns(mutex, "cached pass", |renderer| {
             renderer.accumulate_cached_slab_turn(
                 request,
                 &job,
@@ -360,51 +360,6 @@ impl GpuBackend {
             half_b,
         })
     }
-
-    /// Runs `turn` once per fairness turn until it completes, is cancelled or declines: the turn
-    /// loop of `run_live_turns` around any step of the renderer.
-    fn run_step_turns(
-        &self,
-        mutex: &Mutex<GpuFrameRenderer>,
-        mut turn: impl FnMut(&mut GpuFrameRenderer) -> Result<ChunkTurnOutcome, GpuFrameError>,
-    ) -> GpuAccumulate {
-        loop {
-            // FIFO admission across every caller sharing this backend, a ticket per turn.
-            let ticket = self.turnstile.take_ticket();
-            let _turn = self.turnstile.wait_for_turn(ticket);
-            // Re-checked after waiting: the turn ahead may have lost the device.
-            if self.lost.load(Ordering::Acquire) {
-                return GpuAccumulate::Declined;
-            }
-            let Some(mut renderer) = self.lock_renderer(mutex) else {
-                return GpuAccumulate::Declined;
-            };
-            if let Some(limits) = self.configured_limits() {
-                renderer.set_chunk_budget_bytes(limits.chunk_budget_bytes);
-            }
-            let outcome = turn(&mut renderer);
-            drop(renderer);
-
-            match outcome {
-                Ok(ChunkTurnOutcome::Done) => return GpuAccumulate::Done,
-                Ok(ChunkTurnOutcome::Cancelled) => return GpuAccumulate::Cancelled,
-                Ok(ChunkTurnOutcome::MoreWork) => {}
-                Err(GpuFrameError::DeviceLost(why)) => {
-                    tracing::warn!(
-                        "GPU device lost ({why}), disabling the GPU backend until a fresh \
-                         device is acquired -- meanwhile every call falls back to the CPU \
-                         tracer"
-                    );
-                    self.mark_lost(why);
-                    return GpuAccumulate::Declined;
-                }
-                Err(error) => {
-                    tracing::debug!("GPU declined this cached pass, using the CPU tracer: {error}");
-                    return GpuAccumulate::Declined;
-                }
-            }
-        }
-    }
 }
 
 /// The next slab at or after `*index` that has cached live pixels, with `*index` moved past it,
@@ -426,6 +381,16 @@ fn next_slab<'f>(
             return Err(GpuAccumulate::Cancelled);
         }
         let Some(span) = cache.slab(*index) else {
+            // Tiles the frame cannot build (its byte budget is spent) have no slab: the path
+            // tracer shades their live pixels.
+            if let Some(unbuildable) = cache.unbuildable_from().filter(|&tile| tile <= last_live) {
+                for &tile in live.indices().iter().filter(|&&tile| tile >= unbuildable) {
+                    let (x0, y0, x1, y1) = live.tile_rect(tile);
+                    for y in y0..y1 {
+                        rest.extend((x0..x1).map(|x| y * live.width() + x));
+                    }
+                }
+            }
             return Ok(None);
         };
         if span.first_tile > last_live {

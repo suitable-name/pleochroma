@@ -214,6 +214,33 @@ fn the_slab_plan_covers_every_tile_once_and_does_not_depend_on_the_asker() {
 }
 
 #[test]
+fn a_tile_the_frame_cannot_build_ends_the_plan_and_is_reported() {
+    let fixture = Fixture::new();
+    let scene = fixture.scene();
+    // A zero byte budget: tile 0 builds (the tile that crosses the limit is kept), the rest are
+    // refused.
+    let options = CacheOptions {
+        budget_bytes: Some(0),
+        ..Fixture::options()
+    };
+    let cache_frame = PathCacheFrame::new(
+        &scene,
+        &fixture.soa,
+        (&[], Fluorescence::none(), SurfaceScene::IDEAL),
+        options,
+    )
+    .expect("a plain glass stone may use the cache");
+    let cache = GpuPathCache::new(&cache_frame, CacheTier::Vram);
+
+    assert_eq!(cache.unbuildable_from(), None, "nothing planned yet");
+    let first = cache.slab(0).expect("tile 0 builds");
+    assert_eq!((first.first_tile, first.tile_count), (0, 1));
+    assert_eq!(cache.slab(1), None);
+    assert_eq!(cache.unbuildable_from(), Some(1));
+    assert_eq!(cache.planned_slabs(), 1);
+}
+
+#[test]
 fn the_host_completion_hook_is_off_unless_asked_for() {
     let fixture = Fixture::new();
     let scene = fixture.scene();

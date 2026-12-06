@@ -286,6 +286,10 @@ pub struct Tree {
     ///
     /// The path tracer loses the same energy, so it is neither a record nor a residual.
     pub truncated: f32,
+    /// Child branches dropped because the weight judged for pruning was NaN.
+    ///
+    /// They are neither a leaf nor a residual: a NaN would poison the residual sum.
+    pub non_finite_dropped: u32,
     node_sigs: Vec<u64>,
     leaf_index: Vec<(u64, u32)>,
 }
@@ -325,6 +329,7 @@ impl Tree {
     pub fn dominant_signature(&self) -> u64 {
         self.leaves
             .iter()
+            .filter(|leaf| mean_of(&leaf.weight).is_finite())
             .max_by(|a, b| mean_of(&a.weight).total_cmp(&mean_of(&b.weight)))
             .map_or(0, |leaf| leaf.sig)
     }
@@ -522,6 +527,7 @@ impl<'s, 'a> TraceKit<'s, 'a> {
                     PruneBy::Hero(channel) => weights[channel],
                 };
                 if judged.is_nan() {
+                    tree.non_finite_dropped = tree.non_finite_dropped.saturating_add(1);
                     continue;
                 }
                 if judged < self.cutoff || tree.nodes.len() >= MAX_NODES_PER_TREE {

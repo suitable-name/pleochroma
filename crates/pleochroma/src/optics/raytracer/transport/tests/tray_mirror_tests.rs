@@ -16,8 +16,9 @@ use super::{
             intersect::{build_plane_soa, intersect_polyhedron},
             refraction::{
                 BounceContext, BounceRay, BounceState, ExitEvent, ExitSplitCtx, PathModeState,
-                RngDraw, apply_partial_fresnel_bounce, build_ray_wavelength_cache,
-                compute_bounce_refraction_geometry, exit_leaves_via_floor,
+                RngDraw, UNIAXIAL_AXIS_GATE_SIN2, apply_partial_fresnel_bounce,
+                build_ray_wavelength_cache, compute_bounce_refraction_geometry,
+                exit_leaves_via_floor,
             },
             sampling::hash_u32,
         },
@@ -222,6 +223,37 @@ fn oblique_low_reflectance_matches_the_formula() {
     }
 }
 
+/// (c2) The exposure scales a mirrored trace linearly: the tray, the sky and the Fresnel mix of
+/// the floor bounce are all linear in the radiance, and the random decisions read only the path's
+/// throughput. The same rule as `hdr_exposure_tests::assert_scaled`, here with the mirror
+/// attached and the stone in play (the pavilion ray reaches the floor by a first-surface
+/// reflection and by exits).
+#[test]
+fn a_mirrored_trace_scales_linearly_with_the_exposure() {
+    let mirror = TrayMirror::new(PLANE_Y, 0.3).expect("R0 = 0.3 is a mirror");
+    let at = |exposure: f32| {
+        LightingPreset::RingLights
+            .studio(exposure, 0.85, 0.95)
+            .with_backdrop(0.23)
+            .with_head_shadow(0.0)
+            .with_tray_mirror(Some(mirror))
+    };
+    let ray = pavilion_ray();
+    let mut lit = 0u32;
+    for seed in 0..256u32 {
+        let base = trace(at(1.0), ray, 6000 + seed);
+        let doubled = trace(at(2.0), ray, 6000 + seed);
+        let expected = base * 2.0;
+        let error = (doubled - expected).abs().max_element();
+        assert!(
+            error <= 1e-5 * expected.abs().max_element().max(1e-12),
+            "seed {seed}: {doubled} at exposure 2, {expected} expected"
+        );
+        lit += u32::from(base.max_element() > 0.0);
+    }
+    assert!(lit > 64, "only {lit} lit samples");
+}
+
 /// The exit of a ray from a dispersive `material` through a facet it meets at 15 degrees, with
 /// exit splitting on and the tray `mirror` attached (`downward`: the ray leaves along `-y`, onto
 /// the tray; else along `+y`, away from it): the per-channel Stokes intensity and `path_pdf`
@@ -251,7 +283,8 @@ fn exit_event_after_transmit(
     );
     if mat_ctx.is_anisotropic {
         assert!(
-            geo.uniaxial_frame.is_some() && k_hat.cross(mat_ctx.c_axis).length_squared() > 1e-6,
+            geo.uniaxial_frame.is_some()
+                && k_hat.cross(mat_ctx.c_axis).length_squared() > UNIAXIAL_AXIS_GATE_SIN2,
             "an anisotropic exit must reach the closed-form uniaxial event"
         );
     }
@@ -275,6 +308,7 @@ fn exit_event_after_transmit(
             compat: [u8::MAX; NUM_CHANNELS],
             split_mis_weight: 1.0,
             direction_match: crate::optics::raytracer::refraction::DirectionMatch::default(),
+            spectral_bases: lambdas.map(crate::renderer::env_map::SpectralBasis::at),
         };
         let bctx = BounceContext {
             ctx: &mat_ctx,

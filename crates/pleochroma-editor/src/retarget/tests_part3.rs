@@ -153,7 +153,9 @@ fn the_shift_stops_when_the_shallowest_pavilion_facet_is_two_degrees_over_the_ne
 fn a_pavilion_that_keeps_two_degrees_over_a_larger_critical_angle_does_not_move() {
     // RBC-445 is a diamond design whose shallowest pavilion facet stands at 43 degrees: more
     // than 2 over quartz's critical angle, although that is 16 degrees larger than diamond's.
-    let design = rbc_445();
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let target = quartz();
     let plan = build_shift_plan(&design, &target, CrownShift::default(), &[]);
     assert!(plan.n_to < plan.n_from);

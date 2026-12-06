@@ -443,13 +443,14 @@ fn pattern_file_error(error: impl std::fmt::Display) -> DesignFileError {
 
 /// Mirrors an [`ExternalProportions`] into its on-disk [`SourceTable`] row.
 #[must_use]
-pub(super) const fn source_table_from_proportions(props: &ExternalProportions) -> SourceTable {
+pub(super) fn source_table_from_proportions(props: &ExternalProportions) -> SourceTable {
     SourceTable {
         vol_w3: props.vol_w3,
         lw: props.lw,
         cw: props.cw,
         pw: props.pw,
         hw: props.hw,
+        unknown: toml::Table::new(),
     }
 }
 

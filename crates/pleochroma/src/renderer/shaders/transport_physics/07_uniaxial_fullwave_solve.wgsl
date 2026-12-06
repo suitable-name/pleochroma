@@ -191,6 +191,8 @@ fn internal_solve(
 }
 
 // optics::raytracer::uniaxial_fresnel::azimuth2_in_frame
+// A `dir` with no component in the frame gives (0, 0), which the callers turn into an
+// unpolarized deposit.
 fn azimuth2_in_frame(dir: vec3<f32>, s_axis: vec3<f32>, p_axis: vec3<f32>) -> vec2<f32> {
     let s_comp = dot(dir, s_axis);
     let p_comp = dot(dir, p_axis);

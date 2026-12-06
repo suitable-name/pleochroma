@@ -3,7 +3,7 @@
 //! closed-form uniaxial path, or scalar-Fresnel fallback, applies.
 
 use super::{
-    R_UNPOL_SELECT_MAX, R_UNPOL_SELECT_MIN,
+    R_UNPOL_SELECT_MAX, R_UNPOL_SELECT_MIN, UNIAXIAL_AXIS_GATE_SIN2,
     context::{
         BounceContext, BounceRay, BounceState, ExitCollect, ExitEvent, PathModeState,
         RayMaterialContext, RngDraw, UniaxialBounceContext,
@@ -12,7 +12,7 @@ use super::{
         ChannelTransmissionInputs, EntryLeaf, ExitLeaves, compute_channel_transmission,
         deposit_entry_leaf, deposit_exit_leaves, restore_densities, transmitting_techniques,
     },
-    geometry::{BounceRefractionGeometry, poynting_dir_for_mode},
+    geometry::{BounceRefractionGeometry, poynting_dir_for_mode, snell_sin2_t},
     reflect_refract::{RefractSelection, apply_partial_reflect_bounce, apply_refract_bounce},
     uniaxial_entry::{apply_uniaxial_entry_bounce, entry_eigenmode_selection},
     uniaxial_internal::{
@@ -43,8 +43,8 @@ type FresnelBounceResult = (Vec3, Vec3, bool, Option<bool>, Option<f32>);
 /// lint. Returns `None` when the general (isotropic, biaxial or degenerate) machinery must run.
 ///
 /// A path is taken only when the wave normal is not parallel to the optic axis
-/// (`k_hat.cross(c_axis).length_squared() > 1e-6`). There the closed forms are singular, and both
-/// eigenmodes collapse to one isotropic response at `n_o` (`effective_extraordinary_index` gives
+/// (`k_hat.cross(c_axis).length_squared() > UNIAXIAL_AXIS_GATE_SIN2`). There the closed forms
+/// are singular, and both eigenmodes collapse to one isotropic response at `n_o` (`effective_extraordinary_index` gives
 /// `n_o` at zero critical angle), so the scalar path at `n_o` is exact there. Hero total internal
 /// reflection is `apply_tir_bounce`'s, dispatched from `transport::dispatch_bounce`.
 fn try_dispatch_uniaxial_bounce(
@@ -69,7 +69,7 @@ fn try_dispatch_uniaxial_bounce(
     // takes the event, as the GPU's `uniaxial_nondegenerate` gate does.
     if entering_anisotropic
         && let Some(frame) = geo.uniaxial_frame
-        && k_hat.cross(ctx.c_axis).length_squared() > 1e-6
+        && k_hat.cross(ctx.c_axis).length_squared() > UNIAXIAL_AXIS_GATE_SIN2
     {
         let ubctx = UniaxialBounceContext {
             ctx,
@@ -82,7 +82,7 @@ fn try_dispatch_uniaxial_bounce(
     }
     if inside_gem
         && let Some(frame) = geo.uniaxial_frame
-        && k_hat.cross(ctx.c_axis).length_squared() > 1e-6
+        && k_hat.cross(ctx.c_axis).length_squared() > UNIAXIAL_AXIS_GATE_SIN2
     {
         let ubctx = UniaxialBounceContext {
             ctx,
@@ -210,8 +210,7 @@ fn compute_entry_reflect_probability(
         geo.n2
     };
     let sin2_t = if ordinary_selected {
-        let eta = geo.n1 / n2;
-        eta * eta * geo.cos_i.mul_add(-geo.cos_i, 1.0)
+        snell_sin2_t(geo.n1 / n2, geo.cos_i)
     } else {
         geo.sin2_t
     };
@@ -474,7 +473,7 @@ fn collect_interior_event(
     let dirs = exit_leaf_dirs(geo, ray);
     let saved = *state.path_pdf;
     if let Some(frame) = geo.uniaxial_frame
-        && k_hat.cross(ctx.c_axis).length_squared() > 1e-6
+        && k_hat.cross(ctx.c_axis).length_squared() > UNIAXIAL_AXIS_GATE_SIN2
     {
         // Closed-form uniaxial internal event (same guard as `try_dispatch_uniaxial_bounce`).
         let ubctx = UniaxialBounceContext {
@@ -524,7 +523,7 @@ fn collect_entry_event(
     let entering_anisotropic = ctx.is_anisotropic;
     if entering_anisotropic
         && let Some(frame) = geo.uniaxial_frame
-        && k_hat.cross(ctx.c_axis).length_squared() > 1e-6
+        && k_hat.cross(ctx.c_axis).length_squared() > UNIAXIAL_AXIS_GATE_SIN2
     {
         // The closed-form uniaxial entry collects its own mirror leaf.
         let ubctx = UniaxialBounceContext {

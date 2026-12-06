@@ -299,6 +299,88 @@ fn a_staged_frame_in_many_chunks_equals_the_frame_in_few() {
     );
 }
 
+/// A survivor region that fills up counts more parking attempts than it holds, and the rays that
+/// did not fit finish in their own threads: the frame still equals the megakernel's.
+///
+/// Most rays of a Diamond frame are still alive after the first bounce, so the single stage end 1
+/// parks more than the `tuples / 2` records of region 0. The counter counts attempts, not
+/// records stored.
+#[test]
+fn an_overflowing_survivor_region_is_counted_and_the_frame_still_matches() {
+    let name = "an_overflowing_survivor_region_is_counted_and_the_frame_still_matches";
+    let Some(mut renderer) = renderer_or_skip(name) else {
+        return;
+    };
+    renderer.set_sorted(SortedSwitch::Off);
+    let camera = Camera::new(0.35, 0.28, 5.0, 18.0);
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let (width, height, spp) = (32u32, 32u32, 2u32);
+    let num_pixels = (width * height) as usize;
+    let tuples = num_pixels * spp as usize;
+    let material = GemMaterial::by_name("Diamond").expect("a built-in material");
+    let scene = GpuFrameScene {
+        camera: &camera,
+        width,
+        height,
+        planes: &planes,
+        facet_finishes: &[],
+        material: &material,
+        max_bounces: 12,
+        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+    };
+    let class = classify_material(&material);
+    renderer.set_stage_ends(Some(vec![1]));
+    if !renderer.staged_class(class) {
+        assert!(
+            !crate::renderer::gpu::test_support::gpu_required(),
+            "{name}: PLEOCHROMA_REQUIRE_GPU=1 but this device cannot run the staged kernel"
+        );
+        println!("skipping {name}: this device cannot run the staged kernel");
+        return;
+    }
+    let mut render = |ends: Vec<u32>| {
+        renderer.set_stage_ends(Some(ends));
+        let before = renderer.chunks_dispatched();
+        let mut accum = vec![Vec3::ZERO; num_pixels];
+        renderer
+            .accumulate_via_pipeline(&scene, class, 0, spp, &mut accum, None)
+            .expect("the scene is GPU-supported under the studio rig");
+        (accum, renderer.chunks_dispatched() - before)
+    };
+    let (plain, _) = render(Vec::new());
+    let (staged, chunks) = render(vec![1]);
+    assert_eq!(chunks, 1, "the frame must be one chunk for the counters");
+    let capacity = stage_plan(&[1], 12, tuples, usize::MAX)
+        .expect("the end 1 is under the cap")
+        .params[0]
+        .out_capacity as usize;
+    let counters = renderer.staged_counters();
+    assert!(
+        counters[0] as usize > capacity,
+        "region 0 holds {capacity} records but only {} parking attempts were counted",
+        counters[0]
+    );
+
+    let plain_total: f32 = plain.iter().map(|p| p.y).sum();
+    let total: f32 = staged.iter().map(|p| p.y).sum();
+    let beyond = staged
+        .iter()
+        .zip(&plain)
+        .filter(|(a, b)| {
+            a.to_array()
+                .iter()
+                .zip(b.to_array().iter())
+                .any(|(x, y)| (x - y).abs() > 1e-3f32.mul_add(x.abs().max(y.abs()), 1e-6))
+        })
+        .count();
+    assert!(
+        plain_total > 0.0
+            && beyond * 20 <= num_pixels
+            && (total - plain_total).abs() <= 0.01 * plain_total,
+        "{beyond} of {num_pixels} pixels beyond rounding, totals {total} vs {plain_total}"
+    );
+}
+
 #[test]
 fn the_staged_kernel_agrees_with_the_megakernel_on_a_uniaxial_stone() {
     staged_twin(

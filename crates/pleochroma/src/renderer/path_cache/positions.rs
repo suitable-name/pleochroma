@@ -40,10 +40,10 @@ pub const K_MAX: u32 = 64;
 pub const DEFAULT_TILE: u32 = 16;
 
 /// Number of soft lobes in the probe environment.
-const PROBE_LOBES: u32 = 12;
+pub(super) const PROBE_LOBES: u32 = 12;
 
 /// Display multiplier of the probe tone-map.
-const PROBE_SCALE: f32 = 1.0;
+pub(super) const PROBE_SCALE: f32 = 1.0;
 
 /// Everything phase A depends on besides the scene.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -90,14 +90,15 @@ impl BuildSettings {
         }
     }
 
-    /// The settings with `k0 >= 1`, `k_max >= k0` and `tile >= 1`.
+    /// The settings with `k0 >= 1`, `k_max >= k0` (and at most [`K_MAX`] unless `k0` is larger)
+    /// and `tile >= 1`.
     #[must_use]
     pub fn sanitized(self) -> Self {
         let k0 = self.k0.max(1);
         Self {
             tile: self.tile.max(1),
             k0,
-            k_max: self.k_max.max(k0),
+            k_max: self.k_max.max(k0).min(K_MAX.max(k0)),
             ..self
         }
     }
@@ -155,7 +156,7 @@ fn probe_of(kit: &TraceKit<'_, '_>, records: &[ExitRecord]) -> Vec3 {
 }
 
 /// `true` when two consecutive levels' means agree to within half the target noise.
-fn levels_agree(previous: Vec3, current: Vec3, settings: &BuildSettings) -> bool {
+pub(super) fn levels_agree(previous: Vec3, current: Vec3, settings: &BuildSettings) -> bool {
     let Some((half_delta_e, lightness)) =
         pixel_error(previous + current, current, 2, 1, PROBE_SCALE)
     else {
@@ -212,9 +213,14 @@ impl PixelBuild<'_, '_, '_> {
     }
 
     fn is_edge(&self) -> bool {
-        let first = self.positions.first().map(|p| p.signature);
-        self.positions.iter().any(|p| Some(p.signature) != first)
+        positions_disagree(&self.positions)
     }
+}
+
+/// `true` when the positions do not all share the signature of the first one: an edge pixel.
+pub(super) fn positions_disagree(positions: &[PositionData]) -> bool {
+    let first = positions.first().map(|p| p.signature);
+    positions.iter().any(|p| Some(p.signature) != first)
 }
 
 /// Builds the cached positions of the pixel `(x, y)`; empty when no camera ray of the first

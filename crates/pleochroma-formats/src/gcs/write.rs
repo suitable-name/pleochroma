@@ -2,11 +2,11 @@
 
 use super::{
     frosting::{FROSTED_VALUE, GcsTierFrosting, frosting_of},
-    polytope::{HalfSpace, PolytopeError, polytope_faces},
+    polytope::{HalfSpace, MERGE_EPS, PolytopeError, polytope_faces},
     tier::normal_from_index_angle,
 };
 use crate::{
-    asc::{AscSchedule, AscTier},
+    asc::{AscSchedule, AscTier, DEFAULT_REFRACTIVE_INDEX},
     native::design::RiRangeChoice,
 };
 use std::fmt;
@@ -21,6 +21,12 @@ pub enum GcsWriteError {
     NoTiers,
     /// A tier's angle, mast or an index is not finite.
     NonFinite {
+        /// 0-based position of the tier in [`AscSchedule::tiers`].
+        tier_index: usize,
+    },
+    /// A tier's angle lies outside `-90..=90` degrees, so its side could not be told apart on
+    /// re-import (`+95` would read back as `-85`).
+    AngleOutOfRange {
         /// 0-based position of the tier in [`AscSchedule::tiers`].
         tier_index: usize,
     },
@@ -41,6 +47,12 @@ impl fmt::Display for GcsWriteError {
                     "tier #{tier_index} has a non-finite angle, mast or index"
                 )
             }
+            Self::AngleOutOfRange { tier_index } => {
+                write!(
+                    f,
+                    "tier #{tier_index} has an angle outside -90..=90 degrees"
+                )
+            }
             Self::Unbounded => write!(f, "the facet planes do not enclose a bounded stone"),
             Self::EmptySolid => write!(f, "the facet planes enclose no volume"),
         }
@@ -48,10 +60,6 @@ impl fmt::Display for GcsWriteError {
 }
 
 impl std::error::Error for GcsWriteError {}
-
-/// Refractive index written when the schedule has no usable one (the manual's
-/// own example value, p.60).
-const FALLBACK_REFRACTIVE_INDEX: f64 = 1.54;
 
 /// One facet plane to write.
 struct FacetRow {
@@ -98,6 +106,9 @@ fn facet_rows(schedule: &AscSchedule, teeth: f64) -> Result<Vec<FacetRow>, GcsWr
         {
             return Err(GcsWriteError::NonFinite { tier_index });
         }
+        if !(-90.0..=90.0).contains(&tier.angle_deg) {
+            return Err(GcsWriteError::AngleOutOfRange { tier_index });
+        }
         for &index in indices {
             let tooth = (direction * (index - offset)).rem_euclid(teeth);
             let index_angle = (360.0 * tooth / teeth).rem_euclid(360.0);
@@ -128,7 +139,9 @@ impl Frame {
             .fold(0.0_f64, f64::max);
         let z_min = points.clone().map(|p| p[2]).fold(f64::INFINITY, f64::min);
         let z_max = points.map(|p| p[2]).fold(f64::NEG_INFINITY, f64::max);
-        if reach <= 0.0 || !reach.is_finite() || z_max <= z_min {
+        // The clipping counts points a hair outside a plane as inside, so a solid squeezed flat
+        // keeps a z extent of rounding size: anything within the merge tolerance is flat.
+        if reach <= 0.0 || !reach.is_finite() || z_max - z_min <= MERGE_EPS * reach {
             return Err(GcsWriteError::EmptySolid);
         }
         Ok(Self {
@@ -202,9 +215,11 @@ fn info_line(schedule: &AscSchedule, ri_range: RiRangeChoice) -> String {
     let headers = &schedule.headers;
     let footnotes = &schedule.footnotes;
     let (ri_min, ri_max) = match ri_range {
-        RiRangeChoice::Designer { low, high } if low.is_finite() => (
+        // The reader takes a low end only above 0 and a high end only from the low end up, so
+        // anything else would come back as a different range.
+        RiRangeChoice::Designer { low, high } if low.is_finite() && low > 0.0 => (
             Some(low.to_string()),
-            high.filter(|high| high.is_finite())
+            high.filter(|high| high.is_finite() && *high >= low)
                 .map(|high| high.to_string()),
         ),
         _ => (None, None),
@@ -337,8 +352,8 @@ fn write_tiers(
 ///
 /// # Errors
 ///
-/// [`GcsWriteError`] for a zero gear, no tiers, a non-finite value, or planes that
-/// do not enclose a bounded, non-empty stone.
+/// [`GcsWriteError`] for a zero gear, no tiers, a non-finite value, a tier angle outside
+/// `-90..=90` degrees, or planes that do not enclose a bounded, non-empty stone.
 pub fn to_gcs_string(schedule: &AscSchedule) -> Result<String, GcsWriteError> {
     to_gcs_string_with_frosting(schedule, &[])
 }
@@ -398,7 +413,7 @@ pub fn to_gcs_string_with_ri_range(
     let frame = Frame::fit(&faces)?;
     let refractive_index = Some(schedule.refractive_index)
         .filter(|ri| ri.is_finite() && *ri > 0.0)
-        .unwrap_or(FALLBACK_REFRACTIVE_INDEX);
+        .unwrap_or(DEFAULT_REFRACTIVE_INDEX);
 
     let mut out = String::new();
     line(&mut out, 0, "<GemCutStudio version=\"1000\">");

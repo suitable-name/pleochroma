@@ -11,7 +11,7 @@ use crate::{
             batch_queue::WorkQueue,
             remote_dispatch::{DispatcherGroup, RemoteStatus},
         },
-        progress_eta::{EtaEstimator, batch_eta_label},
+        progress_eta::{SplitEta, batch_eta_label},
     },
     settings::WorkerSettings,
 };
@@ -26,17 +26,25 @@ use std::{
     collections::{BTreeSet, HashMap},
     panic::{self, AssertUnwindSafe},
     sync::{
-        Mutex, OnceLock, PoisonError,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tracing::warn;
 
 mod accumulator;
+mod pipeline;
 mod ray;
 mod resolve;
+#[cfg(feature = "gpu")]
+mod stream_lanes;
+
+use pipeline::{PUSH_INTERVAL, push_due};
+pub(super) use pipeline::{PreviewPipeline, producer_count};
+#[cfg(feature = "gpu")]
+use stream_lanes::run_stream_lanes;
 
 pub(super) use accumulator::{DesignAccum, RecordRevision};
 use accumulator::{FinishedViews, record_item_result};
@@ -185,7 +193,15 @@ fn render_item_local(
     if ctx.gpu_retired.load(Ordering::Relaxed) {
         return None;
     }
-    let job = PreviewJob {
+    let job = job_for(ctx, resolved);
+    catch_local_render(view, ctx.gpu_retired, || {
+        preview_render::render_view(&job, view, gpu)
+    })
+}
+
+/// The render job of `resolved` at the batch's size and sample count.
+fn job_for<'a>(ctx: &BatchContext<'_>, resolved: &'a ResolvedDesign) -> PreviewJob<'a> {
+    PreviewJob {
         engine: ctx.engine,
         planes: &resolved.planes,
         tools: &resolved.tools,
@@ -195,10 +211,17 @@ fn render_item_local(
         size: ctx.preview_size,
         spp: ctx.preview_spp,
         max_bounces: PREVIEW_MAX_BOUNCES,
-    };
-    catch_local_render(view, ctx.gpu_retired, || {
-        preview_render::render_view(&job, view, gpu)
-    })
+    }
+}
+
+/// The pipeline a batch of this kind runs: Stream for a path-traced batch in a build with the
+/// `gpu` feature, else the lanes.
+pub(super) const fn pipeline_for(solid: bool, ray: bool) -> PreviewPipeline {
+    if cfg!(feature = "gpu") && !solid && !ray {
+        PreviewPipeline::Stream
+    } else {
+        PreviewPipeline::Lanes
+    }
 }
 
 /// Running totals both lanes update concurrently -- plain atomics (not a `Mutex`)
@@ -217,21 +240,39 @@ pub(super) struct Tally {
 pub(super) struct LiveProgress {
     /// Designs whose BOTH views are fully accounted for so far, by any lane.
     completed: u32,
-    /// How many local lanes currently have an item claimed -- out of
+    /// Of [`Self::completed`], the designs whose last view finished on a local lane.
+    completed_local: u32,
+    /// Of [`Self::completed`], the designs whose last view finished on a remote dispatcher.
+    completed_remote: u32,
+    /// Lanes: how many local lanes currently have an item claimed -- out of
     /// `preview_batch_local_lane_total` (see [`push_progress`]'s `local_lane_total`
     /// parameter, fixed for the whole batch so it isn't duplicated into this
-    /// per-update struct).
+    /// per-update struct). Stream: how many GPU pictures are in flight (the stream's queue and
+    /// ring).
     local_active: u32,
+    /// Whether the local side runs the Stream pipeline (set once by [`run_batch_lanes`]).
+    stream: bool,
+    /// Stream: the share of the last stretch the GPU spent tracing, in whole percent.
+    gpu_busy_percent: u32,
+    /// Stream: results and declined pictures waiting for the encode pool or a CPU worker.
+    prepared_waiting: u32,
     /// The remote dispatchers' side: how many run, how many items are on the remote,
     /// and the most recently started item's title. Changed only through
     /// [`update_remote`].
     remote: RemoteStatus,
-    /// Fed `completed / design_total` on every [`push_progress`], so the remaining
-    /// time reflects the mixed local + remote throughput of the whole batch.
-    eta: EtaEstimator,
+    /// Fed the local and the remote completion counts on every push, so the remaining time
+    /// reflects the summed throughput of both engines.
+    eta: SplitEta,
+    /// When the dialog last got a snapshot: pushes are at most ten per second.
+    last_push: Option<Instant>,
+    /// A push was skipped by the throttle and the dialog is behind.
+    dirty: bool,
 }
 
-/// Pushes a snapshot of `progress` to the UI thread after any lane's status change.
+/// Pushes a snapshot of `progress` to the UI thread after any lane's status change, at most ten
+/// times a second: a push inside the interval only marks the progress dirty, and the flush
+/// ticker of [`run_batch_lanes`] sends it.
+///
 /// `local_lane_total` (from `batch_queue::local_lane_count`) is fixed for the batch, so it is
 /// a parameter here rather than a [`LiveProgress`] field, like `design_total`.
 pub(super) fn push_progress(
@@ -240,16 +281,53 @@ pub(super) fn push_progress(
     local_lane_total: u32,
     progress: &Mutex<LiveProgress>,
 ) {
+    push_progress_at(ui_weak, design_total, local_lane_total, progress, false);
+}
+
+/// [`push_progress`] without the throttle.
+fn push_progress_now(
+    ui_weak: &Weak<MainWindow>,
+    design_total: u32,
+    local_lane_total: u32,
+    progress: &Mutex<LiveProgress>,
+) {
+    push_progress_at(ui_weak, design_total, local_lane_total, progress, true);
+}
+
+fn push_progress_at(
+    ui_weak: &Weak<MainWindow>,
+    design_total: u32,
+    local_lane_total: u32,
+    progress: &Mutex<LiveProgress>,
+    force: bool,
+) {
     let (snapshot, eta_text) = {
         let mut p = progress.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = std::time::Instant::now();
-        if design_total > 0 {
-            let fraction = f64::from(p.completed) / f64::from(design_total);
-            p.eta.observe(now, fraction);
+        let now = Instant::now();
+        if !force && !push_due(p.last_push, now) {
+            p.dirty = true;
+            return;
         }
-        let eta_text = batch_eta_label(p.completed, design_total, p.eta.eta(now));
+        p.last_push = Some(now);
+        p.dirty = false;
+        let (local_done, remote_done) = (p.completed_local, p.completed_remote);
+        if design_total > 0 {
+            p.eta.observe(now, local_done, remote_done, design_total);
+        }
+        let eta = p
+            .eta
+            .eta(local_done, remote_done, p.completed, design_total);
+        let eta_text = batch_eta_label(p.completed, design_total, eta);
         (p.clone(), eta_text)
     };
+    tracing::trace!(
+        target: "pleochroma_cut::render_bench",
+        prepared_waiting = snapshot.prepared_waiting,
+        "preview progress pushed"
+    );
+    // A batch with no local side has a lane total of 0, which hides the row; the stream mode and
+    // the GPU busy share only matter when there is a local side.
+    let stream_mode = snapshot.stream && local_lane_total > 0;
     let ui_weak = ui_weak.clone();
     let _ = ui_weak.upgrade_in_event_loop(move |ui| {
         ui.global::<BatchModel>().set_preview_eta(eta_text.into());
@@ -261,6 +339,10 @@ pub(super) fn push_progress(
             .set_preview_local_active(slint_count(snapshot.local_active));
         ui.global::<BatchModel>()
             .set_preview_local_lane_total(slint_count(local_lane_total));
+        ui.global::<BatchModel>()
+            .set_preview_stream_mode(stream_mode);
+        ui.global::<BatchModel>()
+            .set_preview_gpu_busy_percent(slint_count(snapshot.gpu_busy_percent));
         ui.global::<BatchModel>()
             .set_preview_remote_title(snapshot.remote.title().into());
         ui.global::<BatchModel>()
@@ -289,11 +371,20 @@ pub(super) fn update_remote(
     );
 }
 
-fn increment_completed(progress: &Mutex<LiveProgress>) {
-    progress
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .completed += 1;
+/// Which engine finished a design's last view: it feeds the matching ETA estimator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Local,
+    Remote,
+}
+
+fn increment_completed(progress: &Mutex<LiveProgress>, origin: Origin) {
+    let mut p = progress.lock().unwrap_or_else(PoisonError::into_inner);
+    p.completed += 1;
+    match origin {
+        Origin::Local => p.completed_local += 1,
+        Origin::Remote => p.completed_remote += 1,
+    }
 }
 
 /// Marks one local lane as having just claimed an item (`+1`) or finished one (`-1`). A signed
@@ -326,6 +417,8 @@ pub(super) struct LaneShared<'a> {
     /// Pictures one batched remote request carries (`AppSettings::remote_preview_batch_size`);
     /// `remote_lane::remote_batch` claims that many at a time.
     pub(super) remote_batch_size: usize,
+    /// The local pipeline of this batch (see [`PreviewPipeline`] and [`pipeline_for`]).
+    pub(super) pipeline: PreviewPipeline,
     /// Set by the first remote dispatcher to start sitting a failing remote out, so the
     /// "remote lane paused" toast shows once per batch however many dispatchers (each
     /// with its own failure count) reach their own sit-out.
@@ -465,6 +558,9 @@ pub(super) fn finish_item(
 /// [`record_item_result`]). `revision` is the record version this item's `bytes` were
 /// rendered from ([`ResolvedDesign::revision`]); see [`save_finished_design`] for how
 /// the design's items' revisions gate the save.
+///
+/// This is the remote lanes' entry: the design counts toward the remote ETA estimator. The
+/// local lanes call [`finish_from`] with [`Origin::Local`].
 pub(super) fn finish_item_at_revision(
     shared: &LaneShared<'_>,
     ui_weak: &Weak<MainWindow>,
@@ -472,6 +568,27 @@ pub(super) fn finish_item_at_revision(
     view: PreviewView,
     bytes: Option<Vec<u8>>,
     revision: RecordRevision,
+) {
+    finish_from(
+        shared,
+        ui_weak,
+        entry_id,
+        view,
+        bytes,
+        revision,
+        Origin::Remote,
+    );
+}
+
+/// [`finish_item_at_revision`] for a view finished by `origin`'s engine.
+fn finish_from(
+    shared: &LaneShared<'_>,
+    ui_weak: &Weak<MainWindow>,
+    entry_id: i64,
+    view: PreviewView,
+    bytes: Option<Vec<u8>>,
+    revision: RecordRevision,
+    origin: Origin,
 ) {
     let Some(done) = record_item_result(shared.design_state, entry_id, view, bytes, revision)
     else {
@@ -491,7 +608,7 @@ pub(super) fn finish_item_at_revision(
     } else {
         shared.tally.failed.fetch_add(1, Ordering::Relaxed);
     }
-    increment_completed(shared.progress);
+    increment_completed(shared.progress, origin);
     push_progress(
         ui_weak,
         shared.design_total,
@@ -506,7 +623,7 @@ pub(super) fn finish_item_at_revision(
 /// every picture the GPU declines takes anyway.
 pub(super) struct LocalGpu {
     /// Set once, by [`Self::acquire`].
-    acquired: OnceLock<GpuBackend>,
+    acquired: OnceLock<Arc<GpuBackend>>,
     /// What a picture renders with until then: a backend that always declines.
     pending: GpuBackend,
 }
@@ -523,13 +640,21 @@ impl LocalGpu {
     /// Acquires the adapter and compiles the megakernel. Slow: called once per batch, on a
     /// thread of its own.
     pub(super) fn acquire(&self) {
-        let _ = self.acquired.set(GpuBackend::acquire());
+        let _ = self.acquired.set(Arc::new(GpuBackend::acquire()));
     }
 
     /// The backend a local picture renders with now: the acquired one once it is ready,
     /// otherwise the declining stand-in.
     pub(super) fn current(&self) -> &GpuBackend {
-        self.acquired.get().unwrap_or(&self.pending)
+        self.acquired
+            .get()
+            .map_or(&self.pending, |backend| &**backend)
+    }
+
+    /// The acquired backend, shared, for opening a stream; `None` until it is ready.
+    #[cfg(feature = "gpu")]
+    pub(super) fn current_arc(&self) -> Option<&Arc<GpuBackend>> {
+        self.acquired.get()
     }
 }
 
@@ -575,7 +700,15 @@ pub(super) fn run_local_lane(
             .map_or(RecordRevision::Unknown, |r| r.revision);
         let bytes =
             resolved.and_then(|r| render_item_local(shared.ctx, gpu.current(), &r, item.view));
-        finish_item_at_revision(shared, ui_weak, item.entry_id, item.view, bytes, revision);
+        finish_from(
+            shared,
+            ui_weak,
+            item.entry_id,
+            item.view,
+            bytes,
+            revision,
+            Origin::Local,
+        );
 
         adjust_local_active(shared.progress, -1);
         push_progress(
@@ -611,7 +744,9 @@ pub(super) fn build_items(entry_ids: &[i64]) -> Vec<PreviewItem> {
 /// them finish. Kept out of `super::spawn_preview_batch` to keep that function short.
 ///
 /// `shared.remote_lane_total` remote dispatchers run at once, all claiming from the same
-/// queue; `remote_lane_done` is raised when the last of them ends.
+/// queue; `remote_lane_done` is raised when the last of them ends. The local side is the lanes
+/// or, by `shared.pipeline`, the Stream pipeline (`stream_lanes`). A flush ticker sends
+/// the progress the 10 Hz throttle held back, and the last snapshot goes out when the lanes end.
 pub(super) fn run_batch_lanes(
     shared: &LaneShared<'_>,
     gpu: &LocalGpu,
@@ -621,15 +756,29 @@ pub(super) fn run_batch_lanes(
     ui_weak: &Weak<MainWindow>,
     remote_lane_done: &AtomicBool,
 ) {
+    let stream = plan.run_local && shared.pipeline == PreviewPipeline::Stream;
+    tracing::info!(
+        target: "pleochroma_cut::render_bench",
+        pipeline = ?shared.pipeline,
+        "preview batch pipeline"
+    );
+    shared
+        .progress
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .stream = stream;
     // Built before the scope: the scoped dispatchers borrow it for the scope's whole
     // lifetime.
     let dispatchers = DispatcherGroup::new(shared.remote_lane_total as usize, remote_lane_done);
     let dispatchers = &dispatchers;
+    let stop_ticker = AtomicBool::new(false);
+    let stop_ticker = &stop_ticker;
     std::thread::scope(|scope| {
+        let mut lanes = Vec::new();
         if plan.run_remote {
             for _ in 0..shared.remote_lane_total {
                 let remote_ui_weak = ui_weak.clone();
-                scope.spawn(move || {
+                lanes.push(scope.spawn(move || {
                     run_remote_lane(
                         shared,
                         &remote_ui_weak,
@@ -637,18 +786,75 @@ pub(super) fn run_batch_lanes(
                         plan.fallback_to_local,
                         dispatchers,
                     );
-                });
+                }));
             }
         }
-        if plan.run_local {
+        if stream {
+            let stream_ui_weak = ui_weak.clone();
+            lanes.push(scope.spawn(move || {
+                run_stream_lanes(
+                    shared,
+                    gpu,
+                    &stream_ui_weak,
+                    remote_lane_done,
+                    local_lane_total as usize,
+                );
+            }));
+        } else if plan.run_local {
             // The local lanes all share the caller's `gpu` (see `run_local_lane`); the
             // queue is their only coordination.
             for _ in 0..local_lane_total {
                 let local_ui_weak = ui_weak.clone();
-                scope.spawn(move || {
+                lanes.push(scope.spawn(move || {
                     run_local_lane(shared, gpu, &local_ui_weak, remote_lane_done);
-                });
+                }));
             }
         }
+        let ticker_ui_weak = ui_weak.clone();
+        let ticker = scope.spawn(move || flush_ticker(shared, &ticker_ui_weak, stop_ticker));
+        for lane in lanes {
+            let _ = lane.join();
+        }
+        stop_ticker.store(true, Ordering::Release);
+        let _ = ticker.join();
     });
+    push_progress_now(
+        ui_weak,
+        shared.design_total,
+        shared.local_lane_total,
+        shared.progress,
+    );
+}
+
+/// Sends the progress the throttle held back, every [`PUSH_INTERVAL`], until `stop` is raised.
+fn flush_ticker(shared: &LaneShared<'_>, ui_weak: &Weak<MainWindow>, stop: &AtomicBool) {
+    while !stop.load(Ordering::Acquire) {
+        thread::sleep(PUSH_INTERVAL);
+        let dirty = shared
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .dirty;
+        if dirty {
+            push_progress_now(
+                ui_weak,
+                shared.design_total,
+                shared.local_lane_total,
+                shared.progress,
+            );
+        }
+    }
+}
+
+/// A build without the `gpu` feature has no stream: its batches run on the lanes
+/// ([`pipeline_for`] never picks Stream there).
+#[cfg(not(feature = "gpu"))]
+fn run_stream_lanes(
+    shared: &LaneShared<'_>,
+    gpu: &LocalGpu,
+    ui_weak: &Weak<MainWindow>,
+    remote_lane_done: &AtomicBool,
+    _producers: usize,
+) {
+    run_local_lane(shared, gpu, ui_weak, remote_lane_done);
 }

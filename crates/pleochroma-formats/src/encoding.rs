@@ -14,7 +14,7 @@
 use std::borrow::Cow;
 
 /// The UTF-8 byte-order mark some editors prepend to a text file.
-const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+pub const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
 
 /// Windows-1252's mapping for the bytes `0x80..=0x9F`, the only range where it
 /// differs from Latin-1 (every other byte maps to the code point of the same

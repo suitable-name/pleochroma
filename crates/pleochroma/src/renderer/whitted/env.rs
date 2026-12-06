@@ -255,6 +255,10 @@ impl<'a> WhittedEnv<'a> {
     /// An HDR map's leaf is its bilinear texel at the scene's exposure
     /// ([`hdr_rgb_at_exposure`]) looked up at the direction rotated into the map's frame; the
     /// WGSL twin is `wt_hdr_at_exposure(wt_hdr(dir))`.
+    ///
+    /// The ASET lookup clamps `dir.y` to `[-1, 1]`, so `y = 1` reads the last table row and
+    /// `y = -1` the first. A NaN `dir.y` reads row 0 with a NaN blend factor and so gives NaN
+    /// radiance without panicking.
     #[must_use]
     pub fn leaf(&self, dir: Vec3, observer: Vec3) -> Vec3 {
         match &self.source {
@@ -483,6 +487,27 @@ mod tests {
             assert_eq!(bits(turned.leaf(dir, Vec3::ZERO)), expected);
             assert_eq!(bits(owned.leaf(dir, Vec3::ZERO)), expected);
         }
+    }
+
+    #[test]
+    fn the_aset_lookup_reads_the_end_rows_at_the_poles_and_is_nan_for_a_nan_direction() {
+        let env = WhittedEnv::new(LightingPreset::Aset.studio(1.0, 0.85, 0.95));
+        let Source::Aset { table, .. } = &env.source else {
+            panic!("an ASET preset builds the table source");
+        };
+        assert_eq!(bits(env.leaf(Vec3::Y, Vec3::ZERO)), bits(table[1023]));
+        assert_eq!(bits(env.leaf(Vec3::NEG_Y, Vec3::ZERO)), bits(table[0]));
+        // Beyond the poles the coordinate is clamped to the same end rows.
+        assert_eq!(
+            bits(env.leaf(Vec3::new(0.0, 3.0, 0.0), Vec3::ZERO)),
+            bits(table[1023])
+        );
+        assert_eq!(
+            bits(env.leaf(Vec3::new(0.0, -3.0, 0.0), Vec3::ZERO)),
+            bits(table[0])
+        );
+        // A NaN direction does not panic; its radiance is NaN.
+        assert!(env.leaf(Vec3::new(0.0, f32::NAN, 0.0), Vec3::ZERO).is_nan());
     }
 
     #[test]

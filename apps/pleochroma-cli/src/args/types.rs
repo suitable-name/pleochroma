@@ -564,6 +564,8 @@ pub struct ExploreArgs {
     pub material: Option<MaterialArg>,
     /// The run size.
     pub budget: BudgetPreset,
+    /// The most moves of one path, 1 to 5 (`--steps`); the run size's own when absent.
+    pub steps: Option<usize>,
     /// The range the tilt is rated over, in degrees from table up: 30 or 90 (`--rate-tilt`).
     pub rate_tilt_deg: u16,
     /// The most paths to return, 1 to 10.

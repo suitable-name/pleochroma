@@ -88,6 +88,8 @@ pub(super) fn look(ui: &MainWindow) {
             family: None,
             done: 0,
             total: 1,
+            step: 1,
+            steps: 1,
         });
         panel.epoch
     });

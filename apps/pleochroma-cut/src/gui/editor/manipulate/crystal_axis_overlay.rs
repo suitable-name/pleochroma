@@ -40,6 +40,30 @@ const LENGTH_FRACTION: f32 = 0.6;
 /// A silk direction line is this fraction of the axis line's length.
 const SILK_LENGTH_FRACTION: f32 = 0.7;
 
+/// The Y (beta) line of a biaxial stone is this fraction of the axis line's length.
+pub(super) const THIRD_LENGTH_FRACTION: f32 = 0.65;
+
+/// Each optic axis of a biaxial stone is this fraction of the axis line's length.
+pub(super) const OPTIC_LENGTH_FRACTION: f32 = 0.9;
+
+/// The read-only lines a biaxial stone adds: Y (beta), zero or one, and the optic axes, zero or
+/// two. Each line's `(x1, y1)` is its upper end, where its label goes.
+#[derive(Default)]
+struct DerivedLines {
+    third: Vec<SilkLine>,
+    optic: Vec<SilkLine>,
+}
+
+/// `line` as the model's plain line struct.
+const fn silk_line(line: &Placed) -> SilkLine {
+    SilkLine {
+        x0: line.from.0,
+        y0: line.from.1,
+        x1: line.to.0,
+        y1: line.to.1,
+    }
+}
+
 /// How one frame turns a model point into a pick-frame pixel (the Show Surface Finish overlay,
 /// `surface_overlay`, places its marks with it too).
 pub(super) enum View {
@@ -165,24 +189,37 @@ pub(super) fn refresh(ui: &MainWindow, ctx: &Shared) {
     crystal_axis_ui::refresh_section(ui, &ctx.render_ctx);
     physics_effects_ui::refresh(ui, &ctx.render_ctx);
     let model = ui.global::<CrystalAxisModel>();
+    let mut derived = DerivedLines::default();
     let placed = current(ui, ctx).and_then(|(view, length, axes)| {
         let axis = place_line(ui, &view, length, axes.gamma)?;
         let second = axes
             .alpha
             .and_then(|alpha| place_line(ui, &view, length * 0.8, alpha));
+        derived = DerivedLines {
+            third: axes
+                .beta()
+                .and_then(|beta| place_line(ui, &view, length * THIRD_LENGTH_FRACTION, beta))
+                .map(|line| silk_line(&line))
+                .into_iter()
+                .collect(),
+            optic: axes
+                .optic_axes()
+                .into_iter()
+                .flatten()
+                .filter_map(|dir| place_line(ui, &view, length * OPTIC_LENGTH_FRACTION, dir))
+                .map(|line| silk_line(&line))
+                .collect(),
+        };
         // The silk directions ride this overlay (`RenderEffectsModel.show_silk_directions`).
         let silk: Vec<SilkLine> = physics_effects_ui::silk_directions(ui, &ctx.render_ctx)
             .into_iter()
             .filter_map(|dir| place_line(ui, &view, length * SILK_LENGTH_FRACTION, dir))
-            .map(|line| SilkLine {
-                x0: line.from.0,
-                y0: line.from.1,
-                x1: line.to.0,
-                y1: line.to.1,
-            })
+            .map(|line| silk_line(&line))
             .collect();
         Some((axis, second, silk))
     });
+    model.set_third_lines(ModelRc::new(VecModel::from(derived.third)));
+    model.set_optic_lines(ModelRc::new(VecModel::from(derived.optic)));
     let Some((axis, second, silk)) = placed else {
         model.set_overlay_visible(false);
         model.set_second_visible(false);

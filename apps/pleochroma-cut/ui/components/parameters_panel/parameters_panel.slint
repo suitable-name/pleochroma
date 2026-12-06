@@ -33,7 +33,7 @@ export component ParametersPanel inherits Rectangle {
     property <int> last_tab;
     init => { root.last_tab = root.tab; }
     // Leaving a tab unmounts its fields, and a destroyed field never runs its `changed has-focus`:
-    // clear the shared text-focus flag here, and keep a Stone width typed but not applied. The
+    // clear the shared text-focus flag here, and keep a Girdle width typed but not applied. The
     // hand-over only runs when the typed text differs from the design's width as a number too, so
     // an unchanged "7" against "7.0000" makes no Rust call. The panel stays mounted while the
     // Tiers tab shows, so leaving the Stone tab for it hands the width over as well.

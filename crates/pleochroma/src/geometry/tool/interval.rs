@@ -8,10 +8,10 @@ use glam::Vec3;
 /// distance of zero is tangent to the tool and reports no interval. Same guard
 /// class as the slab loop's `denom`; the missed boundary is a measure-zero set
 /// and the choice is deterministic.
-const TANGENT_EPS: f32 = 1e-7;
+pub const TANGENT_EPS: f32 = 1e-7;
 
 /// `|denom|` below this treats a ray as parallel to a slab or plane.
-const PARALLEL_EPS: f32 = 1e-7;
+pub const PARALLEL_EPS: f32 = 1e-7;
 
 /// Roots of `a t^2 + 2 b t + c = 0` as `(lo, hi)`, or `None` when the ray is
 /// tangent (relative discriminant within [`TANGENT_EPS`]).

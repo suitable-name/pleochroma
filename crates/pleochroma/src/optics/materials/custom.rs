@@ -17,11 +17,28 @@ pub enum MaterialProblem {
     ScatteringAsymmetry,
     /// `scattering_sigma_s` is NaN, infinite or negative.
     ScatteringCoefficient,
+    /// `c_axis` is non-finite or too short to normalise, or `alpha_axis` is non-finite.
+    CrystalAxis,
+    /// `birefringence_delta` is not finite, or a constant-offset uniaxial extraordinary index
+    /// (`n_d + birefringence_delta`) falls below 1.
+    Birefringence,
+    /// `biaxial_delta_beta_alpha` lies outside `0..=birefringence_delta` on a biaxial material
+    /// with the achromatic offsets.
+    BiaxialOffsets,
 }
 
 impl std::fmt::Display for MaterialProblem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::CrystalAxis => f.write_str(
+                "the crystal axes must be finite, and the c-axis must not be (near) zero",
+            ),
+            Self::Birefringence => f.write_str(
+                "the birefringence must be finite and keep the extraordinary index at or above 1",
+            ),
+            Self::BiaxialOffsets => f.write_str(
+                "the biaxial beta-alpha offset must lie between 0 and the total birefringence",
+            ),
             Self::ScatteringAsymmetry => {
                 f.write_str("the scattering asymmetry g must be finite with |g| < 1")
             }
@@ -40,15 +57,39 @@ impl GemMaterial {
     /// what it reads (`optics::raytracer::scattering::hg`), so a material that fails here still
     /// renders; the check refuses the input where it enters.
     ///
+    /// It also checks the crystal data: a finite, non-zero `c_axis` (a zero axis gives a
+    /// degenerate frame), a finite `alpha_axis`, a finite `birefringence_delta` whose constant
+    /// extraordinary offset keeps the index at or above 1, and a biaxial `beta - alpha` offset
+    /// between 0 and the total birefringence.
+    ///
     /// # Errors
     ///
-    /// The first [`MaterialProblem`] found, asymmetry before coefficient.
+    /// The first [`MaterialProblem`] found: asymmetry, coefficient, crystal axis, birefringence,
+    /// biaxial offsets.
     pub fn validate(&self) -> Result<(), MaterialProblem> {
         if !self.scattering_g.is_finite() || self.scattering_g.abs() >= 1.0 {
             return Err(MaterialProblem::ScatteringAsymmetry);
         }
         if !self.scattering_sigma_s.is_finite() || self.scattering_sigma_s < 0.0 {
             return Err(MaterialProblem::ScatteringCoefficient);
+        }
+        if !self.c_axis.is_finite()
+            || self.c_axis.length_squared() < 1e-12
+            || self.alpha_axis.is_some_and(|v| !v.is_finite())
+        {
+            return Err(MaterialProblem::CrystalAxis);
+        }
+        let delta = self.birefringence_delta;
+        let constant_offset_uniaxial = self.biaxial_delta_beta_alpha.is_none()
+            && self.uniaxial_extraordinary_dispersion.is_none();
+        if !delta.is_finite() || (constant_offset_uniaxial && self.dispersion.n_d() + delta < 1.0) {
+            return Err(MaterialProblem::Birefringence);
+        }
+        if let Some(offset) = self.biaxial_delta_beta_alpha
+            && self.biaxial_principal_dispersion.is_none()
+            && !(0.0..=delta).contains(&offset)
+        {
+            return Err(MaterialProblem::BiaxialOffsets);
         }
         Ok(())
     }
@@ -68,6 +109,12 @@ impl GemMaterial {
     /// `b = delta / 1.910` reproduces the requested F-C delta exactly. The factor is computed
     /// from the wavelengths, not typed in. Regression test:
     /// `new_custom_dispersion_delta_measures_exactly_at_f_and_c`.
+    ///
+    /// A negative `dispersion_delta` is clamped to 0 (no dispersion), and `a` is floored at 1.0,
+    /// which raises `n_d` above `mean_ri` when `mean_ri - b / 0.5893^2` falls below 1. The F-C
+    /// delta is reproduced exactly only when neither clamp applies.
+    ///
+    /// A non-finite or negative entry of `absorption_rgb` counts as 0.
     #[must_use]
     pub fn new_custom(
         name: &str,
@@ -104,7 +151,9 @@ impl GemMaterial {
             dispersion: DispersionModel::Cauchy { a, b, c: 0.0 },
             birefringence_delta,
             // The `[R, G, B]` triple becomes the band set of `legacy_rgb_bands`.
-            absorption: AbsorptionTensor::isotropic(legacy_rgb_bands(absorption_rgb)),
+            absorption: AbsorptionTensor::isotropic(legacy_rgb_bands(
+                absorption_rgb.map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 }),
+            )),
             // `new_custom` takes no axis argument, so the c-axis is Vec3::Y.
             c_axis: Vec3::Y,
             // `new_custom` is a uniaxial or isotropic constructor, so it carries no biaxial

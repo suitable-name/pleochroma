@@ -111,6 +111,9 @@ mod pattern_score;
 #[cfg(feature = "worker")]
 mod ri_range;
 mod socket;
+// The process-wide streaming GPU hub of batched previews (see its own doc comment).
+#[cfg(feature = "worker")]
+mod stream_hub;
 #[cfg(feature = "worker")]
 mod tilt;
 mod tls;
@@ -743,6 +746,7 @@ fn start_worker_side(
             GpuBackend::disabled()
         },
     );
+    let batch = build_batch_setup(args, &gpu);
     // Makes the hybrid CPU/GPU split decision once, before the first real request,
     // rather than paying its 3-sample probe on whichever request happens to arrive
     // first. Only meaningful with a real adapter and the hybrid path (`OnlyGpu`/
@@ -828,8 +832,31 @@ fn start_worker_side(
         assets,
         jobs,
         payload: args.payload_encoding,
+        batch,
     };
     Ok((side, render))
+}
+
+/// `worker` builds: builds the process's batch setting -- with a usable GPU on the own lane,
+/// the one stream hub every connection's batch items go through (`stream_hub`). Every
+/// connection gets it through the render setup.
+#[cfg(feature = "worker")]
+fn build_batch_setup(
+    args: &ServeArgs,
+    gpu: &Arc<pleochroma::renderer::gpu_backend::GpuBackend>,
+) -> Arc<stream_hub::BatchSetup> {
+    #[cfg(feature = "gpu")]
+    let hub =
+        (args.render && args.compute_mode != ComputeMode::OnlyCpu && gpu.adapter_label().is_some())
+            .then(|| stream_hub::StreamHub::open(gpu))
+            .flatten()
+            .map(Arc::new);
+    #[cfg(not(feature = "gpu"))]
+    let _ = (args, gpu);
+    Arc::new(stream_hub::BatchSetup {
+        #[cfg(feature = "gpu")]
+        hub,
+    })
 }
 
 /// `worker` builds: opens the worker port with its own limiter, the registry with its

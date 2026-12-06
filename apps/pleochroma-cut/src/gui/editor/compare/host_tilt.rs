@@ -1,5 +1,6 @@
-/// "Tilt average": starts the tilt run of `surface`'s live session on a worker thread.
-/// Does nothing unless both sides were measured and no run is going or finished.
+/// "Tilt average": starts the tilt run of `surface`'s live session on a worker thread again,
+/// after a Cancel or a failure (the first run starts by itself, [`start_shown_runs`]). Does
+/// nothing unless both sides were measured and no run is going or finished.
 pub(super) fn start_tilt(surface: Surface) {
     let started = with_live_on(surface, |live| {
         let id = live.id;
@@ -10,8 +11,14 @@ pub(super) fn start_tilt(surface: Surface) {
     let Some((handle, Some((id, request, strip)))) = started else {
         return;
     };
-    let run = request.run;
     handle.with_model(|model| push_strip(&model, &strip));
+    spawn_tilt_run(id, request);
+}
+
+/// Spawns the thread of session `id`'s tilt `request`, already begun in its metrics; a thread
+/// that would not start becomes a visible failure in the strip.
+fn spawn_tilt_run(id: u64, request: TiltRequest) {
+    let run = request.run;
     if let Err(reason) = metrics::spawn_tilt(id, request, post_tilt) {
         warn!("{reason}");
         let failed = with_live(|live| {

@@ -555,6 +555,18 @@ export component PathsView inherits VerticalLayout {
                 }
             }
             if PathsModel.run_card_open: FormRow {
+                label: "Steps";
+                tooltip: "How many moves a path may chain, 1 to 5. Each step builds on the one before.";
+                LineEdit {
+                    enabled: root.unlocked;
+                    text <=> PathsModel.steps_text;
+                    placeholder-text: "3";
+                    accessible-label: "Steps";
+                    edited(typed) => { PathsModel.form_edited(); }
+                    changed has-focus => { EditorModel.text_focus = self.has-focus; }
+                }
+            }
+            if PathsModel.run_card_open: FormRow {
                 label: "Seed";
                 tooltip: "The same seed on the same design gives the same result.";
                 LineEdit {

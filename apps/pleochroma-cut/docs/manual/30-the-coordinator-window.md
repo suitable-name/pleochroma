@@ -304,7 +304,7 @@ and finds the coordinator again if its address changes.
 `--headless` runs the program as before, without ever opening a window: `pleochroma-worker --headless serve ...`,
 `--headless render ...`, `--headless join ...`, `--headless cert ...`. Use it in every service and script.
 
-- **Deprecation.** A command given without `--headless` still runs in 0.12.3, but prints one warning on
+- **Deprecation.** A command given without `--headless` still runs in 0.12.4, but prints one warning on
   standard error: `warning: "serve" without --headless is deprecated; add --headless`. Change scripts, service
   files and shortcuts now. A line with no command, or only `--minimized`, `--config <file>` or the other global flags, opens
   the window.
@@ -334,7 +334,7 @@ and finds the coordinator again if its address changes.
 | A removed device still connects | **Accept any client certificate** is on. Turn it off. |
 | A paired phone cannot find the coordinator after an address change | Check that **Announce this coordinator on the network** (Settings → Network → Discovery) is on. |
 | After a restart the coordinator is not running | A start at login opens only in the tray; look for its icon. A coordinator that must always run is a service (Chapter 10). |
-| An older app or worker is refused | Every computer must run the same release (protocol 46): update the apps, the coordinator and all workers together. |
+| An older app or worker is refused | Every computer must run the same release (protocol 47): update the apps, the coordinator and all workers together. |
 
 ## Next Steps
 

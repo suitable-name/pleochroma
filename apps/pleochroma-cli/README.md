@@ -427,8 +427,8 @@ no `--lighting`, no render server and no picture.
 
 ```
 pleochroma-cli explore <design> [--material NAME | --ri N]
-      [--budget quick|standard|thorough] [--rate-tilt 30|90] [--paths N] [--seed N]
-      [--moves LIST] [--block pavilion|crown] [--keep-outline yes|no] [--keep-meets yes|no]
+      [--budget quick|standard|thorough] [--steps N] [--rate-tilt 30|90] [--paths N]
+      [--seed N] [--moves LIST] [--block pavilion|crown] [--keep-outline yes|no] [--keep-meets yes|no]
       [--add-facets yes|no] [--remove-merge yes|no] [--table-crown yes|no]
       [--json | --csv] [--out FILE] [--write-designs DIR] [--quiet] [--db FILE]
 ```
@@ -436,7 +436,8 @@ pleochroma-cli explore <design> [--material NAME | --ri N]
 | Flag | Meaning |
 |---|---|
 | `--material NAME`, `--ri N` | Score in this material, or in a flat material of this index, instead of the design's own. |
-| `--budget SIZE` | `quick`, `standard` (default) or `thorough`: how many designs are tried and how far each is refined. Quick tries at most six move types and does not refine. |
+| `--budget SIZE` | `quick`, `standard` (default) or `thorough`: how many designs are tried and how far each is refined. Quick tries at most six move types and does not refine. Quick makes one move per path, standard up to three and thorough up to five. |
+| `--steps N` | The most moves one path holds, 1 to 5 (default: the run size's own). Each step carries the best designs of the step before on and tries moves on them. Progress lines of a run of several steps read `explore: step 2/3: ...`. |
 | `--rate-tilt DEG` | The range the tilt is rated over, `30` (default) or `90` degrees from table up. The tilt rows are headed "Rated tilt, to ±30°" (or ±90°), and the JSON and CSV carry `tilt_rating_range_deg`. There is no `--tilt-range`: the displayed tilt average of a path is `metrics --tilt --tilt-range DEG` on the design `--write-designs` wrote. |
 | `--paths N` | The most paths to return, 1 to 10 (default 8). |
 | `--seed N` | The run seed (default 0). The same inputs give the same result, whatever the number of cores. |
@@ -472,6 +473,16 @@ region (`pattern_center_observer_pct`, `pattern_center_light_mix`, `pattern_cent
 `depth_pct_of_width`, `table_width_pct_of_width`, `crown_height_pct_of_width`,
 `pavilion_depth_pct_of_width`, `smallest_facet_mm`, `facet_count`, `tier_count`). `model_version`,
 `pattern_model_version` and `tilt_rating_range_deg` are in the JSON, and on every CSV row.
+
+The JSON header also gives the depth of the run: `steps`, `carry` (the designs carried on after
+each step), `probe_per_family`, `probe_evaluations`, `refine_scope` (`seed`, `blocks` or `stone`),
+`later_seeds_per_family`, `later_probe_per_design` and `later_keep_per_design`. Each path has a
+`steps` array with one object per move, from the first to the path's own: `family`, `params`,
+`utility` (the design after that step, scored against your design) and `figures` when the step was
+measured in full (every step of a shown path is). A path of one move has one entry. Each move type in `tried` also has
+`same_as_earlier`, the designs dropped because the run had met the same stone before. The text
+report lists the steps of a path of several moves under its `Moves so far` line, for example
+`step 1: Culet facets  +0.42`.
 
 `explore` exits 0 when it finished; the other codes are the usual ones (1 for a wrong command
 line, 2 for a design that cannot be used, 3 for a file that could not be read or written).
@@ -545,7 +556,7 @@ to stop at and has to set the depth by measurement. A design whose depths were s
   changes. Then the design is solved again and the meets are worked out once more.
 - The limit is 2 % of the stone's size by default (0.2 mm on a 10 mm stone).
   `--max-move-fraction F` sets another share (above 0, at most 1). `--max-move MM` gives it in
-  millimeters, which needs the design's girdle diameter: a design without one refuses it
+  millimeters, which needs the design's girdle width: a design without one refuses it
   (exit code 1) and the message points to `--max-move-fraction`.
 - The report has one line for each moved tier, then the facets the new depths cut away, then
   the tiers that still float:
@@ -557,7 +568,7 @@ to stop at and has to set the depth by measurement. A design whose depths were s
   ```
 
   The numbers are the old and the new mast. Distances are in millimeters when the design has a
-  girdle diameter, else a share of the stone's size (`T (1.2 % of the stone's size off)`).
+  girdle width, else a share of the stone's size (`T (1.2 % of the stone's size off)`).
 - Moving a depth changes the design. The nearest point can be another point than the designer
   meant (on Pentalume, P2 moves down onto the culet), and the new depths can cut small tiers
   away (on Pentalume, all of P3 and C3).

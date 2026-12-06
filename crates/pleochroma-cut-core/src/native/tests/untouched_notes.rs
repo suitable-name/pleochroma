@@ -3,36 +3,53 @@
 
 use super::fixtures::reopen;
 use crate::{design::Design, preform::PreformSpec};
+use pleochroma_vault::test_designs::{self, TestDesign};
 
-/// "PC 46.019 For Fun" (`pc46019.asc`) by Michiko Huyhn. Its G-field notes
-/// (`"Cut to mast depth X."`, `"Set girdle width."`) must survive an import, solve and
-/// export unchanged. Copied from the `pleochroma_formats::asc` test fixture of the same
-/// name, which is private to that crate's tests.
-const ASC_FOR_FUN: &str = "GemCad 5.0\n\
-g 96 0.0\n\
-y 1 y\n\
-I 1.54\n\
-H PC 46.019  For Fun\n\
-H by Michiko Huyhn\n\
-a -44.864054 0.53791082 84 n P1 12 G Cut to mast depth X.\n\
-a -90.000000 0.78956831 36 12 84 n G1 60 n G1 G Set stone size.\n\
-a 54.575729 0.70935195 12 n C1 84 G Set girdle width.\n\
-a 0.000000 0.44755829 96 n U\n\
-F Also USFG Newsletter Sep 2013, Facets Jan 2014\n";
+/// The tiers of "PC 46.019 For Fun" (`pc46019.asc`) by Michiko Huyhn that carry its G-field
+/// notes (`"Cut to mast depth X."`, `"Set girdle width."`), which must survive an import,
+/// solve and export unchanged. The lines come from the design library
+/// (`pleochroma_vault::test_designs`); `None` when it is missing, and the test skips itself.
+fn asc_for_fun() -> Option<String> {
+    let text = test_designs::asc(TestDesign::ForFun)?;
+    test_designs::pick_lines(
+        &text,
+        &[
+            "GemCad 5.0",
+            "g 96 0.0",
+            "y 1 y",
+            "I 1.54",
+            "H PC 46.019",
+            "H by Michiko Huyhn",
+            "a -44.864054",
+            "a -90.000000 0.78956831",
+            "a 54.575729",
+            "a 0.000000 0.44755829",
+            "F Also USFG",
+        ],
+    )
+}
 
-/// "PC 42.060 Large Texas Star" (`pc42060.asc`) by Charles `McCoy`. Copied for the same
-/// reason as [`ASC_FOR_FUN`]. It covers the bare `"TCP"` instruction and a note this crate
-/// does not classify (`"Make table large enough to show all of the star"`).
-const ASC_LARGE_TEXAS_STAR: &str = "GemCad 5.0\n\
-g 80 0.0\n\
-y 5 y\n\
-I 1.61\n\
-H PC 42.060  Large Texas Star\n\
-H by Charles McCoy\n\
-a -40.000000 0.54589773 76 n 1 68 60 52 44 36 28 20 12 4 G TCP\n\
-a 40.000000 1.11585176 4 n A 12 20 28 36 44 52 60 68 76 G Establish girdle thickness\n\
-a 0.000000 0.72641642 80 n T G Make table large enough to show all of the star\n\
-F Leave #4 frosted\n";
+/// The tiers of "PC 42.060 Large Texas Star" (`pc42060.asc`) by Charles `McCoy`, taken from the
+/// library for the same reason as [`asc_for_fun`]. They cover the bare `"TCP"` instruction and a
+/// note this crate does not classify (`"Make table large enough to show all of the star"`).
+fn asc_large_texas_star() -> Option<String> {
+    let text = test_designs::asc(TestDesign::LargeTexasStar)?;
+    test_designs::pick_lines(
+        &text,
+        &[
+            "GemCad 5.0",
+            "g 80 0.0",
+            "y 5 y",
+            "I 1.61",
+            "H PC 42.060",
+            "H by Charles McCoy",
+            "a -40.000000",
+            "a 40.000000",
+            "a 0.000000",
+            "F Leave #4 frosted",
+        ],
+    )
+}
 
 /// Imports `asc_text` untouched, solves and re-exports it, and asserts every tier's
 /// `G`-field text came back exactly as the file stated it, verbatim across the
@@ -60,10 +77,16 @@ fn assert_untouched_import_preserves_notes_on_export(asc_text: &str) {
 
 #[test]
 fn untouched_import_preserves_g_field_notes_on_export_for_fun() {
-    assert_untouched_import_preserves_notes_on_export(ASC_FOR_FUN);
+    let Some(text) = asc_for_fun() else {
+        return;
+    };
+    assert_untouched_import_preserves_notes_on_export(&text);
 }
 
 #[test]
 fn untouched_import_preserves_g_field_notes_on_export_large_texas_star() {
-    assert_untouched_import_preserves_notes_on_export(ASC_LARGE_TEXAS_STAR);
+    let Some(text) = asc_large_texas_star() else {
+        return;
+    };
+    assert_untouched_import_preserves_notes_on_export(&text);
 }

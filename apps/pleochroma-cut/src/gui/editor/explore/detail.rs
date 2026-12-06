@@ -9,7 +9,7 @@
 //! the event loop and the page is filled again.
 
 use super::{
-    rows::{figure_group, region_bar, sheet_row},
+    rows::{figure_group, region_bar, sheet_row, step_row},
     state::{DetailCache, PathExtra, StoredRun, visible_indices, with_panel},
     view::{DetailData, push_detail},
 };
@@ -24,7 +24,7 @@ use pleochroma::{
 };
 use pleochroma_cut_core::{Design, explore::SensedStone, optimize::canonical_environment};
 use pleochroma_editor::explore_view::{
-    FigureInputs, SheetChangeRowView, figure_groups, region_bars,
+    FigureInputs, SheetChangeRowView, figure_groups, region_bars, step_rows,
     text::{counter_text, path_title},
 };
 use slint::{ComponentHandle, Image, ModelRc, SharedPixelBuffer, VecModel};
@@ -324,6 +324,12 @@ pub(super) fn fill(ui: &MainWindow) {
         )),
         sheet: ModelRc::new(VecModel::from(
             sheet.iter().map(sheet_row).collect::<Vec<_>>(),
+        )),
+        steps: ModelRc::new(VecModel::from(
+            step_rows(result, path)
+                .iter()
+                .map(step_row)
+                .collect::<Vec<_>>(),
         )),
         maps: maps_of(base_maps.as_ref(), extra.as_ref().map(|extra| &extra.maps)),
         path_label: title_of(&selected),

@@ -82,6 +82,9 @@ divan = { workspace = true }
 # The integration tests and examples of this crate reach `Design::concave_fixture` through the
 # feature `test-fixtures`; unit tests get it through `cfg(test)`.
 pleochroma-cut-core = { path = ".", features = ["test-fixtures"] }
+# Published test designs read from the owner's design library at run time (tests, benches and
+# examples skip when it is missing).
+pleochroma-vault = { workspace = true, features = ["test-designs"] }
 
 [[bench]]
 name = "candidate_eval"

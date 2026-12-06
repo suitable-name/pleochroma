@@ -31,6 +31,9 @@ pleochroma-cut-core = { workspace = true, features = ["test-fixtures"] }
 # 103-tier probe design `live_update`/`mesh_cache`/`raster` tests build from) --
 # never pulled into the library itself.
 pleochroma-formats = { workspace = true }
+# The "CrackOtto-Step" design itself, read from the design library at run time (skipped when
+# missing); tests only.
+pleochroma-vault = { workspace = true, features = ["test-designs"] }
 # `raster::tests::renders_the_standard_round_brilliant_without_panicking` only: a
 # manual, `#[ignore]`d PNG-to-temp-dir visual smoke test, `#[cfg(not(target_arch =
 # "wasm32"))]` (this crate's own `std::fs` use is confined to that one gated test --

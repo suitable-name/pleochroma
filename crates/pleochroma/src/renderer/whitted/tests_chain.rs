@@ -14,8 +14,8 @@ use crate::{
 };
 
 use super::{
-    WhittedPrep,
-    chain::{trace_chain, trace_chain_with_cutoff},
+    CUTOFF, WhittedPrep,
+    chain::{trace_chain, trace_chain_counting_pruned, trace_chain_with_cutoff},
     fresnel::{fresnel_unpolarised_f32, refract},
 };
 
@@ -148,6 +148,111 @@ fn leaf_weights_conserve_energy_without_absorption() {
             "{sum:?}"
         );
     }
+}
+
+/// The production cutoff may drop only what the branches it prunes are worth: each pruned branch
+/// weighs under `CUTOFF` in every channel, and in a unit environment without absorption it would
+/// have returned at most that. The slack covers the order of the `f32` sums.
+#[test]
+fn the_production_cutoff_loses_at_most_what_its_pruned_branches_are_worth() {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let camera = Camera::new(0.6, 0.45, 3.0, 42.0);
+    let material = GemMaterial::diamond();
+    let env = EnvironmentMap::uniform(4, 2, [1.0; 3]);
+    let scene = FrameScene {
+        camera: &camera,
+        width: 24,
+        height: 16,
+        planes: &planes,
+        facet_finishes: &[],
+        material: &material,
+        max_bounces: 256,
+        environment: EnvironmentSource::hdr(&env),
+    };
+    let soa = build_plane_soa(&planes);
+    let prep = WhittedPrep::for_tests(1.5, Vec3::ZERO, Vec3::ONE, 256, 1);
+    let mut total_pruned = 0_u32;
+    for y in (4..12).step_by(2) {
+        for x in (6..18).step_by(2) {
+            let ray = camera.generate_ray(x as f32, y as f32, 24.0, 16.0, 0.0, 0.0);
+            let trace = |cutoff: f32| {
+                trace_chain_counting_pruned(
+                    &scene,
+                    &[],
+                    &soa,
+                    &prep,
+                    ray,
+                    1.5,
+                    -ray.dir,
+                    None,
+                    cutoff,
+                    None,
+                )
+            };
+            let (full, dropped_at_zero) = trace(0.0);
+            let (cut, pruned) = trace(CUTOFF);
+            assert_eq!(dropped_at_zero, 0, "pixel ({x}, {y})");
+            let lost = full - cut;
+            let allowed = (pruned as f32).mul_add(CUTOFF, 1.0e-5);
+            assert!(
+                lost.min_element() >= -1.0e-5 && lost.max_element() <= allowed,
+                "pixel ({x}, {y}): lost {lost:?}, {pruned} pruned branches allow {allowed}"
+            );
+            total_pruned += pruned;
+        }
+    }
+    assert!(total_pruned > 0, "the cutoff pruned nothing in these rays");
+}
+
+/// A tool surface has an index past the facet finishes: its hit must not read the frost table,
+/// while the hit of a frosted facet returns exactly its prepared entry.
+#[test]
+fn a_tool_hit_never_reads_the_frost_table_and_a_frosted_facet_returns_its_entry() {
+    let planes = cube(1.0);
+    let mut finishes = vec![FacetFinish::Polished; planes.len()];
+    finishes[0] = FacetFinish::Frosted;
+    let tools = [ToolPrimitive::ball(Vec3::new(0.0, 0.5, 0.0), 0.3)];
+    let camera = Camera::new(0.0, 0.0, 3.0, 42.0);
+    let material = GemMaterial::diamond();
+    let env = EnvironmentMap::uniform(4, 2, [1.0; 3]);
+    let scene = FrameScene {
+        camera: &camera,
+        width: 2,
+        height: 2,
+        planes: &planes,
+        facet_finishes: &finishes,
+        material: &material,
+        max_bounces: 64,
+        environment: EnvironmentSource::hdr(&env),
+    };
+    let mut prep = WhittedPrep::for_tests(1.5, Vec3::ZERO, Vec3::ONE, 64, 1);
+    let expected = Vec3::new(0.1, 0.3, 0.7);
+    // Every entry but the frosted facet's is poison: reading one would show in the result.
+    prep.frost = (0..planes.len())
+        .map(|facet| if facet == 0 { expected } else { Vec3::NAN })
+        .collect();
+    let soa = build_plane_soa(&planes);
+
+    // Straight down the cavity: the ray meets the tool surface and then the polished bottom face,
+    // along the axis, and never the frosted facet.
+    let down = Ray {
+        origin: Vec3::new(0.0, 2.0, 0.0),
+        dir: Vec3::NEG_Y,
+    };
+    let rgb = trace_chain(&scene, &tools, &soa, &prep, down, 1.5, Vec3::Y, None);
+    assert!(rgb.is_finite(), "{rgb:?}");
+    assert!(
+        rgb.min_element() > 0.99 && rgb.max_element() <= 1.00001,
+        "{rgb:?}"
+    );
+
+    // Straight at the frosted facet, past the ball.
+    let sideways = Ray {
+        origin: Vec3::new(3.0, 0.0, 0.0),
+        dir: Vec3::NEG_X,
+    };
+    let rgb = trace_chain(&scene, &tools, &soa, &prep, sideways, 1.5, Vec3::X, None);
+    assert_eq!(rgb, expected);
 }
 
 #[test]

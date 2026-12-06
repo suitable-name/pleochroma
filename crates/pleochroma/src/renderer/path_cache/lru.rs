@@ -37,7 +37,14 @@ pub fn scan(root: &Path) -> io::Result<Vec<CacheEntry>> {
         Err(error) => return Err(error),
     };
     let mut out = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(%error, "path cache: skipped an unreadable entry while scanning");
+                continue;
+            }
+        };
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };

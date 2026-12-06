@@ -97,11 +97,11 @@ pub const MAX_REMOTE_BATCH_LANES: u32 = 32;
 pub fn clamp_remote_batch_lanes(lanes: u32) -> u32 {
     lanes.clamp(MIN_REMOTE_BATCH_LANES, MAX_REMOTE_BATCH_LANES)
 }
-/// Dispatchers a preview batch runs against a remote GPU worker when the user never chose
-/// a lane count: each keeps two batches of [`DEFAULT_REMOTE_PREVIEW_BATCH_SIZE`] pictures
-/// in flight on one persistent connection, so two connections already queue 40 pictures.
-/// A CPU worker (or a coordinator) keeps [`DEFAULT_REMOTE_BATCH_LANES`].
-pub const GPU_REMOTE_BATCH_LANES: u32 = 2;
+/// Dispatchers a preview batch runs against a remote GPU worker when the user never chose a
+/// lane count: one connection's batch credits already keep the worker's stream fed, so a
+/// second dispatcher would only compete for them. A CPU worker (or a coordinator) keeps
+/// [`DEFAULT_REMOTE_BATCH_LANES`].
+pub const GPU_REMOTE_BATCH_LANES: u32 = 1;
 /// Pictures per batched preview request, for new settings.
 pub const DEFAULT_REMOTE_PREVIEW_BATCH_SIZE: u32 = 10;
 /// The fewest pictures per batched preview request.
@@ -110,7 +110,7 @@ pub const MIN_REMOTE_PREVIEW_BATCH_SIZE: u32 = 1;
 pub const MAX_REMOTE_PREVIEW_BATCH_SIZE: u32 = 32;
 
 /// The dispatcher count for a remote preview batch: `stored` when the user ever set a lane
-/// count, [`GPU_REMOTE_BATCH_LANES`] for a GPU worker otherwise, else `stored`.
+/// count; otherwise [`GPU_REMOTE_BATCH_LANES`] for a GPU worker, else `stored`.
 #[must_use]
 pub const fn effective_remote_batch_lanes(stored: u32, user_set: bool, remote_is_gpu: bool) -> u32 {
     if remote_is_gpu && !user_set {
@@ -425,8 +425,8 @@ pub struct AppSettings {
     pub remote_batch_lanes: u32,
     /// Whether the user ever set [`Self::remote_batch_lanes`] ([`Self::set_remote_batch_lanes`]
     /// raises it). Until then a preview batch against a GPU worker uses
-    /// [`GPU_REMOTE_BATCH_LANES`] dispatchers instead of the stored default, because the
-    /// batched requests keep the GPU busy with few connections; a user's own choice is
+    /// [`GPU_REMOTE_BATCH_LANES`] dispatcher instead of the stored default, because the
+    /// batch credits keep the GPU busy on one connection; a user's own choice is
     /// always honoured. A file without the key loads `false`.
     #[serde(default)]
     pub remote_batch_lanes_user_set: bool,

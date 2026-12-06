@@ -188,16 +188,28 @@ fn from_database_angles_expands_n_girdle_facets_form() {
         );
     }
 
-    // Adjacent facets should be evenly spaced at 360/48 = 7.5 degrees apart
-    // (indices generated as i * gear_teeth / N for i in 0..N).
-    let phi = |p: &pleochroma::geometry::GpuFacetPlane| p.normal[2].atan2(p.normal[0]).to_degrees();
-    let mut delta = phi(&planes[1]) - phi(&planes[0]);
-    if delta < 0.0 {
-        delta += 360.0;
+    // Every adjacent pair, and the wrap from the last facet back to the first, should be
+    // 360/48 = 7.5 degrees apart (indices generated as i * gear_teeth / N for i in 0..N).
+    let phi = |p: &pleochroma::geometry::GpuFacetPlane| {
+        p.normal[2]
+            .atan2(p.normal[0])
+            .to_degrees()
+            .rem_euclid(360.0)
+    };
+    let mut azimuths: Vec<f32> = planes.iter().map(phi).collect();
+    azimuths.sort_by(f32::total_cmp);
+    assert_eq!(azimuths.len(), 48);
+    for pair in azimuths.windows(2) {
+        let delta = pair[1] - pair[0];
+        assert!(
+            (delta - 7.5).abs() < 0.5,
+            "expected ~7.5 deg spacing between adjacent expanded girdle facets, got {delta}"
+        );
     }
+    let wrap = azimuths[0] + 360.0 - azimuths[47];
     assert!(
-        (delta - 7.5).abs() < 0.5,
-        "expected ~7.5 deg spacing between adjacent expanded girdle facets, got {delta}"
+        (wrap - 7.5).abs() < 0.5,
+        "expected ~7.5 deg across the wrap from the last facet to the first, got {wrap}"
     );
 }
 
@@ -371,18 +383,15 @@ fn from_database_angles_puts_a_signed_girdle_row_on_the_girdle() {
 
 #[test]
 fn from_database_angles_handles_an_angle_above_90_degrees() {
-    // Above 90 degrees the row still lands on the girdle offset (-1) and the normal follows
-    // the side formula with the real angle: the crown row tilts to y = cos(120) = -0.5, the
-    // pavilion row to y = +0.5, both with horizontal part sin(120) along +Z. The side is
-    // decided by the facet name.
-    let theta = 120.0f32.to_radians();
-    let cases = [("C1", theta.cos()), ("P1", -theta.cos())];
-    for (facet, want_y) in cases {
+    // Above 90 degrees the row is clamped to a vertical facet: the girdle offset (-1) and a
+    // horizontal normal (0, 0, 1) at a quarter turn, for the crown and the pavilion row
+    // alike (the tilt of the unclamped angle would point the normal at the wrong side).
+    for facet in ["C1", "P1"] {
         let rows = with_filler(vec![spec(facet, "120.00\u{b0}", "24", "")]);
         let planes = StandardGemCuts::from_database_angles(&rows, 96);
         assert_eq!(planes.len(), 10, "facet {facet}");
         let n = normal_of(&planes[0]);
-        let want = Vec3::new(0.0, want_y, theta.sin());
+        let want = Vec3::new(0.0, 0.0, 1.0);
         assert!(
             (n - want).length() < 1e-4,
             "facet {facet}: normal {n:?}, want {want:?}"
@@ -393,6 +402,25 @@ fn from_database_angles_handles_an_angle_above_90_degrees() {
             planes[0].d
         );
     }
+}
+
+#[test]
+fn from_database_angles_reads_table_and_culet_from_the_facet_label() {
+    // The culet is the last of five rows, which the positional guess would call crown, and
+    // the table is the first, which it would call pavilion: only the labels decide.
+    let mut rows = vec![spec("table", "0.00\u{b0}", "", "")];
+    rows.extend((0..3).map(|i| spec(&format!("filler{i}"), "45.00\u{b0}", "1,2,3", "")));
+    rows.push(spec("culet", "0.00\u{b0}", "", ""));
+    let planes = StandardGemCuts::from_database_angles(&rows, 96);
+    assert_eq!(planes.len(), 11);
+
+    let table = &planes[0];
+    assert!(normal_of(table).y > 0.0, "table normal {table:?}");
+    assert!((table.d + 0.32).abs() < 1e-6, "table offset {}", table.d);
+
+    let culet = &planes[10];
+    assert!(normal_of(culet).y < 0.0, "culet normal {culet:?}");
+    assert!((culet.d + 0.88).abs() < 1e-6, "culet offset {}", culet.d);
 }
 
 #[test]

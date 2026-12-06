@@ -49,8 +49,8 @@ const fn to_byte(scaled: f32) -> u8 {
 }
 
 /// The projection (beauty) pixel coordinate of map pixel `coord`: a map of `size` pixels
-/// spanning `extent` projection pixels from the origin. The same mapping the analytical
-/// overlay uses, so both sources draw the same patterns at the same beauty positions.
+/// spanning `extent` projection pixels from the origin. The analytical overlay's mapping
+/// (`optical_overlay::projection_coord`) at origin 0: an attribution map is never a tile.
 fn projection_coord(coord: usize, extent: u32, size: u32) -> u32 {
     let scaled = coord as u64 * u64::from(extent) / u64::from(size.max(1));
     u32::try_from(scaled).unwrap_or(u32::MAX)
@@ -357,6 +357,42 @@ mod tests {
             [SIZE, SIZE],
         );
         assert!(off.as_chunks::<4>().0.iter().all(|p| p[3] == 0));
+    }
+
+    #[test]
+    fn exactly_half_scattered_draws_the_ring_and_one_below_does_not() {
+        let mut map = blank();
+        let none = Flags::default();
+        let scattered = Flags {
+            scattered: true,
+            fluoresced: false,
+        };
+        // Pixel (2, 3) is on the ring: 2 of its 4 hits scattered, exactly the share (`>=`).
+        let half = 3 * SIZE + 2;
+        for flags in [scattered, scattered, none, none] {
+            map.add(half, RETURNED, flags, 1.0);
+        }
+        // Pixel (4, 3) is on the ring with 1 of 4 hits scattered, below the share.
+        let below = 3 * SIZE + 4;
+        for flags in [scattered, none, none, none] {
+            map.add(below, RETURNED, flags, 1.0);
+        }
+        let ring = style([false, false, false, true], 1.0);
+        let rgba = attribution_rgba(&map, ring, ShareMode::Probability, [SIZE, SIZE]);
+        assert_eq!(at(&rgba, 2, 3), [255, 140, 13, 128]);
+        assert_eq!(at(&rgba, 4, 3)[3], 0);
+    }
+
+    #[test]
+    fn fewer_than_four_samples_draw_at_half_alpha_and_four_at_full() {
+        let mut map = blank();
+        let none = Flags::default();
+        fill(&mut map, (1, 0), RETURNED, (3, 0), none);
+        fill(&mut map, (2, 0), RETURNED, (4, 0), none);
+        let layers = style([false, false, true, false], 1.0);
+        let rgba = attribution_rgba(&map, layers, ShareMode::Probability, [SIZE, SIZE]);
+        assert_eq!(at(&rgba, 1, 0)[3], 128, "3 samples are converging");
+        assert_eq!(at(&rgba, 2, 0)[3], 255, "4 samples are not");
     }
 
     #[test]

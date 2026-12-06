@@ -20,6 +20,21 @@ use super::{WhittedDecline, env::WhittedEnv, frost, tint::BinnedAbsorption};
 /// this depth ends the chain, on the CPU and in the shader that reads `max_depth`.
 pub const MAX_DEPTH: u32 = 128;
 
+/// The wavelengths, in nanometers, at which Fire mode reads the refractive index of the red,
+/// green and blue chain.
+///
+/// They sit near the centers of the red, green and blue sensitivity of the display primaries, so
+/// each chain traces the index its channel mostly sees.
+pub const FIRE_PROBE_WAVELENGTHS_NM: [f32; 3] = [615.0, 545.0, 465.0];
+
+/// The smallest index difference between the red and the blue chain for which Fire mode traces
+/// three chains.
+///
+/// Below it the dispersion is too small to show as color, and one chain at the D-line index gives
+/// the same image for a third of the work. It is far below the index spread of any gem, even the
+/// least dispersive, so only a material with no dispersion at all falls under it.
+pub const FIRE_MIN_INDEX_SPREAD: f32 = 1.0e-5;
+
 /// A refractive-index chain and the RGB channels its radiance contributes to.
 #[derive(Clone, Copy, Debug)]
 pub struct Chain {
@@ -75,8 +90,8 @@ impl<'a> WhittedPrep<'a> {
         }
         let material = scene.material;
         let indices =
-            [615.0, 545.0, 465.0].map(|wavelength| material.dispersion.evaluate(wavelength));
-        let three = ray.fire && (indices[0] - indices[2]).abs() >= 1.0e-5;
+            FIRE_PROBE_WAVELENGTHS_NM.map(|wavelength| material.dispersion.evaluate(wavelength));
+        let three = ray.fire && (indices[0] - indices[2]).abs() >= FIRE_MIN_INDEX_SPREAD;
         let chains = if three {
             std::array::from_fn(|index| Chain {
                 n: indices[index],

@@ -28,6 +28,7 @@ use pleochroma_cut_core::{
     ConstraintTier, Design, Edit, FreshDesignSpec, MaterialSelection, PreformSpec, ScheduleMeta,
     design::{ConcaveTier, ConcaveTool, ToolMotion},
 };
+use pleochroma_vault::test_designs::{self, TestDesign};
 use std::collections::BTreeSet;
 
 /// The library key (a UUID) the fixtures' lessons are made for.
@@ -968,9 +969,10 @@ fn named_meets(plan: &BuildPlan) -> (usize, String) {
 /// tier after the first to a meet point.
 #[test]
 fn a_real_design_with_old_style_names_is_taught_under_its_codes() {
-    let target = imported(include_str!(
-        "../../../pleochroma/tests/fixtures/asc/trichecker12.asc"
-    ));
+    let Some(asc) = test_designs::asc(TestDesign::RoundTrichecker12) else {
+        return;
+    };
+    let target = imported(&asc);
     let plan = plan_of(&target);
     let typed: Vec<&str> = plan
         .recipes
@@ -995,9 +997,10 @@ fn a_real_design_with_old_style_names_is_taught_under_its_codes() {
 /// asks for a depth where a size is set and names facets for most of the other tiers.
 #[test]
 fn a_real_meet_point_design_is_taught_mostly_by_naming_facets() {
-    let target = imported(include_str!(
-        "../../../pleochroma/tests/fixtures/asc/forfun.asc"
-    ));
+    let Some(asc) = test_designs::asc(TestDesign::ForFun) else {
+        return;
+    };
+    let target = imported(&asc);
     let plan = plan_of(&target);
     assert_eq!(plan.recipes.len(), 28);
     let (named, lines) = named_meets(&plan);

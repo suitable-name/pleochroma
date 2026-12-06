@@ -30,6 +30,10 @@ thread_local! {
 /// ([`configured`]) and the device keeps driver data; without one every compile is fresh and
 /// nothing is counted. A job that wants to know whether a stretch of work compiled anything
 /// compares this number before and after.
+///
+/// A shard with no usable stored blob is counted before its compile starts; a stored blob the
+/// driver outgrew is counted only when the shard is saved, after its compile; a stored blob the
+/// driver rejected but replaced with data of equal or smaller size is not counted.
 #[must_use]
 pub fn fresh_compiles() -> u64 {
     FRESH_COMPILES.load(AtomicOrdering::Relaxed)
@@ -120,23 +124,26 @@ fn cache_file(info: &wgpu::AdapterInfo, shard: &str) -> Option<PathBuf> {
     )
 }
 
+/// Reads the whole file at `path`; an empty file or one longer than `max` bytes is an error.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_blob(path: &std::path::Path, max: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() as u64 > max {
+        return Err(std::io::Error::other("empty or oversized pipeline cache"));
+    }
+    Ok(bytes)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn load_blob(info: &wgpu::AdapterInfo, shard: &str) -> Option<Vec<u8>> {
-    use std::io::Read;
     // Bound allocations even if an interrupted external writer changes the file
     // between metadata and read. Cache misses always fall back to compilation.
     const MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024;
     let path = cache_file(info, shard)?;
-    let read = || -> std::io::Result<Vec<u8>> {
-        let file = std::fs::File::open(&path)?;
-        let mut bytes = Vec::new();
-        file.take(MAX_BLOB_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.is_empty() || bytes.len() as u64 > MAX_BLOB_BYTES {
-            return Err(std::io::Error::other("empty or oversized pipeline cache"));
-        }
-        Ok(bytes)
-    };
-    match read() {
+    match read_blob(&path, MAX_BLOB_BYTES) {
         Ok(bytes) => {
             tracing::info!(
                 target: crate::diag::TRACER_TARGET,
@@ -205,11 +212,20 @@ fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
         sync::atomic::{AtomicU64, Ordering},
     };
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    // Once per folder and process: a sweep reads the whole directory.
+    static SWEPT: OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> = OnceLock::new();
     let parent = path
         .parent()
         .ok_or_else(|| std::io::Error::other("cache needs parent"))?;
     std::fs::create_dir_all(parent)?;
-    sweep_stale_temporaries(parent);
+    let first_write_here = SWEPT
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(parent.to_path_buf());
+    if first_write_here {
+        sweep_stale_temporaries(parent);
+    }
     let mut temporary = None;
     // PID, timestamp and sequence keep parallel writers off the same temporary file.
     // Collisions are retried a bounded number of times.

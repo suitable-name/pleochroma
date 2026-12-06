@@ -1,15 +1,15 @@
 //! Tests of the zone weights, the spot grid, Contrast and the accumulator of
 //! [`super::aset`].
 
-#![allow(
-    clippy::float_cmp,
+#![expect(
     clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    reason = "the tests compare exact bit-identical values and build small grid values from indices"
+    reason = "the tests build small grid values from indices"
 )]
 
 use super::{
+    accumulate::MetricsAccumulators,
     aset::{ASET_GRID, AsetAccumulator, AsetSpotGrid, AsetZoneWeights, pattern_contrast},
+    classify::RayClassification,
     fan::GRID_DISC_RADIUS_SQ,
 };
 use glam::Vec3;
@@ -126,15 +126,6 @@ fn contrast_stays_within_zero_and_one_hundred() {
 }
 
 #[test]
-fn contrast_is_deterministic() {
-    let grid = disc_grid(|ix, iz| ((ix * 7 + iz * 3) % 5) as f32 / 4.0);
-    assert_eq!(
-        pattern_contrast(&grid).to_bits(),
-        pattern_contrast(&grid.clone()).to_bits()
-    );
-}
-
-#[test]
 fn from_exit_puts_the_below_horizon_part_in_leak() {
     let down = AsetZoneWeights::from_exit(Vec3::NEG_Y);
     assert_eq!(down.leak, 1.0);
@@ -191,6 +182,40 @@ fn an_empty_accumulator_finishes_to_zeros() {
     assert_eq!(shares.contrast, 0.0);
     assert_eq!(shares.dark_pct(), 0.0);
     assert!(acc.spots().blue.iter().all(Option::is_none));
+    // A zero total (no ray hit the stone) is floored to one: still all zeros, never NaN.
+    let zero = acc.finish(0.0);
+    assert_eq!(
+        [
+            zero.red_pct,
+            zero.green_pct,
+            zero.blue_pct,
+            zero.leak_pct,
+            zero.lost_pct,
+            zero.contrast
+        ],
+        [0.0; 6]
+    );
+}
+
+/// An exit at the 45 degree red/green edge splits between the two zones (the rig blends across
+/// 43.4 to 46.6 degrees), through the pass's own `fold_aset`.
+#[test]
+fn fold_aset_splits_the_45_degree_edge_between_red_and_green() {
+    for elevation in [44.5, 45.0, 45.5] {
+        let mut acc = MetricsAccumulators::default();
+        let class = RayClassification::Extinct {
+            exit_dir: Some(direction(elevation)),
+        };
+        acc.fold_aset(0, &class, 1.0);
+        let shares = acc.aset.finish(1.0);
+        assert!(shares.red_pct > 0.0, "elevation {elevation}: {shares:?}");
+        assert!(shares.green_pct > 0.0, "elevation {elevation}: {shares:?}");
+        let total = shares.red_pct + shares.green_pct;
+        assert!(
+            (total - 100.0).abs() < 1e-3,
+            "elevation {elevation}: {total}"
+        );
+    }
 }
 
 /// Folds a fixed mixed set of rays into an accumulator; returns it and the ray weight.

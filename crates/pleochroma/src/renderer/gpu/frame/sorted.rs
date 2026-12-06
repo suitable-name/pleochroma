@@ -297,6 +297,16 @@ impl GpuFrameRenderer {
         self.timing_memory.clear();
     }
 
+    /// Whether this renderer has declined the sorted wavefront for any chunk so far.
+    ///
+    /// A decline is noted when a chunk is prepared, so the answer is meaningful after the first
+    /// frame: a benchmark that pins the sorted engine uses it to tell a device that runs it from
+    /// one that silently keeps the megakernel.
+    #[must_use]
+    pub const fn has_declined_sorted(&self) -> bool {
+        self.sorted.declined != 0
+    }
+
     /// The settings in force; `None` while the sorted wavefront is off, and always in the browser
     /// build.
     fn sorted_settings(&self) -> Option<SortedSettings> {

@@ -110,10 +110,10 @@ pub struct DesignMetadata {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     /// The design is excluded from the Rough Planner's candidate set.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "crate::native::schema::is_false")]
     pub planner_excluded: bool,
     /// The owner marked the design ignored in the library.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "crate::native::schema::is_false")]
     pub ignored: bool,
     /// Keys a newer build wrote that this build does not claim; written back as read.
     #[serde(flatten, default)]

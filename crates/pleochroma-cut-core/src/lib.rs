@@ -174,10 +174,11 @@ pub use crystal_axis::{
     width_azimuth_deg,
 };
 pub use cutting_sheet::{
-    ConcaveRowInfo, ConcaveTierDelta, CutSheetRow, CuttingSheet, SHEET_NAME_WIDTH,
-    SheetOrientation, SheetRuleCheck, TierDelta, diff_concave_tiers, diff_tiers,
-    format_sheet_index, format_sheet_index_on_gear, format_sheet_indices,
-    format_sheet_indices_on_gear,
+    ConcaveRowInfo, ConcaveTierDelta, CutSheetRow, CuttingSheet, OPTIC_AXIS_WAVELENGTH_NM,
+    SHEET_NAME_WIDTH, SheetOrientation, SheetRuleCheck, TierDelta, biaxial_axes_text,
+    diff_concave_tiers, diff_tiers, format_sheet_index, format_sheet_index_on_gear,
+    format_sheet_indices, format_sheet_indices_on_gear, optic_axis_angle_deg,
+    optic_axis_angle_from_indices,
 };
 pub use design::{
     ConcaveFrame, ConstraintTier, CutMeet, CutMeetAnchor, CutMeets, DEFAULT_SNAP_MAX_MOVE_FRACTION,

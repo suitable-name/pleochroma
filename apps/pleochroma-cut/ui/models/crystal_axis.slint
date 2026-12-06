@@ -12,10 +12,14 @@
 // Every position is in the viewport's LOGICAL coordinates (the same space the pointer events
 // use), like `ManipulateModel`; in the Diagram view they are UNZOOMED and `CrystalAxisOverlay`
 // maps them through the view's zoom and pan.
+import { SilkLine } from "render_effects.slint";
+
 export global CrystalAxisModel {
     // --- The Stone tab ---------------------------------------------------------------------
     // Whether the material is biaxial: the section then offers the Second Axis.
     in property <bool> biaxial: false;
+    // For a biaxial material: which principal direction each axis sets, and 2V; else empty.
+    in property <string> biaxial_text: "";
     // The Second Axis of the design's own setting: `second_set` is the "set" switch (off keeps
     // the material's own second direction) and `second_deg` its turn, 0 to 180 degrees.
     in-out property <bool> second_set: false;
@@ -77,6 +81,13 @@ export global CrystalAxisModel {
     in property <length> second_y1;
     in property <length> second_tip_x;
     in property <length> second_tip_y;
+    // The read-only lines of a biaxial stone, derived from the two axes above: Y (beta), zero or
+    // one line, and the two optic axes, zero or two lines. Each line's (x1, y1) is its upper end,
+    // where its label goes. `live_*` are the same over a view-only picture.
+    in property <[SilkLine]> third_lines: [];
+    in property <[SilkLine]> optic_lines: [];
+    in property <[SilkLine]> live_third_lines: [];
+    in property <[SilkLine]> live_optic_lines: [];
     // Handle under the pointer or being dragged: -1 none, 0 Crystal Axis, 1 Second Axis.
     in property <int> hovered: -1;
     // `true` from a granted `drag_begin` until `drag_end` / `drag_cancel`.

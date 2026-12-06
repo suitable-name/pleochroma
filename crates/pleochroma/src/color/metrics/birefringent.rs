@@ -18,6 +18,10 @@
 //! incident `k`, and the exit Fresnel transmittance uses that index. The metrics are CPU only
 //! (no WGSL twin).
 //!
+//! A frosted entry facet traces both modes as the same plain trace (the facet scatters the ray
+//! before any mode split), so the pair is bit-identical and adds zero separation at full weight
+//! to Doubling: Doubling therefore reads lower on frosted stones.
+//!
 //! The mode-aware trace is [`trace_mode`]; an isotropic stone never reaches it (the integer fast
 //! path of `evaluate`/`classify` is taken when `StoneArena::modes` is `None`).
 
@@ -148,6 +152,8 @@ impl Modes {
     /// the traces that do not split into modes (a frosted entry facet).
     const fn base_index(&self, line: Line) -> f32 {
         match self {
+            // Unreachable: `StoneArena::modes` comes from `Modes::anisotropic()`, which never
+            // yields `Isotropic`. Kept as a neutral index.
             Self::Isotropic => 1.0,
             Self::Uniaxial { n_o, .. } => n_o[line.slot()],
             Self::Biaxial { indicatrix } => indicatrix[line.slot()].n_beta,

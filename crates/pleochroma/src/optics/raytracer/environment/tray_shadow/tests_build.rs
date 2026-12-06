@@ -179,6 +179,70 @@ fn exposure_backdrop_head_shadow_and_glare_do_not_change_the_resolved_shadow() {
     }
 }
 
+/// Seeds the cache with a tiny neutral map under the key of `request` and returns it. The caller
+/// perturbs the material so that no real scene (and no other test) shares the key.
+fn seeded_map(
+    request: &TrayShadowInput<'_>,
+    quality: TrayShadowQuality,
+) -> std::sync::Arc<TrayShadowMap> {
+    let seeded = std::sync::Arc::new(TrayShadowMap::from_parts(
+        0.0,
+        [0.0; 2],
+        1.0,
+        1,
+        vec![1.0; TRAY_SHADOW_BANDS],
+        vec![[1.0; 3]],
+        tray_shadow_key(request, quality),
+    ));
+    super::cache::seed_for_test(&seeded);
+    seeded
+}
+
+/// Threads asking for one cached key all receive that one map, with no build.
+#[test]
+fn threads_asking_for_one_cached_key_share_its_map() {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let mut material = GemMaterial::by_name("Diamond").expect("built-in diamond");
+    material.absorption_path_scale += 2.0e-3;
+    let request = input(&planes, &material);
+    let quality = TrayShadowQuality::Preview;
+    let seeded = seeded_map(&request, quality);
+    let cancel = AtomicBool::new(false);
+    let results: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                scope.spawn(|| {
+                    shared_tray_shadow(&request, quality, &cancel, &mut |_| {})
+                        .expect("a cached map resolves")
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("no panic"))
+            .collect()
+    });
+    for map in &results {
+        assert!(std::sync::Arc::ptr_eq(map, &seeded));
+    }
+}
+
+/// A cancel raised while a cache hit reports its progress still ends in `Cancelled`.
+#[test]
+fn a_cancel_during_a_cache_hit_is_reported() {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let mut material = GemMaterial::by_name("Diamond").expect("built-in diamond");
+    material.absorption_path_scale += 3.0e-3;
+    let request = input(&planes, &material);
+    let quality = TrayShadowQuality::Preview;
+    let _seeded = seeded_map(&request, quality);
+    let cancel = AtomicBool::new(false);
+    let result = shared_tray_shadow(&request, quality, &cancel, &mut |_| {
+        cancel.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(result, Err(TrayShadowOff::Cancelled));
+}
+
 #[test]
 fn the_caustic_filter_preserves_a_constant() {
     assert!((gaussian_kernel().iter().sum::<f32>() - 1.0).abs() < 1.0e-6);

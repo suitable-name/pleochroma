@@ -124,6 +124,17 @@ followed by the time left ("about 6 min left"); it says "estimating..." until a 
 seconds of finished designs give a trustworthy rate, and it counts local and remote
 work together.
 
+The batch dialog also shows what each side is doing. When this computer's graphics card
+traces the pictures, the first row reads "Local GPU: 3 in flight · 94% busy": how many
+pictures the card is working on right now, and the share of the last moments in which the
+card had work queued instead of waiting for the next picture to be prepared. The thin bar
+under the progress bar shows the same share ("GPU busy 94%"). A share well below 100 %
+means the processor cannot prepare pictures as fast as the card traces them. When the
+pictures are traced on the processor (no usable graphics card, or the Solid and Ray-Traced
+drafts) the row reads "Local: 3 / 8 lane(s) busy" and the bar "Local lanes 3 / 8". With a
+remote in use, a "Remote:" row counts the pictures out on it. Under **Remote Only** the
+local row and bar are not shown.
+
 A batch of previews or tilt curves (several designs at once, from the library
 menu or the filter panel) also renders on a configured remote coordinator when
 Live Compute includes it, and keeps several pictures in flight on the remote
@@ -165,7 +176,7 @@ curves use is the one that serves the stone best on windowing, extinction and
 brilliance weighted equally, measured table-up and at two tilts, so a low windowing figure
 that comes with heavy extinction does not win. It is chosen once per design and kept.
 
-A design whose file names a material, or sets a girdle diameter, is not given that choice
+A design whose file names a material, or sets a girdle width, is not given that choice
 at all. Its previews are drawn and its tilt curves scored in the file's own material (with
 the refractive index and body color the file sets for it) and at the file's own size, as in
 the editor and in exports, and the detail view's 3D picture shows the same stone. A design
@@ -792,7 +803,7 @@ one **side panel**, the panel on the right-hand side of the Design place, with f
 | Tab | What it holds |
 |---|---|
 | **Tiers** | The editor: the command bar, the Design Settings panel, the tier list and the inspector (Chapters 3 to 8). While the picture shows a catalog design instead of the editor's own, the tab holds that design's steps as a read-only list |
-| **Stone** | The design's material and color, the stone width, and the stone's render effects |
+| **Stone** | The design's material and color, the girdle width, and the stone's render effects |
 | **Lighting** | The lighting rig, the main light (dome, exposure), the surroundings (backdrop, Stone Shadow, Tray Reflection, HDR map), the viewer (glare, head shadow), saved lightings and this design's lighting |
 | **Render** | Quality presets (Draft, Balanced, High, Custom), live-view details and compute, the Ray-Traced view, library thumbnails, and where exports start from |
 
@@ -893,13 +904,14 @@ design**, on the picture in both interfaces.
 browsing and the editor's design is not on it, there is no design material to change. The tab then says **Library design:
 shown as <material>** and offers a view-only **Material** and **Color**, remembered as
 your preference for library rows and never saved with the catalog entry. The stone is
-shown at the girdle diameter its design file sets, or at the default 7 mm when the file
+shown at the girdle width its design file sets, or at the default 7 mm when the file
 sets none, and the effects below start from the defaults and are marked
 **Not Saved (View Only)**. Open the design for editing (a click on its card does it
 when nothing can be lost) and its own values return.
 
-**Stone Width (mm).** One field, the design's girdle diameter, with undo. The Preform tab's
-**Girdle Diameter** is the very same value, so editing either field changes both, and a
+**Girdle Width (mm).** One field, the stone's width across the girdle (the short side of a
+long outline), saved in the design with undo. The Preform tab's
+**Girdle Width** is the very same value, so editing either field changes both, and a
 refresh of the design never overwrites a number you are still typing. Press Enter (or
 leave the field) to apply; the Preform tab's field applies the same way, on Enter or
 when you leave it. You can type arithmetic such as `6.5+0.25`. A blank field

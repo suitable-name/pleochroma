@@ -185,7 +185,7 @@ export component TierFormTab inherits VerticalLayout {
         : (root.tier_constraint_kind == 2
             ? "Exact scale value: a plane offset along this facet's normal, in\nmodel units (girdle half-width = 1) -- not a caliper dimension."
             : (root.tier_constraint_kind == 3
-                ? "Cut to depth: this facet's plane offset, in mm, measured the same\nway the MAST column's own mm tooltip is -- converted through the\ndesign's girdle diameter (needs one set in Design Settings)."
+                ? "Cut to depth: this facet's plane offset, in mm, measured the same\nway the MAST column's own mm tooltip is -- converted through the\ndesign's girdle width (set it on the Stone tab or the Preform tab)."
                 : (root.tier_constraint_kind == 6
                     ? "Center point: the facets of this tier are cut until they meet in one\npoint on the stone's axis, the way a pavilion or a crown is started.\nIt needs no number: the program places the tier, and where it places\nit changes nothing about the stone. When another tier of the same\nblock states a depth, this tier follows from its meets instead."
                     : (root.tier_constraint_kind == 4

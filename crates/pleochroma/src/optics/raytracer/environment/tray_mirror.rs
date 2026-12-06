@@ -167,6 +167,21 @@ mod tests {
         assert!(grazing.point.is_finite());
     }
 
+    /// The downward floor is a strict comparison: `-dir.y == 1e-12` misses, a little more hits.
+    #[test]
+    fn the_minimum_downward_component_is_a_strict_bound() {
+        let m = mirror(0.5);
+        let origin = Vec3::new(0.0, 2.0, 0.0);
+        assert!(
+            m.hit(origin, Vec3::new(1.0, -MIN_DOWNWARD_Y, 0.0))
+                .is_none()
+        );
+        let hit = m
+            .hit(origin, Vec3::new(1.0, -2.0 * MIN_DOWNWARD_Y, 0.0))
+            .expect("just past the floor still hits");
+        assert!(hit.point.is_finite());
+    }
+
     #[test]
     #[expect(clippy::suboptimal_flops, reason = "restates hit's plain operations")]
     fn hit_point_lies_exactly_on_the_plane() {

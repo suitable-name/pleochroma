@@ -4,11 +4,17 @@
 use super::utility::healthy_inputs;
 use crate::explore::{
     select::{
-        BLOCK_SLOTS, Contender, DELTA_COUNT, DESCRIPTOR_LEN, MAX_PER_FAMILY, SelectionRules,
-        admitted, cosine, descriptor, figure_deltas, select_paths,
+        BLOCK_SLOTS, Contender, DELTA_COUNT, DESCRIPTOR_LEN, MAX_PER_FAMILY, MIN_STEP_GAIN,
+        SelectionRules, admitted, cosine, descriptor, figure_deltas, select_paths,
     },
     types::{GuardedFigure, MoveFamily, WeaknessKind},
 };
+use std::collections::BTreeSet;
+
+/// The set of one family.
+fn one(family: MoveFamily) -> BTreeSet<MoveFamily> {
+    BTreeSet::from([family])
+}
 
 /// A contender with a flat descriptor of its family: crown block, no facet change.
 fn contender(
@@ -19,11 +25,15 @@ fn contender(
 ) -> Contender {
     Contender {
         family,
+        lead_family: family,
+        chain_families: one(family),
+        steps: 1,
+        prefixes: Vec::new(),
         target,
         utility,
         gain: utility.max(0.0),
         guards: vec![(GuardedFigure::TableUpBrilliance, 0.0)],
-        descriptor: descriptor(family, [false, true, false], 0, [0.0; DELTA_COUNT]),
+        descriptor: descriptor(&one(family), [false, true, false], 0, [0.0; DELTA_COUNT]),
         planes_hash,
     }
 }
@@ -197,7 +207,7 @@ fn the_greedy_pick_prefers_a_different_design_to_a_close_copy() {
     copy.guards = vec![(GuardedFigure::TableUpBrilliance, -0.5)];
     let mut other = contender(MoveFamily::Table, WeaknessKind::ViewerReflection, 0.6, 3);
     other.descriptor = descriptor(
-        MoveFamily::Table,
+        &one(MoveFamily::Table),
         [true, false, false],
         1,
         [0.0; DELTA_COUNT],
@@ -260,7 +270,7 @@ fn nothing_to_select_is_an_empty_selection() {
 #[test]
 fn the_descriptor_holds_the_family_the_blocks_the_facet_sign_and_the_deltas() {
     let deltas = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8];
-    let vector = descriptor(MoveFamily::Star, [true, false, true], -3, deltas);
+    let vector = descriptor(&one(MoveFamily::Star), [true, false, true], -3, deltas);
     assert_eq!(vector.len(), DESCRIPTOR_LEN);
     let families = MoveFamily::ALL.len();
     for (at, held) in vector.iter().enumerate().take(families) {
@@ -276,7 +286,7 @@ fn the_descriptor_holds_the_family_the_blocks_the_facet_sign_and_the_deltas() {
     let signs = &vector[families + BLOCK_SLOTS..families + BLOCK_SLOTS + 3];
     assert_eq!(signs, &[1.0, 0.0, 0.0], "fewer facets");
     assert_eq!(&vector[DESCRIPTOR_LEN - DELTA_COUNT..], &deltas);
-    let more = descriptor(MoveFamily::Star, [true, false, true], 12, deltas);
+    let more = descriptor(&one(MoveFamily::Star), [true, false, true], 12, deltas);
     assert_eq!(
         &more[families + BLOCK_SLOTS..families + BLOCK_SLOTS + 3],
         &[0.0, 0.0, 1.0]
@@ -286,13 +296,13 @@ fn the_descriptor_holds_the_family_the_blocks_the_facet_sign_and_the_deltas() {
 #[test]
 fn cosine_similarity_is_one_for_a_copy_and_zero_for_nothing_shared() {
     let a = descriptor(
-        MoveFamily::Culet,
+        &one(MoveFamily::Culet),
         [true, false, false],
         1,
         [0.0; DELTA_COUNT],
     );
     let b = descriptor(
-        MoveFamily::Table,
+        &one(MoveFamily::Table),
         [false, true, false],
         -1,
         [0.0; DELTA_COUNT],
@@ -322,4 +332,151 @@ fn the_figure_deltas_are_changes_over_their_scales() {
         "a tenth of the yield is one unit"
     );
     assert!(deltas[4].abs() < 1e-6 && deltas[5].abs() < 1e-6 && deltas[6].abs() < 1e-6);
+}
+
+/// A chain contender of `steps` steps that starts with `lead` and ends with `last`.
+fn chain(
+    lead: MoveFamily,
+    last: MoveFamily,
+    steps: usize,
+    utility: f32,
+    planes_hash: u64,
+    prefixes: Vec<(usize, usize)>,
+) -> Contender {
+    let mut made = contender(last, WeaknessKind::ViewerReflection, utility, planes_hash);
+    made.lead_family = lead;
+    made.chain_families = BTreeSet::from([lead, last]);
+    made.steps = steps;
+    made.prefixes = prefixes;
+    made.descriptor = descriptor(
+        &made.chain_families,
+        [false, true, false],
+        0,
+        [0.0; DELTA_COUNT],
+    );
+    made
+}
+
+#[test]
+fn a_second_step_within_the_step_gain_of_its_prefix_is_dropped() {
+    let set = [
+        contender(MoveFamily::Culet, WeaknessKind::ViewerReflection, 0.5, 1),
+        chain(
+            MoveFamily::Culet,
+            MoveFamily::Table,
+            2,
+            MIN_STEP_GAIN.mul_add(0.5, 0.5),
+            2,
+            vec![(0, 1)],
+        ),
+    ];
+    assert_eq!(select_paths(&set, &rules(8, &ORDER)), vec![0]);
+}
+
+#[test]
+fn a_second_step_above_the_step_gain_stays() {
+    let set = [
+        contender(MoveFamily::Culet, WeaknessKind::ViewerReflection, 0.5, 1),
+        chain(
+            MoveFamily::Table,
+            MoveFamily::Split,
+            2,
+            MIN_STEP_GAIN.mul_add(2.0, 0.5),
+            2,
+            vec![(0, 1)],
+        ),
+    ];
+    let mut picked = select_paths(&set, &rules(8, &ORDER));
+    picked.sort_unstable();
+    assert_eq!(picked, vec![0, 1]);
+}
+
+#[test]
+fn a_prefix_dropped_earlier_does_not_count() {
+    // The prefix has the same stone as a better contender, so it is gone before the rule runs; the
+    // chain that does not beat it by the gain stays.
+    let set = [
+        contender(MoveFamily::Culet, WeaknessKind::ViewerReflection, 0.5, 7),
+        contender(MoveFamily::Table, WeaknessKind::ViewerReflection, 0.6, 7),
+        chain(
+            MoveFamily::Culet,
+            MoveFamily::Split,
+            2,
+            0.51,
+            2,
+            vec![(0, 1)],
+        ),
+    ];
+    let picked = select_paths(&set, &rules(8, &ORDER));
+    assert!(picked.contains(&2), "{picked:?}");
+    assert!(!picked.contains(&0));
+}
+
+#[test]
+fn a_third_step_needs_the_gain_of_two_steps_over_a_one_step_prefix() {
+    let base_utility = 0.5;
+    let just_under = MIN_STEP_GAIN.mul_add(1.9, base_utility);
+    let enough = MIN_STEP_GAIN.mul_add(2.1, base_utility);
+    let make = |utility: f32| {
+        // The chain guards worse than its prefix, so the prefix does not dominate it either way.
+        let mut longer = chain(
+            MoveFamily::Culet,
+            MoveFamily::Table,
+            3,
+            utility,
+            2,
+            vec![(0, 1)],
+        );
+        longer.guards = vec![(GuardedFigure::TableUpBrilliance, 1.0)];
+        [
+            contender(
+                MoveFamily::Culet,
+                WeaknessKind::ViewerReflection,
+                base_utility,
+                1,
+            ),
+            longer,
+        ]
+    };
+    assert_eq!(select_paths(&make(just_under), &rules(8, &ORDER)), vec![0]);
+    let mut picked = select_paths(&make(enough), &rules(8, &ORDER));
+    picked.sort_unstable();
+    assert_eq!(picked, vec![0, 1]);
+}
+
+#[test]
+fn the_cap_counts_the_lead_family() {
+    // Three paths start with a culet move and end in other families; each trades the guarded
+    // figures differently so none dominates another. Only two may be shown.
+    let mut set = Vec::new();
+    for (at, last) in [MoveFamily::Table, MoveFamily::Split, MoveFamily::Star]
+        .into_iter()
+        .enumerate()
+    {
+        let mut one_path = chain(
+            MoveFamily::Culet,
+            last,
+            2,
+            0.01_f32.mul_add(-(at as f32), 0.9),
+            at as u64,
+            Vec::new(),
+        );
+        one_path.guards = vec![
+            (GuardedFigure::TableUpBrilliance, at as f32),
+            (GuardedFigure::TableUpWindowing, 3.0 - at as f32),
+        ];
+        set.push(one_path);
+    }
+    let picked = select_paths(&set, &rules(8, &ORDER));
+    assert_eq!(picked.len(), MAX_PER_FAMILY, "{picked:?}");
+}
+
+#[test]
+fn the_descriptor_marks_every_family_of_a_chain() {
+    let families = BTreeSet::from([MoveFamily::Culet, MoveFamily::Star]);
+    let vector = descriptor(&families, [false, false, false], 0, [0.0; DELTA_COUNT]);
+    for family in MoveFamily::ALL {
+        let expected = if families.contains(&family) { 1.0 } else { 0.0 };
+        assert!((vector[family.index()] - expected).abs() < f32::EPSILON);
+    }
 }

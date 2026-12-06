@@ -21,8 +21,49 @@ pub struct AxisPicture {
     /// The crystal axis in both views, with a dot at the leaning end (a ring and a dot where the
     /// axis points at the viewer).
     pub axis: String,
+    /// The two optic axes of a biaxial stone in both views, as short dashes (a dashed ring where
+    /// one points at the viewer); empty for a uniaxial stone.
+    pub optic: String,
     /// What the picture shows, in words, for a screen reader.
     pub description: String,
+}
+
+/// Dashes along one optic axis.
+const DASHES: u32 = 9;
+
+/// `line` as [`DASHES`] dashes with gaps of the same length between them.
+fn dashed_line(out: &mut String, line: AxisLine) {
+    let (from, to) = line.ends();
+    let steps = f64::from(2 * DASHES - 1);
+    let at = |t: f64| {
+        (
+            (to.0 - from.0).mul_add(t, from.0),
+            (to.1 - from.1).mul_add(t, from.1),
+        )
+    };
+    for dash in 0..DASHES {
+        let start = at(f64::from(2 * dash) / steps);
+        let end = at(f64::from(2 * dash + 1) / steps);
+        let _ = write!(
+            out,
+            "M {:.1} {:.1} L {:.1} {:.1} ",
+            start.0, start.1, end.0, end.1
+        );
+    }
+}
+
+/// The path commands of `diagram`'s optic axes, empty for a uniaxial stone.
+fn optic_of(diagram: &AxisDiagram) -> String {
+    let mut out = String::new();
+    for lines in diagram.optic.into_iter().flatten() {
+        match lines.top {
+            Some(line) => dashed_line(&mut out, line),
+            // Pointing at the viewer: a ring, larger than the Crystal Axis's.
+            None => circle(&mut out, diagram.top_centre, 10.0),
+        }
+        dashed_line(&mut out, lines.side);
+    }
+    out.trim_end().to_owned()
 }
 
 /// A circle as path commands: two half arcs, so it closes without a seam.
@@ -95,14 +136,21 @@ impl AxisPicture {
             reason = "the diagram is a few hundred units wide, far inside f32's range"
         )]
         let (width, height) = (diagram.size.0 as f32, diagram.size.1 as f32);
+        let optic = optic_of(&diagram);
+        let description = if optic.is_empty() {
+            "The crystal axis in the stone, from above with index 0 at the right, and from the \
+             side with the table up."
+        } else {
+            "The crystal axis in the stone, with the two optic axes dashed, from above with index \
+             0 at the right, and from the side with the table up."
+        };
         Self {
             width,
             height,
             frame: frame_of(&diagram),
             axis: axis_of(&diagram),
-            description: "The crystal axis in the stone, from above with index 0 at the right, \
-                          and from the side with the table up."
-                .to_owned(),
+            optic,
+            description: description.to_owned(),
         }
     }
 }
@@ -153,6 +201,25 @@ mod tests {
         );
         let leaning = AxisPicture::new(&block(40.0, 90.0));
         assert_eq!(leaning.axis.matches('L').count(), 2, "{}", leaning.axis);
+    }
+
+    #[test]
+    fn a_biaxial_stone_draws_two_dashed_optic_axes_and_a_uniaxial_one_none() {
+        let uniaxial = AxisPicture::new(&block(40.0, 90.0));
+        assert_eq!(uniaxial.optic, "");
+        let mut biaxial = block(40.0, 90.0);
+        biaxial.biaxial = true;
+        biaxial.optic_angle_deg = Some(30.0);
+        let picture = AxisPicture::new(&biaxial);
+        // Two axes, each dashed in both views (unless one points at the viewer).
+        let dashes = usize::try_from(DASHES).expect("a small count");
+        assert_eq!(
+            picture.optic.matches('L').count(),
+            4 * dashes,
+            "{}",
+            picture.optic
+        );
+        assert!(picture.description.contains("optic axes"));
     }
 
     #[test]

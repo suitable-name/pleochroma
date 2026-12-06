@@ -27,7 +27,10 @@
 //! after the release, or after the last wheel tick.
 
 use super::{
-    metrics::{self, MAP_SIZE, PatternReport, SessionMetrics, StripText, TiltEvent, TiltReport},
+    metrics::{
+        self, MAP_SIZE, PatternReport, PatternRunRequest, SessionMetrics, StripText, TiltEvent,
+        TiltReport, TiltRequest,
+    },
     origins::KeepGuard,
     overlay::overlay_for_frame,
     render::{
@@ -729,7 +732,8 @@ pub(super) fn change_pose(surface: Surface, change: impl FnOnce(CameraPose, f64)
 }
 
 /// A freshly solved session arrives with its measured figures: keeps it iff it is still
-/// the live one, spawns its two workers, shows the figures, and renders the first view.
+/// the live one, spawns its two workers, shows the figures with the pattern rating and the tilt
+/// average already running ([`start_shown_runs`]), and renders the first view.
 pub(super) fn on_session_built(id: u64, session: CompareSession, metrics: SessionMetrics) {
     let sides = || {
         (
@@ -750,7 +754,6 @@ pub(super) fn on_session_built(id: u64, session: CompareSession, metrics: Sessio
         crate::gui::render::physics_effects_ui::figures_note_text(inclusions, surface, structure)
             .unwrap_or_default()
     };
-    let strip = metrics.strip();
     let stored = with_live(|live| {
         if live.id != id {
             return false;
@@ -772,18 +775,45 @@ pub(super) fn on_session_built(id: u64, session: CompareSession, metrics: Sessio
     let Some((handle, true)) = stored else {
         return;
     };
-    handle.with_model(|model| {
+    let shows_strip = handle.with_model(|model| {
         model.set_can_keep(
             can_keep && !model.get_after_waiting() && !model.get_before_unavailable(),
         );
         model.set_before_label(labels.0.into());
         model.set_after_label(labels.1.into());
         model.set_figures_note(figures_note.into());
-        if !model.get_after_waiting() && !model.get_before_unavailable() {
-            push_strip(&model, &strip);
-        }
+        !model.get_after_waiting() && !model.get_before_unavailable()
     });
+    if shows_strip {
+        start_shown_runs(id, &handle);
+    }
     request_frames(Duration::ZERO);
+}
+
+/// The strip of session `id` is shown: its pattern rating and its tilt average start at once,
+/// each on a worker thread of its own, so the rows and the maps follow without a click. Pushes
+/// the strip with both runs going (the table-up figures alone when a side has none, and then
+/// nothing starts). Both runs end with the session; the buttons only start one again after a
+/// Cancel or a failure.
+fn start_shown_runs(id: u64, handle: &SurfaceHandle) {
+    // The palette of the maps, read on the UI thread.
+    let high_contrast = crate::gui::preferences::high_contrast_enabled();
+    let begun = with_live(|live| {
+        let ready = live.ready.as_mut().filter(|_| live.id == id)?;
+        let pattern = ready.metrics.begin_pattern(&ready.session, high_contrast);
+        let tilt = ready.metrics.begin_tilt(&ready.session);
+        Some((pattern, tilt, ready.metrics.strip()))
+    });
+    let Some((_, Some((pattern, tilt, strip)))) = begun else {
+        return;
+    };
+    handle.with_model(|model| push_strip(&model, &strip));
+    if let Some(request) = pattern {
+        spawn_pattern_run(id, request);
+    }
+    if let Some(request) = tilt {
+        spawn_tilt_run(id, request);
+    }
 }
 
 include!("host_tilt.rs");

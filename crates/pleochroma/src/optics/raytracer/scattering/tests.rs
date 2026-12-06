@@ -661,6 +661,157 @@ fn balance_heuristic_handles_degenerate_zero_densities() {
     assert!(!balance_heuristic(0.0, 0.0).is_nan());
 }
 
+/// The weight is dropped to `0.0` when the two densities sum to `1e-12` or less, however they
+/// split, and is exact beyond that: a density pair under the floor does not give the 0.5 its
+/// ratio would, and a zero competitor above the floor gives the full weight.
+#[test]
+fn balance_heuristic_drops_the_weight_under_the_denominator_floor() {
+    assert_eq!(balance_heuristic(1e-13, 1e-13), 0.0);
+    assert_eq!(balance_heuristic(0.0, 1e-6), 0.0);
+    assert_eq!(balance_heuristic(1e-6, 0.0), 1.0);
+    assert_eq!(balance_heuristic(1e-6, 1e-6), 0.5);
+}
+
+/// `apply_frosted_bounce` multiplies every channel's `path_pdf` by the probability of the branch it
+/// took (`r_unpol` for a reflect, `1 - r_unpol` for a transmit), leaves the intensity unscaled,
+/// and takes each branch at about its probability.
+#[test]
+fn frosted_bounce_multiplies_path_pdf_by_the_branch_probability() {
+    use super::super::refraction::{BounceRefractionGeometry, R_UNPOL_PDF_MAX, R_UNPOL_PDF_MIN};
+    let material = GemMaterial::new_custom("frosted probe", 1.5, 0.0, 0.0, [0.0, 0.0, 0.0]);
+    let ctx = RayMaterialContext {
+        material: &material,
+        lambdas: [550.0; NUM_CHANNELS],
+        hero_idx: 0,
+        c_axis: Vec3::Y,
+        is_anisotropic: false,
+        enable_internal_mode_coupling: true,
+    };
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let plane_soa = super::super::intersect::build_plane_soa(&planes);
+    let nee = super::NeeContext {
+        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+        plane_soa: &plane_soa,
+        tools: &[],
+        enabled: false,
+        edge_band: None,
+    };
+    let lambdas = [550.0f32; NUM_CHANNELS];
+
+    // Air to glass at a grazing 78 degrees, where both branches are likely.
+    let (n1, n2, cos_i) = (1.0f32, 1.5f32, 0.2f32);
+    let sin2_t = ((n1 / n2) * (n1 / n2)) * (-cos_i).mul_add(cos_i, 1.0);
+    let cos_t = (1.0 - sin2_t).sqrt();
+    let r_s = n1.mul_add(cos_i, -n2 * cos_t) / n1.mul_add(cos_i, n2 * cos_t);
+    let r_p = n2.mul_add(cos_i, -n1 * cos_t) / n2.mul_add(cos_i, n1 * cos_t);
+    let r_unpol = (0.5 * r_p.mul_add(r_p, r_s * r_s)).clamp(R_UNPOL_PDF_MIN, R_UNPOL_PDF_MAX);
+    assert!(
+        (0.2..0.5).contains(&r_unpol),
+        "the geometry must give both branches room: {r_unpol}"
+    );
+    let geo = BounceRefractionGeometry {
+        cos_i,
+        n1,
+        n2,
+        sin2_t,
+        ..BounceRefractionGeometry::default()
+    };
+    let trials = 2000u32;
+    let mut reflected = 0u32;
+    for seed in 0..trials {
+        let mut stokes = [StokesVector::unpolarized(0.8); NUM_CHANNELS];
+        let mut path_pdf = [1.0f32; NUM_CHANNELS];
+        let mut radiance = [0.0f32; NUM_CHANNELS];
+        let (_, inside_after, _, carry) = super::apply_frosted_bounce(
+            &ctx,
+            &geo,
+            Vec3::Z,
+            Vec3::ZERO,
+            false,
+            false,
+            hash_u32(seed),
+            2,
+            &mut stokes,
+            &mut path_pdf,
+            nee,
+            &lambdas,
+            &mut radiance,
+        );
+        // Starting outside the gem, a reflect stays outside and a transmit enters.
+        let reflect = !inside_after;
+        let expected = if reflect { r_unpol } else { 1.0 - r_unpol };
+        for k in 0..NUM_CHANNELS {
+            assert!(
+                (path_pdf[k] - expected).abs() <= 1e-6,
+                "seed {seed}, channel {k}: path pdf {} vs branch probability {expected}",
+                path_pdf[k]
+            );
+            assert_eq!(stokes[k].intensity().to_bits(), 0.8f32.to_bits());
+        }
+        assert!(carry.is_none(), "no NEE, no MIS carry");
+        reflected += u32::from(reflect);
+    }
+    let p = f64::from(r_unpol);
+    let se = (p * (1.0 - p) / f64::from(trials)).sqrt();
+    assert!(
+        (f64::from(reflected) / f64::from(trials) - p).abs() <= 5.0 * se,
+        "{reflected} of {trials} reflected, expected {p}"
+    );
+}
+
+/// Past the critical angle (glass to air) `apply_frosted_bounce` forces a reflect with
+/// probability one, so it leaves `path_pdf` untouched (no pdf division).
+#[test]
+fn frosted_bounce_leaves_path_pdf_untouched_on_total_internal_reflection() {
+    use super::super::refraction::BounceRefractionGeometry;
+    let material = GemMaterial::new_custom("frosted probe", 1.5, 0.0, 0.0, [0.0, 0.0, 0.0]);
+    let ctx = RayMaterialContext {
+        material: &material,
+        lambdas: [550.0; NUM_CHANNELS],
+        hero_idx: 0,
+        c_axis: Vec3::Y,
+        is_anisotropic: false,
+        enable_internal_mode_coupling: true,
+    };
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let plane_soa = super::super::intersect::build_plane_soa(&planes);
+    let nee = super::NeeContext {
+        environment: LightingPreset::Daylight.studio(1.0, 0.4, 0.35),
+        plane_soa: &plane_soa,
+        tools: &[],
+        enabled: false,
+        edge_band: None,
+    };
+    let lambdas = [550.0f32; NUM_CHANNELS];
+    let tir = BounceRefractionGeometry {
+        cos_i: 0.3,
+        n1: 1.5,
+        n2: 1.0,
+        sin2_t: 2.0,
+        ..BounceRefractionGeometry::default()
+    };
+    let mut stokes = [StokesVector::unpolarized(0.8); NUM_CHANNELS];
+    let mut path_pdf = [1.0f32; NUM_CHANNELS];
+    let mut radiance = [0.0f32; NUM_CHANNELS];
+    let (_, inside_after, _, _) = super::apply_frosted_bounce(
+        &ctx,
+        &tir,
+        Vec3::Z,
+        Vec3::ZERO,
+        true,
+        false,
+        hash_u32(1),
+        2,
+        &mut stokes,
+        &mut path_pdf,
+        nee,
+        &lambdas,
+        &mut radiance,
+    );
+    assert!(inside_after, "a TIR reflect stays inside the gem");
+    assert_eq!(path_pdf, [1.0; NUM_CHANNELS]);
+}
+
 /// [`sample_environment_for_nee`]/[`environment_nee_pdf`] must both decline for
 /// the `Studio` rig -- NEE is HDR-map-only apart from the `DaylightSun` model's analytic
 /// disc (see [`NeeContext`](super::NeeContext)'s doc comment and the sun tests below): the

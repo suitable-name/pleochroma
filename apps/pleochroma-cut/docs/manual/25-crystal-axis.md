@@ -94,11 +94,15 @@ The presets are one click each:
 
 The preset that equals the current axis is lit. **Tilt** and **Azimuth** are sliders, with their values in degrees, shown while **Set for This Stone** is on. For a two-axis material **Second Axis** offers **Not Set** and **Set**, and a **Turn** slider from 0 to 180 degrees when it is set. Each choice is one undoable change of the design, like every other edit.
 
+For a two-axis material a line under the choice names the directions: the Crystal Axis is Z (γ), the slow direction, and the Second Axis is X (α), the fast one. It also gives the full angle 2V between the two optic axes, computed from the material's refractive indices at 589.3 nm (about 91° for Peridot). The phone's Stone tab and the browser's Render panel show the same line.
+
 For an isotropic material the section reads "This material is isotropic (e.g. Diamond, Spinel, Cubic Zirconia). It has no crystal axis to orient."
 
 ### Showing the Axis on the Stone
 
-The **Crystal Axis** toggle in the picture's **Show** group draws the axis over the stone as a line through its center, with a handle at the upper end. A two-axis stone also shows its Second Axis, with a handle of its own. The line is drawn in the Solid, Path-Traced, Solid + Path-Traced and Ray-Traced views and in the Diagram's profile panel. The toggle is offered only for a material that has an axis.
+The **Crystal Axis** toggle in the picture's **Show** group draws the axis over the stone as a line through its center, with a handle at the upper end. A one-axis stone labels it **c-axis**; it is also the stone's optic axis, the direction without doubling.
+
+A two-axis stone shows its three principal directions, named as in gem references: **Z (γ)**, the Crystal Axis, and **X (α)**, the Second Axis, each with a handle of its own, and **Y (β)**, a thin line without a handle, because it follows from the other two. These are also the directions of the stone's three pleochroic colors. Two dashed lines labeled **Optic axis** show the two directions without doubling. They lie in the plane of Z and X, at the same angle on either side of Z, and the program computes that angle from the material's three refractive indices at 589.3 nm. The lines are drawn in the Solid, Path-Traced, Solid + Path-Traced and Ray-Traced views and in the Diagram's profile panel. The toggle is offered only for a material that has an axis.
 
 The toggle is off the first time. It is remembered for you (the `show_crystal_axis` key of the settings file), and it also switches itself on for the rest of the session the first time you set an axis, and when you open a planned stone that came with one. Switching it off yourself keeps it off.
 
@@ -241,7 +245,7 @@ Beside the list are two small drawings: the stone from above, with index 0 at th
 
 ### Cutting Mode
 
-The first step of Cutting Mode shows the same instruction (Chapter 20): the sentence, the rule line and the Reason are the first lines of the step's note, and a picture under them shows the stone **From Above (Index 0 at the Right)** and **From the Side (Table Up)**, with the axis in amber. The picture draws the Crystal Axis only, not the Second Axis. Only the first step has it, because it tells you how to hold the rough before you cut.
+The first step of Cutting Mode shows the same instruction (Chapter 20): the sentence, the rule line and the Reason are the first lines of the step's note, and a picture under them shows the stone **From Above (Index 0 at the Right)** and **From the Side (Table Up)**, with the axis in amber. For a two-axis stone the two optic axes are drawn dashed as well, as on the printed sheet's Orientation diagram. The picture does not draw the Second Axis itself. Only the first step has it, because it tells you how to hold the rough before you cut.
 
 ## Mobile and Web
 
@@ -263,7 +267,7 @@ A design's own axis is saved in its `[render_effects]` table (`c_axis_override_e
 - Alternatives of a Preferred rule are not refined (**Unrefined**), and add to the planning time of a block rough.
 - **Lock** plans the rest of the rough on its own and lists the locked stone first. The cut plan below it is for the remaining rough only.
 - A pattern imported from Rough Color does not follow the axis, and a zone color measured in the rough stays in the stone's own frame.
-- The phone and desktop pictures show the Crystal Axis, not the Second Axis.
+- The Cutting Mode pictures and the sheet's Orientation diagram show the Crystal Axis and, for a two-axis stone, the dashed optic axes, but not the Second Axis itself.
 - Optimize, the sweeps and the tilt curves do roughly twice the work per figure for a birefringent material, because they follow both images of the light.
 
 ## Troubleshooting

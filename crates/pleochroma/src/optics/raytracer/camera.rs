@@ -205,7 +205,41 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::Camera;
+    use glam::Vec3;
     use std::f32::consts::FRAC_PI_2;
+
+    /// A 2:1 image with `fov_tan = 0.5` maps the centre pixel to `forward` and the corners to
+    /// `forward +- 2 fov_tan right +- fov_tan up` (the half height is `fov_tan`, the half
+    /// width `aspect * fov_tan`), every number exactly representable, compared bit for bit.
+    #[test]
+    fn generate_ray_maps_the_centre_and_corner_pixels_to_the_hand_computed_directions() {
+        let camera = Camera {
+            origin: Vec3::new(0.0, 0.0, 5.0),
+            forward: Vec3::NEG_Z,
+            right: Vec3::X,
+            up: Vec3::Y,
+            fov_tan: 0.5,
+        };
+        let bits = |v: Vec3| v.to_array().map(f32::to_bits);
+        let cases = [
+            // (screen x, screen y, jitter x, jitter y, unnormalised direction)
+            (100.0, 50.0, 0.0, 0.0, Vec3::NEG_Z),
+            (99.5, 49.5, 0.5, 0.5, Vec3::NEG_Z),
+            (0.0, 0.0, 0.0, 0.0, Vec3::new(-1.0, 0.5, -1.0)),
+            (200.0, 0.0, 0.0, 0.0, Vec3::new(1.0, 0.5, -1.0)),
+            (0.0, 100.0, 0.0, 0.0, Vec3::new(-1.0, -0.5, -1.0)),
+            (200.0, 100.0, 0.0, 0.0, Vec3::new(1.0, -0.5, -1.0)),
+        ];
+        for (x, y, jx, jy, raw) in cases {
+            let ray = camera.generate_ray(x, y, 200.0, 100.0, jx, jy);
+            assert_eq!(bits(ray.origin), bits(camera.origin));
+            assert_eq!(
+                bits(ray.dir),
+                bits(raw.normalize()),
+                "pixel ({x}, {y}) jitter ({jx}, {jy})"
+            );
+        }
+    }
 
     #[test]
     fn image_roll_preserves_every_view_direction_and_zoom_including_the_poles() {

@@ -188,6 +188,40 @@ fn collect_applies_follows_the_transport_rule() {
     );
 }
 
+/// `GpuTransportParams::with_estimator` and the frame layer's `collect_applies` agree on every
+/// combination they both see (the Tray Reflection is the frame layer's own term).
+#[test]
+fn with_estimator_agrees_with_the_frame_layers_collect_gate() {
+    use crate::renderer::buffers::{GpuTransportParams, studio_model, transport_env_mode};
+    for env_mode in [
+        transport_env_mode::STUDIO_RIG,
+        transport_env_mode::HDR_MAP,
+        transport_env_mode::UNIFORM_FURNACE,
+    ] {
+        for model in [
+            studio_model::STUDIO,
+            studio_model::DAYLIGHT_SUN,
+            studio_model::DAYLIGHT_DOME,
+        ] {
+            for ideal in [false, true] {
+                for (tools, tool_count) in [(0_u32, 0_usize), (1, 1)] {
+                    let params = GpuTransportParams::new(
+                        1, 1, 0, env_mode, 1.0, 5000.0, 1.0, 1.0, 0.0, 0.0, [1.0; 3],
+                    )
+                    .with_studio_model(model)
+                    .with_tool_count(tools)
+                    .with_estimator(Estimator::ExitCollection, ideal);
+                    assert_eq!(
+                        params.estimator() == Estimator::ExitCollection,
+                        collect_applies(env_mode, model, ideal, tool_count, false),
+                        "env {env_mode}, model {model}, ideal {ideal}, tools {tools}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// `Some(Branching)` renders the same as `None`, bit for bit.
 #[test]
 fn asking_for_branching_equals_asking_for_nothing_bit_for_bit() {

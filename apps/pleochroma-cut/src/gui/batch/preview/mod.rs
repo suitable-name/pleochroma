@@ -36,6 +36,16 @@
 //! render); `Both` requeues a remote failure for guaranteed local processing instead
 //! (see `batch_queue`'s doc comment for why that's local-only, never back to remote).
 //!
+//! The local side has two pipelines, chosen by the kind of batch (`engine::pipeline_for`).
+//! Stream, for a path-traced batch in a build with the `gpu` feature, runs a few producer
+//! threads that claim a whole design (`WorkQueue::claim_local_design`), prepare each view on the
+//! CPU and submit it to one GPU stream; one router sends each outcome to the encode pool (done),
+//! the CPU workers (declined) or the retry pile (device lost). See `engine::stream_lanes`. The
+//! lanes, one picture per lane, draw the solid stand-ins, the Ray-Traced batches and every batch
+//! of a build without the `gpu` feature. In Stream mode
+//! `preview_batch_local_active` counts the GPU pictures in flight and the dialog also shows the
+//! GPU's busy share.
+//!
 //! The remote side runs `AppSettings::remote_batch_lanes` dispatchers at once, each keeping
 //! one whole picture in flight on the remote. A single dispatcher would wait out every round
 //! trip and leave a fast remote mostly idle. They all claim from the one queue (`claim_shared`

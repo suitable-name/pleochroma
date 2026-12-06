@@ -85,19 +85,17 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let origin = vec3<f32>(c.distance * cos_p * sin_y, c.distance * sin_p, c.distance * cos_p * cos_y);
     let forward = normalize(-origin);
-    // Mirrors `Camera::new`'s own three-way branch in full -- past +/-90 deg of pitch
-    // (`cos_p < 0.0`) the camera is over the pole and `+Y` would flip `right`, so the CPU
-    // uses `-Y` there to keep `right` continuous through the pole. Dropping that branch
-    // would disagree with the CPU for any case with `cos_p < 0.0` and `abs(cos_p) >= 1e-4`.
-    var world_up = vec3<f32>(0.0, 1.0, 0.0);
+    // Mirrors `Camera::new`'s own `right` in full. Exactly at the pole (`abs(cos_p) < 1e-4`)
+    // the cross product degenerates and `right` follows the yaw circle's tangent, signed by the
+    // pole. Past +/-90 deg of pitch (`cos_p < 0.0`) the camera is over the pole and `+Y` would
+    // flip `right`, so the CPU uses `-Y` there to keep `right` continuous through the pole.
+    var right = vec3<f32>(0.0, 0.0, 0.0);
     if (abs(cos_p) < 1e-4) {
-        world_up = vec3<f32>(0.0, 0.0, -1.0);
-    } else if (cos_p < 0.0) {
-        world_up = vec3<f32>(0.0, -1.0, 0.0);
+        right = vec3<f32>(cos_y, 0.0, -sin_y) * sign(sin_p);
     } else {
-        world_up = vec3<f32>(0.0, 1.0, 0.0);
+        let world_up = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, -1.0, 0.0), cos_p < 0.0);
+        right = normalize(cross(forward, world_up));
     }
-    let right = normalize(cross(forward, world_up));
     let up = normalize(cross(right, forward));
     let fov_tan = tan((c.fov_deg * PI / 180.0) * 0.5);
     camera = CameraRecord(origin, forward, right, up, c.width, c.height, fov_tan);

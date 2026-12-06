@@ -58,8 +58,10 @@ it must be run by the owner. Device performance and GPU comparisons require vali
 - **Birefringence** — uniaxial materials split into ordinary/extraordinary rays
   with spatial walk-off. **Uniaxial and biaxial birefringence both run on CPU and
   GPU** (equivalence-checked, see below) — the `BiaxialIndicatrix` machinery is
-  ported to WGSL, so `GemMaterial::gpu_supported` is `true` for every material,
-  Alexandrite/Topaz/Tanzanite included.
+  ported to WGSL, so `GemMaterial::gpu_supported` is `true` for every built-in
+  material, Alexandrite/Topaz/Tanzanite included, and declines only the CPU-only cases
+  `renderer::buffers::gpu_material_decline` names (oversized band sets, some zoned
+  materials).
 - **Beer–Lambert absorption with pleochroism** — directional absorption tensors
   (isotropic / uniaxial o-ray+e-ray / biaxial alpha+beta+gamma) so a pleochroic
   stone's color genuinely depends on the electric-field direction relative to the
@@ -166,13 +168,17 @@ let planes = StandardGemCuts::from_asc_schedule(&schedule); // real mast-derived
 (depth) value from the `.asc` file as a plane offset. `from_database_angles` is
 the fallback used when only angle/index data is available (e.g. scraped from a
 catalog page with no attached `.asc`) — it fabricates proportional offsets and is
-honest about that in its own name.
+honest about that in its own name. It reads a row's side from the facet label or the index
+text (`table`, `culet`, `P<n>`, `C<n>`; see the order in `StandardGemCuts::classify_is_crown`),
+clamps an angle above 90 degrees to vertical, and skips a row whose `N girdle facets` count is
+out of range.
 
 ## Key types and invariants
 
 - **`geometry::GpuFacetPlane { normal: [f32;3], d: f32 }`** — the core half-space
   plane type (`#[repr(C)]`, `bytemuck::Pod`), used for both CPU intersection and
-  GPU buffer upload. `GpuFacetPlane::new` normalizes `normal`.
+  GPU buffer upload. `GpuFacetPlane::new` normalizes `normal` and keeps `d` as the offset
+  along the unit normal (`n . x + d <= 0`, `d < 0` with the origin inside).
 - **`geometry::GemPolyhedron`** — a validated boundary representation (vertices,
   facet polygons, triangle indices) built from a plane set by enumerating the plane
   arrangement's feasible triple intersections (the same deterministic walk
@@ -195,18 +201,18 @@ honest about that in its own name.
 ## Feature flags
 
 All of these are **off by default** (color zoning is always built and has no flag). The base
-dependency set (`glam`, `bytemuck`,
-`tracing`, `pleochroma-formats`) is deliberately small so the crate stays lean and
-publishable standalone (see below).
+dependency set (`glam`, `bytemuck`, `tracing`, `pleochroma-formats`, `serde` and `toml`)
+is deliberately small so the crate stays lean and publishable standalone (see below).
 
 | Feature | Pulls in | Unlocks |
 |---|---|---|
 | `gpu` | `wgpu`, `pollster` | `renderer::gpu`: a verified GPU port of the spectral transport physics (`shaders/spectral_transport.wgsl`'s `transport_main` compute kernel) plus the equivalence harness that checks it against the CPU path — see below. |
-| `hdr` | `image` (default-features off, `hdr` format only) | Radiance `.hdr` equirectangular environment-map *decoding* for `renderer::env_map::EnvironmentMap`. The CPU-side importance-sampling machinery itself (`Distribution2D`, `radiance_at`, `sample`/`pdf`) needs no extra dependency and is always available even without this feature — only file decoding is gated. |
-| `serde` | `serde`, `glam/serde` | `Serialize`/`Deserialize` on the scene-description types `pleochroma-net`'s wire protocol needs: `GemMaterial` and its nested types, `GpuFacetPlane`, `LightingPreset`. |
+| `hdr` | `image` (default-features off, `hdr` and `png` formats only) | Radiance `.hdr` equirectangular environment-map *decoding* for `renderer::env_map::EnvironmentMap`, and the in-memory PNG encoding of `render_setup::png_encode`. The CPU-side importance-sampling machinery itself (`Distribution2D`, `radiance_at`, `sample`/`pdf`) needs no extra dependency and is always available even without this feature — only file decoding and PNG encoding are gated. |
+| `serde` | `glam/serde` only (`serde` itself is always a dependency) | `Serialize`/`Deserialize` on the scene-description types `pleochroma-net`'s wire protocol needs: `GemMaterial` and its nested types, `GpuFacetPlane`, `LightingPreset`. |
 | `beam` | nothing | Beam tracing of faceted stones (`renderer::beam`, plus `renderer::gpu::beam` with `gpu`). Retired: the code is kept compiling, and no crate turns it on by default (the apps' own `beam` features enable it). Its settings types in `renderer::accel_beam` compile in every build. |
-
 | `stone-shadow` | nothing | Builds the Stone Shadow map (`optics::raytracer::environment::tray_shadow`'s precompute); the precompute uses `std::thread::scope`, so only `pleochroma-cli`, `pleochroma-cut` and `pleochroma-worker` enable it. The map type and its lookups, `environment::TrayMirror` and `render_setup::tray_mirror_for` compile in every build. |
+| `path-cache-disk` | `zstd`, `lz4_flex`, `crc32fast` | `renderer::path_cache::{compress, persist}`: compressed, checksummed path-cache tiles on disk. The desktop app and the CLI enable it. |
+| `gpu-self-test` | `gpu` | The GPU self-test code: the `*_check` modules and the `run_*_equivalence` runners the equivalence harness and the integration tests call. Never enabled by the applications. |
 
 `renderer::adaptive` has no feature and compiles in every build, because the path cache and the beams use it. Adaptive sampling itself is an optional build feature of the apps (`adaptive-sampling` in `pleochroma-cut`, `pleochroma-cli` and `pleochroma-worker`), not of this crate.
 
@@ -216,7 +222,7 @@ This crate is meant to be publishable standalone, and its `Cargo.toml` says so a
 every optional dependency: `pleochroma-formats` is called out as "a zero-dependency format
 crate — adds nothing to pleochroma's own dependency tree beyond itself"; the `hdr`
 feature's `image` dependency is pulled in with `default-features = false` and only
-the `hdr` format feature, specifically to avoid dragging in png/gif/webp/avif/exr
+the `hdr` and `png` format features, specifically to avoid dragging in gif/webp/avif/exr
 decoders pleochroma has no use for; `serde` is feature-gated off by default "so the
 base `pleochroma` dependency count... stays publishable." Even a dev-only example
 (`examples/meet_solver_validation/`) uses `std::thread::scope` instead of pulling
@@ -235,10 +241,11 @@ pub const pleochroma::SOURCE_HASH: &str = env!("PLEOCHROMA_SOURCE_HASH");
 builds of the same release pair across platforms; it is the identity the handshake
 enforces (together with the protocol version). `SOURCE_HASH` is the deterministic content
 hash (16 lowercase hex chars, 64-bit FNV-1a) of every file under `src/` ending in `.rs`
-**or `.wgsl`**, plus `Cargo.toml`, computed at build time in `build.rs`; it travels in
+**or `.wgsl`**, plus every file under `data/` and `build/`, `build.rs` and `Cargo.toml`,
+computed at build time in `build.rs`; it travels in
 the handshake but `verify_compatible` does not compare it, so it is diagnostic only.
 Files are visited in sorted, POSIX-normalized relative-path order and line endings are normalized (`\r\n` → `\n`) before hashing, so the same
-source produces the same `BUILD_ID` regardless of host OS or checkout line
+source produces the same `SOURCE_HASH` regardless of host OS or checkout line
 endings; the relative path is hashed alongside each file's contents, so a rename
 alone changes the hash.
 
@@ -269,7 +276,8 @@ anchor, and statistical comparison of real rendered images). The harness reports
 maximum genuine ULP per tier; see the recorded run in `docs/gpu_harness_last_run.json`
 (committed by the owner with each physics change; see [`docs/gpu.md`](docs/gpu.md)). `gpu` is off by default everywhere, but the
 port itself is complete: isotropic, uniaxial and biaxial materials all render on it, so
-`GemMaterial::gpu_supported()` is unconditionally `true`.
+`GemMaterial::gpu_supported()` declines only the CPU-only cases
+`renderer::buffers::gpu_material_decline` names (oversized band sets, some zoned materials).
 
 Full detail — what's wired in where, how to run the harness and record a run, and what
 each of its four tiers actually checks — is in [`docs/gpu.md`](docs/gpu.md).
@@ -280,9 +288,9 @@ against unintended drift are in [`docs/physics.md`](docs/physics.md).
 
 ## Dependency policy
 
-Base (no-feature) dependencies: `glam`, `bytemuck`, `tracing`, `pleochroma-formats`
-— four crates; `GemPolyhedron` needs no convex-hull library (it uses the deterministic
-plane-arrangement walk). Adding a fifth, unconditionally, should be treated as a deliberate
+Base (no-feature) dependencies: `glam`, `bytemuck`, `tracing`, `pleochroma-formats`,
+`serde` and `toml` — six crates; `GemPolyhedron` needs no convex-hull library (it uses the
+deterministic plane-arrangement walk). Adding a seventh, unconditionally, should be treated as a deliberate
 decision to be documented in `Cargo.toml`, in keeping with the near-zero-dependency
 policy above; prefer a feature gate if the functionality is not needed by every
 caller.

@@ -1,9 +1,14 @@
 //! Cards, badges, chips, weakness rows and the whole result.
 
-use super::{culet_params, path_of, result_of};
-use crate::explore_view::cards::{BadgeTone, RockLayer, card_view, result_view, weakness_rows};
+use super::{culet_params, path_of, result_of, steps_path};
+use crate::{
+    explore_view::cards::{
+        BadgeTone, RockLayer, StepRowView, card_view, result_view, step_rows, weakness_rows,
+    },
+    live_deltas::DeltaTone,
+};
 use pleochroma_cut_core::explore::{
-    Cost, GirdleState, GuardedFigure, MoveFamily, Region, ScoredOn, Weakness, WeaknessKind,
+    Cost, GirdleState, GuardedFigure, MoveFamily, Path, Region, ScoredOn, Weakness, WeaknessKind,
     WeaknessValue,
 };
 
@@ -119,6 +124,108 @@ fn controls_carry_the_angles_only_flag_and_second_level_paths_a_chain_title() {
     assert!(card_view(&result, &pavilion).angles_only);
     pavilion.chain.push(culet_params());
     assert!(card_view(&result, &pavilion).title.contains(", then "));
+}
+
+#[test]
+fn a_card_counts_the_steps_of_its_path() {
+    let result = result_of(Vec::new(), Vec::new());
+    let one = path_of(1, culet_params(), WeaknessKind::Static);
+    assert_eq!(card_view(&result, &one).steps, 1);
+    let mut none = one;
+    none.steps.clear();
+    assert_eq!(card_view(&result, &none).steps, 1, "at least one");
+    let three = steps_path();
+    let card = card_view(&result, &three);
+    assert_eq!(card.steps, 3);
+    assert_eq!(
+        card.title,
+        "Culet facets, then smaller table, then deeper pavilion"
+    );
+    assert!(
+        card.sentence
+            .starts_with("3 steps: culet facets, smaller table, deeper pavilion: ")
+    );
+}
+
+/// Sets the figures of step `index` of `path`: the center's viewer reflection and brilliance.
+fn set_step(path: &mut Path, index: usize, observer_pct: f32, brilliance_pct: f32) {
+    let figures = path.steps[index]
+        .figures
+        .as_mut()
+        .expect("the steps carry figures");
+    figures.pattern.center.observer_pct = observer_pct;
+    figures.table_up.brilliance_pct = brilliance_pct;
+}
+
+/// The three-step path with a figure per step: the reflection falls 27, 20, 12, 6 and brilliance
+/// dips to 84 at the second step before it comes back to 84.5.
+fn path_with_figures() -> Path {
+    let mut path = steps_path();
+    path.addresses = WeaknessKind::ViewerReflection;
+    path.base_figures.pattern.center.observer_pct = 27.0;
+    set_step(&mut path, 0, 20.0, 85.0);
+    set_step(&mut path, 1, 12.0, 84.0);
+    set_step(&mut path, 2, 6.0, 84.5);
+    path
+}
+
+#[test]
+fn the_step_rows_show_what_each_step_changed() {
+    let path = path_with_figures();
+    let result = result_of(vec![path.clone()], Vec::new());
+    let rows = step_rows(&result, &path);
+    assert_eq!(rows.len(), 3);
+    let numbers: Vec<u32> = rows.iter().map(|row| row.number).collect();
+    assert_eq!(numbers, vec![1, 2, 3]);
+    let phrases: Vec<&str> = rows.iter().map(|row| row.phrase.as_str()).collect();
+    assert_eq!(
+        phrases,
+        vec!["Culet facets", "Smaller table", "Deeper pavilion"]
+    );
+    let lasts: Vec<bool> = rows.iter().map(|row| row.last).collect();
+    assert_eq!(lasts, vec![false, false, true]);
+    // Each row compares with the step before it; the first with the base.
+    assert_eq!(
+        chip_texts(&rows[0]),
+        vec!["Center reflection 20 % \u{2212}7"]
+    );
+    // The dip: brilliance fell by a whole point at the second step, so it joins the row.
+    assert_eq!(
+        chip_texts(&rows[1]),
+        vec![
+            "Center reflection 12 % \u{2212}8",
+            "Brilliance 84.0 \u{2212}1.0"
+        ]
+    );
+    assert_eq!(rows[1].chips[1].tone, DeltaTone::Worse);
+    // Brilliance came back up at the third step: a better figure adds no chip.
+    assert_eq!(
+        chip_texts(&rows[2]),
+        vec!["Center reflection 6 % \u{2212}6"]
+    );
+}
+
+/// The chips of a step row as their texts.
+fn chip_texts(row: &StepRowView) -> Vec<&str> {
+    row.chips.iter().map(|chip| chip.text.as_str()).collect()
+}
+
+#[test]
+fn a_step_without_figures_has_no_chips() {
+    let mut path = path_with_figures();
+    path.steps[1].figures = None;
+    let result = result_of(vec![path.clone()], Vec::new());
+    let rows = step_rows(&result, &path);
+    assert_eq!(rows.len(), 3, "one row per step all the same");
+    assert_eq!(rows[0].chips.len(), 1);
+    assert!(rows[1].chips.is_empty(), "no figures after the step");
+    assert!(rows[2].chips.is_empty(), "no figures before the step");
+    // A one-step path has one row, and it is the last.
+    let one = path_of(1, culet_params(), WeaknessKind::Static);
+    let single = step_rows(&result, &one);
+    assert_eq!(single.len(), 1);
+    assert!(single[0].last);
+    assert_eq!(single[0].number, 1);
 }
 
 #[test]

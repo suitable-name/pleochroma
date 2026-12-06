@@ -118,6 +118,10 @@ pub(crate) fn entry_solve_pair(
 /// reflected isotropic modes reduces to `G_Hthat - q1 G_Es = I_Hthat - q1 I_Es` and
 /// `G_Ethat + (q1 / n1^2) G_Hs = I_Ethat + (q1 / n1^2) I_Hs`: one 2x2 matrix for both incident
 /// polarizations. The reflected amplitudes are `r_s = G_Es - I_Es` and `r_p = G_Hs - I_Hs`.
+///
+/// `_n1` and `_c_axis` are unused; they keep the signature of the WGSL twin
+/// `entry_solve_pair_with_incidence` in
+/// `renderer/shaders/transport_physics/07_uniaxial_fullwave_solve.wgsl`.
 #[must_use]
 pub(crate) fn entry_solve_pair_with_incidence(
     inc: &EntryIncidenceFrame,

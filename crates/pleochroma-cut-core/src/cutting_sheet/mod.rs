@@ -32,7 +32,10 @@ mod sheet;
 mod tests;
 
 pub use diff::{ConcaveTierDelta, TierDelta, diff_concave_tiers, diff_tiers};
-pub use orientation::{SheetOrientation, SheetRuleCheck};
+pub use orientation::{
+    OPTIC_AXIS_WAVELENGTH_NM, SheetOrientation, SheetRuleCheck, biaxial_axes_text,
+    optic_axis_angle_deg, optic_axis_angle_from_indices,
+};
 pub(crate) use sheet::format_index;
 pub use sheet::{
     ConcaveRowInfo, CutSheetRow, CuttingSheet, SHEET_NAME_WIDTH, format_sheet_index,

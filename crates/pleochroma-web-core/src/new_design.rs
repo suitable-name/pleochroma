@@ -98,7 +98,7 @@ pub fn parse_stone_width(text: &str) -> Result<Option<f64>, String> {
     match text.parse::<f64>() {
         Ok(mm) if mm.is_finite() && mm > 0.0 && mm <= MAX_STONE_WIDTH_MM => Ok(Some(mm)),
         _ => Err(format!(
-            "The stone width must be a number above 0 and at most {MAX_STONE_WIDTH_MM} mm."
+            "The girdle width must be a number above 0 and at most {MAX_STONE_WIDTH_MM} mm."
         )),
     }
 }
@@ -267,6 +267,6 @@ mod tests {
             Some("Pick a material from the list.")
         );
         let width = build_choice(DEFAULT_TEMPLATE_INDEX, 0, 0, "wide", &[]).err();
-        assert!(width.is_some_and(|m| m.starts_with("The stone width must be")));
+        assert!(width.is_some_and(|m| m.starts_with("The girdle width must be")));
     }
 }

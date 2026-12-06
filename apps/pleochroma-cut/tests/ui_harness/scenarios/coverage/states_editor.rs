@@ -556,7 +556,7 @@ fn preform_edited(a: &HarnessApp) {
         ("Length / Width (Ratio)", "1.5"),
         ("Depth (Model Units, Girdle Half-Width = 1)", "1.2"),
         ("Girdle Y-Offset (mm)", "0.1"),
-        ("Girdle Diameter (mm)", "6.5"),
+        ("Girdle Width (mm)", "6.5"),
         ("Specific Gravity Override", "3.5"),
     ];
     for (label, text) in typed {

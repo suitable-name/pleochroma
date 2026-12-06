@@ -19,6 +19,8 @@
 //! - [`moves`]: the [`Move`] trait, the seed types and [`builtin_moves`].
 //! - [`sense`], [`plan`], [`utility`], [`search`], [`select`], [`score`]: sensing, which weakness
 //!   asks for which moves, the path utility, the search, the diversity selection, and the scoring.
+//! - [`deep`]: the run of several steps, which chains moves and scores every step against the
+//!   run's base.
 //!
 //! # Determinism
 //!
@@ -30,6 +32,7 @@
 //! calibration sessions.
 
 pub mod base;
+pub mod deep;
 pub mod gate;
 pub mod helpers;
 pub mod moves;
@@ -73,22 +76,30 @@ pub use sense::{
     reference_fire_index, sense_design, weakness_severity, weakness_severity_second_grid,
 };
 pub use types::{
-    BaseSummary, BudgetPreset, Cost, DEFAULT_MAX_PATHS, ExploreBudget, ExploreConfig, ExploreHooks,
-    ExploreOptions, ExploreProgress, ExploreResult, ExploreStage, FamilyTried, GateFailure,
-    GateFailureKind, GateRules, Gated, GatedStone, GirdleState, GuardedFigure, MAX_PATHS,
-    MaterialFacts, MoveFamily, MoveParams, NotTried, OutlineWall, Path, PathFigures, PathId,
-    QUICK_FAMILIES, QUICK_FINAL_SCORING_UNITS, QUICK_GATE_CHECKS, QUICK_KEEP_PER_FAMILY,
-    QUICK_REFINE_EVALUATIONS, QUICK_REFINEMENT_SOLVES, QUICK_REFINEMENT_UNITS,
-    QUICK_SCREENING_UNITS, QUICK_SEEDS_PER_FAMILY, QUICK_TOTAL_UNITS, QUICK_TOTAL_UNITS_WIDE,
-    Region, STANDARD_FAMILIES, STANDARD_FINAL_SCORING_UNITS, STANDARD_GATE_CHECKS,
-    STANDARD_KEEP_PER_FAMILY, STANDARD_REFINE_EVALUATIONS, STANDARD_REFINEMENT_SOLVES,
-    STANDARD_REFINEMENT_UNITS, STANDARD_SCREENING_UNITS, STANDARD_SEEDS_PER_FAMILY,
+    BaseSummary, BudgetPreset, CARRY_FLOOR, CARRY_START, Cost, DEFAULT_MAX_PATHS, ExploreBudget,
+    ExploreConfig, ExploreHooks, ExploreOptions, ExploreProgress, ExploreResult, ExploreStage,
+    FamilyTried, GateFailure, GateFailureKind, GateRules, Gated, GatedStone, GirdleState,
+    GuardedFigure, MAX_PATHS, MAX_STEPS, MaterialFacts, MoveFamily, MoveParams, NotTried,
+    OutlineWall, Path, PathFigures, PathId, PathStep, QUICK_CARRY, QUICK_FAMILIES,
+    QUICK_FINAL_SCORING_UNITS, QUICK_GATE_CHECKS, QUICK_KEEP_PER_FAMILY,
+    QUICK_LATER_KEEP_PER_DESIGN, QUICK_LATER_PROBE_PER_DESIGN, QUICK_LATER_SEEDS_PER_FAMILY,
+    QUICK_PROBE_EVALUATIONS, QUICK_PROBE_PER_FAMILY, QUICK_REFINE_EVALUATIONS, QUICK_REFINE_SCOPE,
+    QUICK_REFINEMENT_SOLVES, QUICK_REFINEMENT_UNITS, QUICK_SCREENING_UNITS, QUICK_SEEDS_PER_FAMILY,
+    QUICK_STEPS, QUICK_TOTAL_UNITS, QUICK_TOTAL_UNITS_WIDE, RefineScope, Region, STANDARD_CARRY,
+    STANDARD_FAMILIES, STANDARD_FINAL_SCORING_UNITS, STANDARD_GATE_CHECKS,
+    STANDARD_KEEP_PER_FAMILY, STANDARD_LATER_KEEP_PER_DESIGN, STANDARD_LATER_PROBE_PER_DESIGN,
+    STANDARD_LATER_SEEDS_PER_FAMILY, STANDARD_PROBE_EVALUATIONS, STANDARD_PROBE_PER_FAMILY,
+    STANDARD_REFINE_EVALUATIONS, STANDARD_REFINE_SCOPE, STANDARD_REFINEMENT_SOLVES,
+    STANDARD_REFINEMENT_UNITS, STANDARD_SCREENING_UNITS, STANDARD_SEEDS_PER_FAMILY, STANDARD_STEPS,
     STANDARD_TOTAL_UNITS, STANDARD_TOTAL_UNITS_WIDE, ScoredOn, SenseInputs, SenseResult,
-    ShapeFigures, THOROUGH_FAMILIES, THOROUGH_FINAL_SCORING_UNITS, THOROUGH_GATE_CHECKS,
-    THOROUGH_KEEP_PER_FAMILY, THOROUGH_REFINE_EVALUATIONS, THOROUGH_REFINEMENT_SOLVES,
-    THOROUGH_REFINEMENT_UNITS, THOROUGH_SCREENING_UNITS, THOROUGH_SEEDS_PER_FAMILY,
-    THOROUGH_TOTAL_UNITS, THOROUGH_TOTAL_UNITS_WIDE, TILT_RATING_WIDE_DEG, TableUpFigures,
-    TriedSummary, WarningCounts, Weakness, WeaknessKind, WeaknessValue,
+    ShapeFigures, THOROUGH_CARRY, THOROUGH_FAMILIES, THOROUGH_FINAL_SCORING_UNITS,
+    THOROUGH_GATE_CHECKS, THOROUGH_KEEP_PER_FAMILY, THOROUGH_LATER_KEEP_PER_DESIGN,
+    THOROUGH_LATER_PROBE_PER_DESIGN, THOROUGH_LATER_SEEDS_PER_FAMILY, THOROUGH_PROBE_EVALUATIONS,
+    THOROUGH_PROBE_PER_FAMILY, THOROUGH_REFINE_EVALUATIONS, THOROUGH_REFINE_SCOPE,
+    THOROUGH_REFINEMENT_SOLVES, THOROUGH_REFINEMENT_UNITS, THOROUGH_SCREENING_UNITS,
+    THOROUGH_SEEDS_PER_FAMILY, THOROUGH_STEPS, THOROUGH_TOTAL_UNITS, THOROUGH_TOTAL_UNITS_WIDE,
+    TILT_RATING_WIDE_DEG, TableUpFigures, TriedSummary, WarningCounts, Weakness, WeaknessKind,
+    WeaknessValue,
 };
 pub use utility::{Utility, path_utility, target_gain};
 
@@ -96,4 +107,7 @@ pub use utility::{Utility, path_utility, target_gain};
 ///
 /// Bump it when a detector, a move, the gate, the utility or the selection changes what a run
 /// returns for the same input.
-pub const EXPLORE_MODEL_VERSION: u32 = 1;
+///
+/// Version 2: the refinement is ranked on its probed score and may vary more tiers, a path may hold
+/// several steps, and the budgets and the plan counts carry the new fields.
+pub const EXPLORE_MODEL_VERSION: u32 = 2;

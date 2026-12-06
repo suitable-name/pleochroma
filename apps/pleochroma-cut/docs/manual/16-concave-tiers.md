@@ -34,7 +34,7 @@ The **stone width** in these ratios is the finished stone's width W, the same W 
 sheet's L/W, C/W and P/W (Chapter 11, Size Data): the girdle width of the flat design before
 any tool has cut. It is one number for the whole design, whatever stage the stone is at when
 a concave tier is cut, so a `D/W` of 0.250 on a stone cut to a width of 10 mm is a 2.5 mm
-tool. The width in millimeters is the design's Stone Width (Chapter 2).
+tool. The width in millimeters is the design's Girdle Width (Chapter 2).
 
 The two lines are one tier: they share one shaded band in every table. Concave
 tiers are cut after the flat faceting of their section — at the end of the pavilion

@@ -13,9 +13,22 @@ const NAME_ALIASES: &[(&str, &str)] = &[
     ("glass ceramic", "Nanosital"),
 ];
 
+/// Whether `hay` contains `pat`, comparing ASCII letters in any case (every built-in name is
+/// ASCII, which a test pins), without allocating.
+fn contains_ignore_ascii_case(hay: &str, pat: &str) -> bool {
+    pat.is_empty()
+        || hay
+            .as_bytes()
+            .windows(pat.len())
+            .any(|w| w.eq_ignore_ascii_case(pat.as_bytes()))
+}
+
 impl GemMaterial {
     /// Looks a material up by name, tolerating extra surrounding words in the query
     /// (e.g. a diagram title like "Fine Blue Sapphire").
+    ///
+    /// Unlike `render_setup::resolve_material`, which matches exact (ASCII case-insensitive)
+    /// names only, this also accepts surrounding words and aliases.
     ///
     /// An exact match always wins outright. The substring fallback then prefers the
     /// LONGEST matching material name: "Zircon" is a substring of "Cubic Zirconia" and
@@ -30,7 +43,7 @@ impl GemMaterial {
         let needle = name.to_lowercase();
         let found = all
             .iter()
-            .filter(|m| needle.contains(&m.name.to_lowercase()))
+            .filter(|m| contains_ignore_ascii_case(name, &m.name))
             .max_by_key(|m| m.name.len())
             .cloned();
         // A material known under a second name finds its entry by either name alone ("Sphene

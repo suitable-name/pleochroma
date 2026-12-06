@@ -31,7 +31,7 @@ While the guide is open:
   finishing first (the toolbar's quick-add buttons do not count for the
   girdle: quick-add Girdle names the tier "Girdle" and adds no indices). **Next** on a
   step you have not done does it for you (it types the listed values into the same form,
-  so **Ctrl+Z** undoes it); the optional yield step, whose girdle diameter is your own
+  so **Ctrl+Z** undoes it); the optional yield step, whose girdle width is your own
   stone's, shows **Skip Step** instead, which moves on without it. **Back**
   returns to the previous step. The two reading steps -- checking the orbits
   (Step 8) and the closing note -- wait for **Next** (**Finish** on the closing
@@ -82,7 +82,7 @@ the **Empty** card (the single card under "Blank") and build the tiers by hand
 below, so you see every step; the form then shows the full set of fields
 listed next. Picking a stone such as "Standard Round Brilliant" instead seeds
 its finished tier table immediately and shows a shorter form (material, index
-gear and stone width); see "Starting from a Shape Instead" below.
+gear and girdle width); see "Starting from a Shape Instead" below.
 
 ![The New Design dialog.](../../../../assets/new_design_dialog.png)
 
@@ -132,8 +132,8 @@ of the Empty form's fields:
   96 is always there; the others are usually 80 and 64 (the emerald step cut also
   allows 72 and 120), and 77 is never offered because it is not a multiple of any
   of these symmetry orders. The Empty form still takes any gear.
-- **Stone Width (mm)** -- how wide the finished stone is across the girdle. It
-  becomes the design's girdle diameter, which scales weights and the cutting
+- **Girdle Width (mm)** -- how wide the finished stone is across the girdle. It
+  becomes the design's girdle width, which scales weights and the cutting
   instructions. The box starts at 6.5; leave it empty to set the width later in
   the Stone tab, or type a number above 0 (at most 200). Create stays dimmed
   while the box holds something that is not a number.
@@ -352,11 +352,11 @@ interface, choose **Complete Orbit** in the row's "..." menu.
 ## Step 9: Optional -- Yield and Rendering
 
 1. On the inspector's Preform tab (Chapter 4), in its Yield section, set
-   **Girdle Diameter (mm)** to a real size (e.g. the girdle half-width you
+   **Girdle Width (mm)** to a real size (e.g. the girdle half-width you
    set in Step 2, doubled and converted to millimeters). Leave **Specific
    Gravity Override** blank: the carat-weight estimate then uses the
    specific gravity of the material you set in the Stone tab in Step 6
-   (Diamond). The Girdle Diameter is the same value as the Stone tab's **Stone
+   (Diamond). The Girdle Width is the same value as the Stone tab's **Girdle
    Width**; it sets how deep a colored stone's color looks, so for a colorless
    Diamond it changes nothing you can see, and the Specific Gravity Override never
    changes the render. Press Enter in the field (the yield inputs apply on Enter
@@ -368,7 +368,7 @@ interface, choose **Complete Orbit** in the row's "..." menu.
 2. Choose **Path-Traced** on the picture's view switch to see the stone rendered -- it already shows the Diamond
    you picked in Step 6. Pick a lighting rig in the Lighting tab and check the brilliance/windowing/
    extinction readouts in the figures card. (The in-app guide completes this step when the
-   girdle diameter is applied and names the traced picture on its closing step.)
+   girdle width is applied and names the traced picture on its closing step.)
 
 ## Step 10: A Note on Manufacturability
 

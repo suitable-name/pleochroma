@@ -1,7 +1,7 @@
 # pleochroma-worker
 
 The Pleochroma coordinator: a window by default, and a headless server and command line
-for a `pleochroma` design library. Wire protocol **46**: every app, the coordinator and
+for a `pleochroma` design library. Wire protocol **47**: every app, the coordinator and
 every worker must run the same version.
 
 Started with no arguments, the program opens the coordinator window (see
@@ -136,7 +136,7 @@ pleochroma-worker --config <file>  # use another settings file
 
 ### macOS
 
-In 0.12.3 the window runs from the plain binary, with a menu-bar item. Packaging it as an
+In 0.12.4 the window runs from the plain binary, with a menu-bar item. Packaging it as an
 app bundle, signing and notarizing it, and the Info.plist entries are the owner's work and
 are not part of the source tree. One entry is needed for pairing and discovery to work from
 a bundle: macOS asks the user before an app may talk to devices on the local network and
@@ -154,7 +154,7 @@ Because the coordinator announces `_pleochroma._tcp`, the bundle also needs
 file needs it**: `pleochroma-worker --headless serve ...`, `--headless render ...`,
 `--headless join ...`, `--headless cert ...`. The flag may stand anywhere on the line.
 
-- **Deprecation.** A command given without `--headless` still runs in 0.12.3, with one
+- **Deprecation.** A command given without `--headless` still runs in 0.12.4, with one
   warning on standard error: `warning: "serve" without --headless is deprecated; add --headless`.
   Change scripts, service files and shortcuts now. A bare
   line with no command, or only `--minimized`, `--config <file>`, `--no-update-check` or
@@ -349,10 +349,23 @@ flight keeps several workers busy. They still count against `--max-job-memory-mi
 
 **Batched previews.** A plain worker (and a coordinator's own render lane)
 also serves `BatchRenderRequest`: up to 32 pictures per request on one persistent
-connection, two requests in flight, each picture answered with a finished sRGB PNG
-(byte-identical to the desktop's own preview). GPU-eligible pictures of a request go to
-the GPU as one batch call; concave and GPU-declined pictures are traced on
-the CPU; PNG encoding runs on its own thread so it overlaps the next request's tracing.
+connection, each picture answered with a finished sRGB PNG (byte-identical to the
+desktop's own preview). The pipeline is a streaming one: the worker hands out **credits** in `WELCOME.batch_credits` (the pictures the
+connection may have outstanding at once; protocol 47), the desktop keeps that many in
+flight across any number of requests, and each picture is prepared (pose, tray, camera,
+surfaces), traced and answered on its own, so the GPU never waits for a whole request to
+finish. All connections share one GPU stream (the stream hub): each connection has a
+bounded queue of its credits and the hub serves the queues round-robin, so one desktop
+cannot starve another. The credits are `2R + 4` per connection (`R` is the ring depth the
+stream really uses: 3 on a discrete GPU, 2 on an integrated one, or
+`PLEOCHROMA_STREAM_RING`; 3 where no GPU stream exists), but never more than four times
+that split among the active connections, and never fewer than 4. Concave and GPU-declined pictures, and every picture after a device
+loss, are traced on a CPU thread of the connection; PNG encoding runs on its own thread.
+The session stays open until the desktop closes the socket or the connection has been idle
+for 10 s.
+Each finished request is logged at `info`, with the hub's statistics line while the hub is
+running. HDR scenes stay refused in batches. A worker's measured R and Coarse timing
+persist across requests.
 A coordinator does not forward a batch to its joined workers (batches do not count against
 `--jobs-per-viewer`): a coordinator with no render lane of its own answers
 `UNSUPPORTED_REQUEST` and the desktop sends the pictures one at a time instead.
@@ -852,6 +865,8 @@ for a scene that runs exit collection, and the hybrid calibration cache keeps th
 The camera pan travels with each scene (`SceneState::camera_pan`, protocol 43): where the stone sits in the picture, in image half-heights (`[0, 0]` is centred). Every camera the worker builds from a scene applies it (`Camera::with_pan`, after the roll), on every CPU and GPU path, so a frame split between the viewer and workers is framed alike. A non-finite component or one beyond `MAX_CAMERA_PAN` (4.0) is refused.
 
 The Stone Pose travels with each scene (`SceneState::stone_pose`, protocol 44; `"stone_pose"` in a scene file, left out while it is `[0, 0, 0]`): the stone's tilt (0 to 180), turn and spin (0 to 360) in degrees, a rotation of the stone alone about the model origin while the tray, the lights, the environment map and the camera stay put. The tray follows the posed stone's lowest vertex. A non-finite component is refused ("stone pose must be finite"); any other value is clamped (tilt) or wrapped (turn, spin) into its range. The scene's planes stay as designed on the wire; a worker applies the pose once per request, after validation, and traces the posed scene: the planes and concave tools are rotated, the material carries its crystal axes, color zones and inclusions rotated with the stone (the inclusions stay in memory, so the scene's inclusion, play-of-color and second-axis effects are cleared and nothing is applied twice), the girdle frosting is resolved on the stone as designed into explicit frosted planes, and the facet scratches keep their direction relative to the stone. Every path that traces applies it: streamed and coordinator-own-lane renders, batch items, live passes, beam tiles, durable jobs and `render`. The Stone Shadow and the Tray Reflection are resolved from the posed stone. A coordinator forwards the scene as received, so each joined worker poses its own copy. Tilt-curve requests ignore the pose and use the stone as designed. A scene without the field reads as unposed and renders as before.
+
+Release note, protocol 47: `WELCOME` carries `batch_credits` (`0` from a server that takes no batches), and a batch is admitted while its items fit the credits left. Update the desktop and every worker together: a peer on another protocol version is refused at the handshake.
 
 "Stone Shadow" is off by default. Workers build the map locally, once per request, at the quality the request's intent picks: Preview for a `RenderRequest` with the `Interactive` intent (the live viewport, whose samples are summed with the viewer's own Preview half) and Final for a `RenderRequest` with the `Batch` intent, final images, batch items, jobs and live passes (the adaptive export's chunks). The requesting render retains the map while tracing; the protocol carries only the setting. It requires studio lighting with a backdrop, and a stone that is closed: a request whose map cannot be built is refused with an error naming the reason, never rendered without the shadow. A graphics card that cannot sample the map leaves the render to the CPU. Beam tracing refuses the stone shadow (in a `beam` build; a worker without the feature refuses every beam-tile request), and the path cache declines it (the pass is still rendered, with the shadow, only without the cache).
 

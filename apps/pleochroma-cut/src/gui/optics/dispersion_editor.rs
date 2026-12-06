@@ -214,7 +214,7 @@ fn problem_message(label: &str, text: &str, problem: FieldProblem) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Readout {
     /// The model can be saved: every field is a number and the curve passes
-    /// `DispersionModel::validate`.
+    /// `DispersionModel::validate_for_saving`.
     pub valid: bool,
     /// One label per coefficient field, with its unit.
     pub labels: Vec<String>,
@@ -314,7 +314,7 @@ impl Readout {
         }
 
         let model = model_from_values(kind, &values);
-        if let Err(error) = model.validate() {
+        if let Err(error) = model.validate_for_saving() {
             readout.model_error = error.to_string();
             return readout;
         }
@@ -429,7 +429,10 @@ pub fn model_from_save_json(json: &str) -> Result<Option<DispersionModel>, Strin
     if trimmed.is_empty() {
         return Ok(None);
     }
-    dispersion_model_from_json(trimmed).map(Some).ok_or_else(|| {
+    dispersion_model_from_json(trimmed)
+        .filter(|model| model.validate_for_saving().is_ok())
+        .map(Some)
+        .ok_or_else(|| {
         "The dispersion coefficients cannot be used. Check the Dispersion section and try again."
             .to_string()
     })

@@ -25,12 +25,16 @@ use pleochroma::geometry::{
     meet_solver::MeetConstraint,
     stone_metrics::{SolidStatus, build_solid_mesh},
 };
+use pleochroma_vault::test_designs::{self, TestDesign};
 
 /// Pentalume, the published design, with each tier named by its code (`P1`, ..., `T`).
 const PENTALUME: &str = include_str!("pentalume.asc");
 
-/// Cam's Portuguese, verbatim.
-const CAMS_PORTUGUESE: &str = include_str!("cams_portuguese.asc");
+/// Cam's Portuguese, verbatim, from the design library (`pleochroma_vault::test_designs`);
+/// `None` when the library or the design is missing.
+fn cams_portuguese() -> Option<String> {
+    test_designs::asc(TestDesign::CamsPortuguese)
+}
 
 /// Iris, the published design, verbatim.
 const IRIS: &str = include_str!("iris.asc");
@@ -169,7 +173,10 @@ fn pentalumes_girdle_is_cut_into_by_p3_and_c3() {
 
 #[test]
 fn a_meet_point_designs_girdle_is_level_even_off_centre() {
-    let design = design_of(CAMS_PORTUGUESE);
+    let Some(text) = cams_portuguese() else {
+        return;
+    };
+    let design = design_of(&text);
     let solved = design.solve().expect("every tier is pinned");
     let level = design
         .girdle_level(&solved)

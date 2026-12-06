@@ -416,6 +416,13 @@ mod tests {
         let a = k.spectral_power(500.0);
         let b = k.spectral_power(505.0);
         assert!((k.spectral_power(502.5) - f64::midpoint(a, b)).abs() < 1e-12);
+        // The last grid point (780 nm) takes the `.min(LED_SAMPLES - 2)` branch and is the last
+        // sample over the column's peak.
+        let column_peak = LedKind::B1.samples().iter().copied().fold(0.0, f64::max);
+        assert_eq!(
+            LedKind::B1.spectral_power(780.0),
+            LedKind::B1.samples()[LED_SAMPLES - 1] / column_peak
+        );
         // The blue pump of B5 is near 450 nm; the RGB mix peaks near 635 nm.
         assert!(LedKind::B5.spectral_power(450.0) > 0.95);
         assert!(LedKind::Rgb1.spectral_power(635.0) > 0.99);

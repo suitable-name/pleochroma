@@ -27,8 +27,10 @@ use pleochroma::geometry::meet_solver::{
 #[ignore = "timing measurement, not a correctness check -- run with \
             --release --ignored --nocapture, see doc comment"]
 fn resolve_dirty_speed_on_a_large_real_design() {
-    let design =
-        design_with_real_meet_structure("CrackOtto-Step", large_fixture::PC_05_115_CRACKOTTO_STEP);
+    let Some(text) = large_fixture::pc_05_115_crackotto_step() else {
+        return;
+    };
+    let design = design_with_real_meet_structure("CrackOtto-Step", &text);
     assert_eq!(
         design.tiers.len(),
         103,
@@ -78,8 +80,7 @@ fn resolve_dirty_speed_on_a_large_real_design() {
     // The same planes imported the normal way (`Design::from_asc_schedule`), which pins
     // every tier to its recorded mast: an all-`ScaleReference` solve is cheap whichever way
     // it is called.
-    let schedule = pleochroma_formats::asc::parse_asc(large_fixture::PC_05_115_CRACKOTTO_STEP)
-        .expect("fixture must parse");
+    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("fixture must parse");
     let imported = Design::from_asc_schedule(PreformSpec::block(2.0, 1.0, 2.0), &schedule);
     assert!(
         imported
@@ -155,8 +156,10 @@ fn resolve_dirty_speed_on_a_large_real_design() {
 /// clock: the solver's next cancel point sees it, however fast the machine is.
 #[test]
 fn cancel_stops_a_large_real_solve() {
-    let design =
-        design_with_real_meet_structure("CrackOtto-Step", large_fixture::PC_05_115_CRACKOTTO_STEP);
+    let Some(text) = large_fixture::pc_05_115_crackotto_step() else {
+        return;
+    };
+    let design = design_with_real_meet_structure("CrackOtto-Step", &text);
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let reports = std::cell::Cell::new(0_u32);
     let progress = |_: SolveProgress| {

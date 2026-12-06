@@ -279,8 +279,8 @@ fn meets_mm() -> GuideOverlay {
             "the Girdle row's Meets column reads girdle 0.3 mm.",
         ))
         .edit(TextEdit::line(
-            "Girdle Diameter (mm): 6.5, then press Enter (the value applies when you press Enter or leave the field).",
-            "Girdle Diameter (mm): 6.5, then click Apply Yield Inputs.",
+            "Girdle Width (mm): 6.5, then press Enter (the value applies when you press Enter or leave the field).",
+            "Girdle Width (mm): 6.5, then click Apply Yield Inputs.",
         ))
         .edit(TextEdit::sub(
             "Pick Scale (Exact Scale Value) or Facets again in Meets to remove a target.",
@@ -537,15 +537,15 @@ fn preform() -> GuideOverlay {
 fn yield_and_carat() -> GuideOverlay {
     GuideOverlay::new("solving-yield-carat")
         .edit(TextEdit::line(
-            "In the Yield group, set Stone width (Girdle Diameter, mm) to 8 and press Enter.",
-            "In the Yield group, set Girdle Diameter (mm) to 8.",
+            "In the Yield group, set Girdle width (mm) to 8 and press Enter.",
+            "In the Yield group, set Girdle Width (mm) to 8.",
         ))
         .edit(TextEdit::line(
             "Yield values apply when you press Enter or leave the field; there is no Apply button for them.",
             "Click Apply Yield Inputs.",
         ))
         .edit(TextEdit::line(
-            "the Yield group shows the 8 mm width, and the Stone tab's Stone width reads the same.",
+            "the Yield group shows the 8 mm width, and the Stone tab's Girdle width reads the same.",
             "Apply Yield Inputs is no longer highlighted.",
         ))
         .edit(list_is_table())

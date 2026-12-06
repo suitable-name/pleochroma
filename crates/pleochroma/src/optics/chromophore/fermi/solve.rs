@@ -554,8 +554,9 @@ fn element_states(
 /// The Fermi level a recipe's growth chemistry uses: the fixed one, or the dopants' own.
 fn used_ef(fermi: &FermiData, input: &FermiInput, natural: impl FnOnce() -> f64) -> f64 {
     match input.mode {
-        FermiMode::FromDopants => natural(),
-        FermiMode::Fixed { ef_ev } => ef_ev.clamp(0.0, fermi.band_gap_ev),
+        // `NaN.clamp(..)` is NaN, so a NaN level falls back to the dopants' own.
+        FermiMode::Fixed { ef_ev } if !ef_ev.is_nan() => ef_ev.clamp(0.0, fermi.band_gap_ev),
+        FermiMode::FromDopants | FermiMode::Fixed { .. } => natural(),
     }
 }
 

@@ -27,6 +27,8 @@ pub mod color;
 /// Render diagnostics shared by the apps: the tracer target, the engine and preparation-step
 /// names, and the preparation progress.
 pub mod diag;
+/// The 64-bit FNV-1a constants shared by the crate's stable fingerprints.
+pub(crate) mod fnv;
 /// Faceted gemstone solid geometry: the plane-arrangement B-rep, standard cut
 /// tables, girdle classification, and the meet-point solver.
 pub mod geometry;
@@ -72,3 +74,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `SOURCE_HASH` mismatch does not refuse the connection, so the value is
 /// diagnostic only. See that module's own doc comment.
 pub const SOURCE_HASH: &str = env!("PLEOCHROMA_SOURCE_HASH");
+
+/// The build script's hash helpers, included here so their tests run (a build script has no
+/// test harness).
+#[cfg(test)]
+#[path = "../build/source_hash.rs"]
+mod source_hash;

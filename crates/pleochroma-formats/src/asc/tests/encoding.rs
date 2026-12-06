@@ -74,6 +74,63 @@ fn utf16_files_with_a_byte_order_mark_parse() {
     }
 }
 
+/// UTF-16 edge cases: a trailing odd byte is dropped and an unpaired surrogate becomes
+/// U+FFFD, in the position it stood.
+#[test]
+fn utf16_odd_byte_and_unpaired_surrogate_decode_leniently() {
+    let cases: [(&[u8], &str); 2] = [
+        (&[0xFF, 0xFE, b'A', 0, b'B'], "A"),
+        (&[0xFF, 0xFE, 0x00, 0xD8, b'A', 0], "\u{FFFD}A"),
+    ];
+    for (bytes, expected) in cases {
+        assert_eq!(decode_asc_bytes(bytes), expected, "{bytes:?}");
+    }
+}
+
+/// UTF-16 text with CR-only line endings reads with `\n` endings, like its UTF-8 twin.
+#[test]
+fn utf16_cr_only_line_endings_become_lf() {
+    let bytes: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain("a\rb\rc".encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    assert_eq!(decode_asc_bytes(&bytes), "a\nb\nc");
+}
+
+/// A file mixing `\r\n` and `\n` endings is CRLF as soon as one pair appears, and parses.
+#[test]
+fn mixed_line_endings_detect_crlf_and_parse() {
+    let text = "GemCad 5.0\r\ng 96 0.0\ny 8 y\nI 1.54\r\na 41 0.5 0\n";
+    assert_eq!(AscLineEnding::detect("a\r\nb\nc"), AscLineEnding::CrLf);
+    let schedule = parse_asc(text).expect("mixed endings must parse");
+    assert_eq!(schedule.line_ending, AscLineEnding::CrLf);
+    assert_eq!(schedule.gear_teeth, 96);
+    assert_eq!(schedule.tiers.len(), 1);
+}
+
+/// A file without a final line terminator reads the same tiers as one with it.
+#[test]
+fn a_missing_final_newline_changes_nothing() {
+    let with = "GemCad 5.0\ng 96 0.0\ny 1 n\nI 1.54\na 41 0.5 0 n C1\n";
+    let without = with.trim_end_matches('\n');
+    let a = parse_asc(with).expect("must parse");
+    let b = parse_asc(without).expect("must parse without the final newline");
+    assert_eq!(a.tiers, b.tiers);
+}
+
+/// UTF-16 without a byte-order mark is not recognised: its ASCII text is valid UTF-8 full
+/// of NUL characters, so it is borrowed as is and the parser refuses it. It must neither
+/// panic nor succeed.
+#[test]
+fn bom_less_utf16_is_refused_not_misread() {
+    let bytes: Vec<u8> = "GemCad 5.0\ng 96 0.0\ny 8 y\nI 1.54\na 41 0.5 0\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert!(matches!(decode_asc_bytes(&bytes), Cow::Borrowed(_)));
+    assert!(parse_asc_bytes(&bytes).is_err());
+}
+
 /// CR-only (classic Mac) line endings parse once decoded, and count as LF.
 #[test]
 fn cr_only_line_endings_parse_through_parse_asc_bytes() {

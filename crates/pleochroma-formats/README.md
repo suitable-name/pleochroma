@@ -162,7 +162,7 @@ sketch above misses real cases:
 - At least one real file is missing its `g` keyword entirely.
 - A rare tier carries a negative mast value on an otherwise all-positive-mast file.
 
-Free text after the last facet tier that wasn't folded in as a continuation, a
+Free text inside or after an `a` record that wasn't folded in as a continuation, a
 stray index-position token that couldn't be classified as a number/name/marker,
 and a duplicate `g` line whose value overrode an earlier one are all non-fatal —
 `parse_asc` collects them into `AscSchedule::warnings` instead of failing the
@@ -221,11 +221,16 @@ pub fn asc_safe_tier_name(name: &str) -> std::borrow::Cow<'_, str>;
 `to_asc_string` is **not byte-identical** to hand-authored `GemCAD` output —
 whitespace and numeric formatting are normalized, and a culet is always written
 as `a -0 -<mast> <index>` — but it round-trips *semantically*:
-`parse_asc(&to_asc_string(s)?)` reproduces a schedule equal to `s`. Numeric fields
+`parse_asc(&to_asc_string(s)?)` reproduces a schedule equal to `s` for a schedule
+without warnings: a parsed file's `warnings` describe the source text, are never
+written, and so are empty after the round trip. Numeric fields
 lose no precision, since Rust's default `f64`/`i32` `Display` formatting is
 guaranteed to round-trip exactly. `to_asc_string` returns `Err(AscWriteError)`
-only for a header, footnote, or tier-notes string containing a newline (which
-would otherwise split across physical lines and be misread on re-parse); an
+for a line break in the version, a header, a footnote, or tier notes (which
+would otherwise split across physical lines and be misread on re-parse), for a
+non-finite number, and for a gear-teeth count, symmetry order, or refractive
+index outside the range `parse_asc` accepts (so `AscSchedule::default()` is not
+writable as is); an
 unsafe tier *name* is never an error — it is sanitised via `asc_safe_tier_name`
 instead (see the `n <name>` bullet above).
 
@@ -326,7 +331,7 @@ and filename). `src/asc/`'s coverage includes field-level parsing, continuation-
 handling, corpus-quirk tolerance (missing `g` keyword, fractional indices, multi-name
 tiers), negative-input error messages, a no-panic-on-garbage smoke test, `MeetInstruction`
 parsing against real note text, and round-trip equality (`parse_asc(&to_asc_string(parse_asc(x))) == parse_asc(x)`)
-against five real fixture files spanning different gear counts, symmetry orders,
+against seven real fixtures plus a hand-assembled wrapped-continuation case spanning different gear counts, symmetry orders,
 name-free designs, and negative-mast tiers. `src/gcs/`'s tests parse a real (trimmed)
 `.gcs` excerpt and a spec-shaped example (comments, declaration, optional attributes),
 check the side rule and the conversion to `.asc`, and round-trip the writer

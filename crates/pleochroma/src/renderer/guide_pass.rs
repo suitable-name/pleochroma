@@ -553,6 +553,8 @@ fn fill_rows_dynamic(job: GuideJob<'_>, soa: &PlanesSoA32, threads: usize, out: 
 /// Interior hits the path signature follows after the entry refraction.
 pub const SIGNATURE_BOUNCES: usize = 3;
 /// Set on the facet word of the interior hit the ray leaves the stone through.
+///
+/// Facet ids must stay below 0x7FFF: `0x7FFF | SIG_EXIT_BIT` would equal [`SIG_ESCAPE`].
 const SIG_EXIT_BIT: u32 = 0x8000;
 /// Facet word of a ray that leaves the stone without meeting another facet.
 const SIG_ESCAPE: u32 = 0xFFFF;
@@ -574,7 +576,7 @@ const fn fnv_mix(mut hash: u32, word: u32) -> u32 {
 
 /// Plain `x*x + y*y + z*z` dot product (no fused multiply-add).
 #[inline]
-#[allow(
+#[expect(
     clippy::suboptimal_flops,
     reason = "a fused multiply-add rounds once where wasm32 rounds twice, so x86 and wasm \
               would hash different signatures for the same pixel"
@@ -598,7 +600,7 @@ fn unit(v: Vec3) -> Vec3 {
 /// facet ends it with [`SIG_ESCAPE`]. The facet words are folded with FNV-1a, so two pixels
 /// share a signature exactly when their rays met the same facets in the same order. Plain
 /// `f32` operations only (see the module docs).
-#[allow(
+#[expect(
     clippy::suboptimal_flops,
     reason = "the Snell and reflection arithmetic must stay unfused: an FMA would change \
               the refracted direction in the last bit and so the facet hash on x86 vs wasm32"
@@ -639,6 +641,7 @@ fn path_signature(
             break;
         };
         origin = probe.origin + dir * hit.t;
+        debug_assert!(hit.facet_idx < 0x7FFF, "facet word is 15 bits");
         let facet = u32::try_from(hit.facet_idx & 0x7FFF).expect("masked to 15 bits");
         let cos_t = dot3(dir, hit.normal);
         let sin_sq = n_d * n_d * (1.0 - cos_t * cos_t);

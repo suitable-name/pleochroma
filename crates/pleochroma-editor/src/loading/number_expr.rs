@@ -224,11 +224,11 @@ mod tests {
         assert_eq!(selection.specific_gravity_override, Some(3.2));
         assert_eq!(
             parse_yield_form("6 / 0", 0, "", &current).unwrap_err(),
-            "Girdle diameter '6 / 0' cannot be calculated: it divides by zero."
+            "Girdle width '6 / 0' cannot be calculated: it divides by zero."
         );
         assert_eq!(
             parse_yield_form("x", 0, "", &current).unwrap_err(),
-            "Girdle diameter 'x' is not a number."
+            "Girdle width 'x' is not a number."
         );
 
         let options = design_material_options(&[]);

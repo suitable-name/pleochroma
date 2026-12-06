@@ -100,3 +100,14 @@ pub fn group_levels(mut vals: Vec<f64>) -> Vec<f64> {
     }
     levels
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_levels_merges_values_within_the_tolerance() {
+        let levels = group_levels(vec![1.0, 1.0 + LEVEL_TOL / 2.0, 0.5]);
+        assert_eq!(levels, [1.0 + LEVEL_TOL / 2.0, 0.5]);
+    }
+}

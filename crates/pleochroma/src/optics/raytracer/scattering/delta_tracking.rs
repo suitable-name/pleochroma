@@ -173,8 +173,8 @@ pub(crate) fn track_bragg(structure: &BraggStructure, segment: &TrackSegment<'_>
         let sigma: [f32; NUM_CHANNELS] =
             structure.sigma_x8_with_kappa(kappa, &domain, cos_theta, segment.lambdas);
         debug_assert!(
-            sigma.iter().all(|&s| s <= sigma_bar * (1.0 + 1e-3)),
-            "the majorant must bound every channel's sigma"
+            sigma.iter().all(|&s| s <= sigma_bar * (1.0 + 1e-5)),
+            "the majorant must bound every channel's sigma (see BraggStructure::majorant)"
         );
         let p_hero = (sigma[hero] / sigma_bar).clamp(0.0, 1.0);
         if draw(segment.rng_seed, segment.bounce, BRAGG_ACCEPT_STREAM, i) < p_hero {

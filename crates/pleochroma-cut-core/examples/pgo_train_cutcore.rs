@@ -8,8 +8,9 @@
 //!
 //! For each built-in template in [`templates::TEMPLATES`] (small designs, all pinned to
 //! `MeetConstraint::ScaleReference`, see that module's doc comment) and the CrackOtto-Step
-//! cost-probe `.asc` fixture (103 tiers, the one real, heavily meet-derived design this crate
-//! ships), the pipeline is: `Design::solve` -> `to_asc_schedule_from_solved` ->
+//! cost-probe `.asc` design (103 tiers, the one real, heavily meet-derived design, read from the
+//! design library, `pleochroma_vault::test_designs`; the repository's own Pentalume stands in
+//! when there is no library), the pipeline is: `Design::solve` -> `to_asc_schedule_from_solved` ->
 //! `pleochroma_formats::asc::to_asc_string` -> `native::catalogue_asc` ->
 //! `native::design_to_string` -> `native::design_from_str` -> `resolve_after_edit` for one
 //! `Edit::MoveTier` -> `optimize_design` with a tiny evaluation budget.
@@ -41,11 +42,12 @@ use pleochroma_cut_core::{
     native::{DesignExtras, design_from_str, design_to_string},
     optimize_design, resolve_after_edit, templates,
 };
+use pleochroma_vault::test_designs::{self, TestDesign};
 use std::time::Instant;
 
-/// The CrackOtto-Step cost-probe fixture, included directly (not copied) from the file the
-/// `optimize` cost probe measures.
-const CRACKOTTO_ASC: &str = include_str!("../tests/data/optimize_cost_probe_crackotto_step.asc");
+/// The owner's own Pentalume design, which the repository carries: the heavy training design
+/// when the design library (and with it CrackOtto-Step) is not at hand.
+const PENTALUME_ASC: &str = include_str!("../src/design/girdle_level/pentalume.asc");
 
 /// Picks one tier `train_one_design` can safely adopt away from
 /// `MeetConstraint::ScaleReference` so `optimize_design`'s free-tier coordinate-search
@@ -224,16 +226,24 @@ fn main() {
         .volumetric_yield
         .unwrap_or(0.0);
 
-    let crackotto_schedule =
-        pleochroma_formats::asc::parse_asc(CRACKOTTO_ASC).expect("CrackOtto-Step fixture parses");
-    let crackotto_design = Design::from_asc_schedule(
-        PreformSpec::cylinder(crackotto_schedule.gear_teeth_abs() as usize, 1.5, 1.0, 1.5),
-        &crackotto_schedule,
+    // The heavy design comes from the design library; release builds on a machine without it
+    // (GitHub's) train on the repository's own Pentalume instead, so the profile keeps real
+    // catalogue work.
+    let (heavy_name, heavy_asc) = test_designs::asc(TestDesign::CrackOttoStep).map_or_else(
+        || ("Pentalume", PENTALUME_ASC.to_owned()),
+        |text| ("CrackOtto-Step", text),
+    );
+    println!("pgo_train_cutcore: training on the {heavy_name} design");
+    let heavy_schedule =
+        pleochroma_formats::asc::parse_asc(&heavy_asc).expect("the training design parses");
+    let heavy_design = Design::from_asc_schedule(
+        PreformSpec::cylinder(heavy_schedule.gear_teeth_abs() as usize, 1.5, 1.0, 1.5),
+        &heavy_schedule,
     );
     train_one_design(
-        "CrackOtto-Step",
-        &crackotto_design,
-        Some(CRACKOTTO_ASC),
+        heavy_name,
+        &heavy_design,
+        Some(heavy_asc.as_str()),
         false,
         &mut checksum,
     );

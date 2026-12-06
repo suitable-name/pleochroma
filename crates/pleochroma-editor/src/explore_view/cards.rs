@@ -3,7 +3,8 @@
 //! [`result_view`] turns an [`ExploreResult`] into everything the Paths view and the gallery print:
 //! the weakness rows of screen A, the "Your design now" tile and the path cards of screen B, the
 //! short-result sentence, the what-was-tried item and the footer lines. Every type holds plain
-//! data (strings, numbers, flags, small enums), so the Slint model mirrors it field by field.
+//! data (strings, numbers, flags, small enums), so the Slint model mirrors it field by field. A card
+//! stands for one path, which holds one move or several steps; [`step_rows`] lists the steps.
 
 use super::{
     figures::{
@@ -13,9 +14,10 @@ use super::{
     text::{
         BASE_TILE_TITLE, EXPLORE_WITHOUT_MEET_POINTS_TEXT, NO_WEAKNESS_TEXT,
         SHOW_IN_LIVE_RENDER_TEXT, TriedRowView, default_region, family_title, gallery_summary,
-        held_back_families, held_back_sentence, lower_first, number_word, path_sentence,
-        path_title, rated_tilt_caption, result_notice, scored_on_text, tried_line, tried_rows,
-        weakness_is_reported_only, weakness_name, weakness_sentence, weakness_tooltip,
+        held_back_families, held_back_sentence, lower_first, move_phrase, number_word,
+        path_sentence, path_title, rated_tilt_caption, result_notice, scored_on_text, tried_line,
+        tried_rows, upper_first, weakness_is_reported_only, weakness_name, weakness_sentence,
+        weakness_tooltip,
     },
 };
 use crate::live_deltas::DeltaTone;
@@ -131,6 +133,8 @@ pub struct CardView {
     pub id: u32,
     /// The title: "Culet facets", or "Culet facets, then smaller table" for a path explored further.
     pub title: String,
+    /// The moves of this run in the path, at least 1; the card shows "N steps" above 1.
+    pub steps: u32,
     /// The "Addresses" line: "Addresses: viewer's reflection in the center".
     pub addresses: String,
     /// The one sentence of the path (5.5).
@@ -566,6 +570,7 @@ pub fn card_view(result: &ExploreResult, path: &Path) -> CardView {
     CardView {
         id: path.id.0,
         title: path_title(&path.chain, path.family),
+        steps: u32::try_from(path.steps.len().max(1)).unwrap_or(u32::MAX),
         addresses: format!("Addresses: {}", weakness_name(path.addresses, region)),
         sentence: path_sentence(path, region),
         status_line: status_line(path, &result.base),
@@ -576,6 +581,69 @@ pub fn card_view(result: &ExploreResult, path: &Path) -> CardView {
         rocked_axis: rocked.axis,
         rocked_tilt_deg: rocked.tilt_deg,
     }
+}
+
+/// One row of the detail page's Steps section: a step of a path and what it changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepRowView {
+    /// The step's number within the path, from 1.
+    pub number: u32,
+    /// The move as a phrase with a capital: "Smaller table".
+    pub phrase: String,
+    /// What this step changed: the figure the path addresses, then brilliance or the rated tilt
+    /// when that one got worse. Empty when a step has no figures.
+    pub chips: Vec<ChipView>,
+    /// Whether this is the path's own last step.
+    pub last: bool,
+}
+
+/// The chips of one step: the addressed figure and the first of brilliance and the rated tilt that
+/// got worse, each against the design before the step.
+fn step_chips(
+    kind: WeaknessKind,
+    region: Region,
+    before: &PathFigures,
+    after: &PathFigures,
+) -> Vec<ChipView> {
+    let mut specs: Vec<FigureSpec> = Vec::new();
+    specs.extend(target_figure(kind, region, before, after));
+    let worse = [
+        brilliance_spec(before, after),
+        rated_tilt_spec(before, after),
+    ]
+    .into_iter()
+    .find(|spec| spec.tone() == DeltaTone::Worse);
+    if let Some(spec) = worse
+        && !specs.iter().any(|shown| shown.label == spec.label)
+    {
+        specs.push(spec);
+    }
+    specs.iter().map(|spec| chip_from(spec, true)).collect()
+}
+
+/// The rows of the Steps section of `path`: one per step of this run, in order.
+///
+/// Each row's chips compare the step's figures with those of the step before (the first step with
+/// the base's), so a row shows what that step changed. A step without figures has no chips.
+#[must_use]
+pub fn step_rows(result: &ExploreResult, path: &Path) -> Vec<StepRowView> {
+    let region = weakness_region(&result.weaknesses, path.addresses);
+    let mut before = Some(&path.base_figures);
+    let mut rows = Vec::with_capacity(path.steps.len());
+    for (index, step) in path.steps.iter().enumerate() {
+        let after = step.figures.as_ref();
+        let chips = before.zip(after).map_or_else(Vec::new, |(was, now)| {
+            step_chips(path.addresses, region, was, now)
+        });
+        before = after;
+        rows.push(StepRowView {
+            number: u32::try_from(index + 1).unwrap_or(u32::MAX),
+            phrase: upper_first(&move_phrase(&step.params)),
+            chips,
+            last: index + 1 == path.steps.len(),
+        });
+    }
+    rows
 }
 
 /// The cards of every path of `result`, in the order shown.

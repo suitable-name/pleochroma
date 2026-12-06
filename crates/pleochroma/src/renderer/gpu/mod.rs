@@ -124,6 +124,10 @@ pub mod hybrid;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod merge_tests;
 
+// The adapter self-checks of the equivalence harness, run as unit tests.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod self_check_tests;
+
 // Identity pin on `hybrid::cpu_accumulate`; see the module's own doc comment for what it guards.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod pin_tests;

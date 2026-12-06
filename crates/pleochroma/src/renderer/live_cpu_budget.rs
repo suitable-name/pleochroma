@@ -63,6 +63,8 @@ mod tests {
     use super::*;
     #[test]
     fn partitions_fit_available_capacity() {
+        // One core: both stages get one thread and share the lease.
+        assert_eq!(partition_for(1), (1, 1));
         for cores in 2..=256 {
             let (trace, display) = partition_for(cores);
             assert!(trace > 0 && display > 0);
@@ -77,5 +79,15 @@ mod tests {
             assert_eq!(limit(8), 3);
         });
         assert_eq!(limit(8), 8);
+    }
+    #[test]
+    fn the_display_share_caps_a_live_stage_and_nested_limits_only_tighten() {
+        // Eight cores: 6 trace threads and 2 display threads.
+        assert_eq!(partition_for(8), (6, 2));
+        assert_eq!(with_limit(partition_for(8).1, || limit(usize::MAX)), 2);
+        assert_eq!(
+            with_limit(partition_for(8).0, || with_limit(16, || limit(64))),
+            6
+        );
     }
 }

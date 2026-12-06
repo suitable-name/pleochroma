@@ -28,7 +28,7 @@
 
 use glam::Vec3;
 mod axis;
-pub use axis::render_material_is_biaxial;
+pub use axis::{render_material_biaxial_text, render_material_is_biaxial};
 mod engine;
 use pleochroma::{
     geometry::{GpuFacetPlane, facet_finishes_with_frosted},

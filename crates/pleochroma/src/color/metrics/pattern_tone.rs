@@ -102,7 +102,8 @@ impl Tracer<'_, '_> {
         let prepared = self.prepared;
         let frame = self.frame;
         let ctx = ApertureSampleContext {
-            stone: prepared.stone(),
+            // The tone of a pleochroic stone needs each ray's path per principal axis.
+            stone: prepared.stone_with_principal(),
             nd: prepared.nd,
             n_f: prepared.n_f,
             n_c: prepared.n_c,
@@ -252,7 +253,11 @@ mod tests {
     use super::*;
     use crate::{
         geometry::{cuts::StandardGemCuts, tool::StoneGeometry},
-        optics::{materials::body_color::BODY_COLOR_PRESETS, raytracer::LightingPreset},
+        optics::{
+            absorption::{AbsorptionBand, AbsorptionTensor},
+            materials::body_color::BODY_COLOR_PRESETS,
+            raytracer::LightingPreset,
+        },
     };
 
     fn environment() -> EnvironmentSource<'static> {
@@ -296,6 +301,33 @@ mod tests {
         let first = lightness(&material, Some(1)).expect("not cancelled");
         assert_eq!(lightness(&material, Some(1)), Some(first));
         assert_eq!(lightness(&material, Some(8)), Some(first));
+    }
+
+    /// A tourmaline-like uniaxial stone (the ordinary ray absorbs orange, the extraordinary one
+    /// blue; no birefringence, so only the absorption depends on the axis): the principal paths
+    /// of the pattern's rays reach the tone, so the region lightness is finite and follows the
+    /// optic axis.
+    #[test]
+    fn a_pleochroic_stones_region_lightness_follows_the_optic_axis() {
+        let tourmaline = |c_axis: Vec3| {
+            let mut material = GemMaterial::sapphire();
+            material.birefringence_delta = 0.0;
+            material.absorption = AbsorptionTensor::uniaxial(
+                vec![AbsorptionBand::new(580.0, 60.0, 0.5)],
+                vec![AbsorptionBand::new(450.0, 50.0, 0.5)],
+            );
+            material.c_axis = c_axis;
+            material
+        };
+        let along = lightness(&tourmaline(Vec3::Y), None).expect("not cancelled");
+        let across = lightness(&tourmaline(Vec3::X), None).expect("not cancelled");
+        for value in along.iter().chain(&across) {
+            assert!(
+                value.is_finite() && (0.0..=100.5).contains(value),
+                "{along:?} {across:?}"
+            );
+        }
+        assert_ne!(along.map(f32::to_bits), across.map(f32::to_bits));
     }
 
     #[test]

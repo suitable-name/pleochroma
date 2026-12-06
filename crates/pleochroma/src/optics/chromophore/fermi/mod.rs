@@ -331,6 +331,12 @@ impl FermiData {
             if !positive(e.max_ppma) {
                 return Err(format!("{host}/fermi/{}: max_ppma must be > 0", e.element));
             }
+            if e.co_dopant && e.charges.iter().any(|c| *c < 0) && e.charges.iter().any(|c| *c > 0) {
+                return Err(format!(
+                    "{host}/fermi: co-dopant {} must be a pure donor or a pure acceptor",
+                    e.element
+                ));
+            }
             e.validate_limits(host)?;
         }
         Ok(())

@@ -1,5 +1,6 @@
 //! The export sheet: choose size, samples and color space, render the picture on a worker
-//! thread with progress and Cancel, then share it (and offer Save).
+//! thread with progress and Cancel, keep a copy on the device (Pictures/Pleochroma on
+//! Android), then share it (and offer Save).
 //!
 //! The options, the caps, the estimate and the file name come from the core
 //! (`render_view`); the picture itself from `render::export_job` and `ExportJob::run`.
@@ -449,8 +450,8 @@ fn percent_to_fraction(percent: u32) -> f32 {
     percent as f32 / 100.0
 }
 
-/// The job ended (on the UI thread): show the result, or why there is none, and offer the
-/// picture to other apps.
+/// The job ended (on the UI thread): show the result, or why there is none, keep a copy of
+/// the picture on the device and offer the picture to other apps.
 fn finished(window: &AppWindow, run: u64, name: String, result: Done, cancelled: bool) {
     if !current(run) {
         return;
@@ -502,9 +503,12 @@ fn finished(window: &AppWindow, run: u64, name: String, result: Done, cancelled:
         mime: mime::PNG.to_owned(),
         bytes,
     };
+    // The copy is written before the share sheet opens, so the picture stays on the device
+    // when the user backs out of sharing.
+    let kept = keep_copy(&shared, &file);
     model.set_export_result(
         format!(
-            "Picture ready: {} ({}).",
+            "Picture ready: {} ({}). {kept}",
             file.suggested_name,
             byte_size_text(file.bytes.len())
         )
@@ -514,6 +518,22 @@ fn finished(window: &AppWindow, run: u64, name: String, result: Done, cancelled:
     model.set_export_done(true);
     EXPORT.with(|export| export.borrow_mut().file = Some(file.clone()));
     share_file(window, &shared, file);
+}
+
+/// Keeps a copy of the finished picture on the device; returns the sentence that says where
+/// it went, or that there is none and Save keeps one.
+fn keep_copy(shared: &Shared, file: &OutgoingFile) -> String {
+    let platform = Arc::clone(shared.borrow().platform());
+    match platform.keep_picture_copy(file) {
+        Ok(place) => format!("A copy is in {place}."),
+        Err(error) => {
+            tracing::warn!(error = %error.message, "no copy of the exported picture was kept");
+            format!(
+                "No copy was kept on this device ({}); Save keeps one.",
+                error.message.trim_end_matches('.')
+            )
+        }
+    }
 }
 
 /// A server job was submitted (on the UI thread): say where to follow it, or why it was

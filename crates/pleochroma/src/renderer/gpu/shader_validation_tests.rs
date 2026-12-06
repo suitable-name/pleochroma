@@ -301,9 +301,8 @@ fn the_tool_probe_appended_to_the_megakernel_parses_and_validates() {
 
 /// The WGSL twin of the tool packing (`transport_physics/10_concave_tools.wgsl`) and its
 /// Rust producer (`geometry::tool::pack_planes_and_tools`) agree on the record layout. The
-/// carve's `CT_T_FLOOR` and the interval epsilons are pinned to the literals the CPU writes in
-/// `intersect_stone`. `T_FLOOR` is private there, so this compares the WGSL text against a
-/// literal: a change to the WGSL value fails here, a change to the Rust constant does not.
+/// carve's `CT_T_FLOOR` and the interval epsilons are pinned to the Rust constants (`T_FLOOR`,
+/// `TANGENT_EPS`, `PARALLEL_EPS`) bit for bit: a change to either side fails here.
 #[test]
 fn the_wgsl_tool_record_layout_and_constants_match_the_rust_producer() {
     let source = include_str!("../shaders/transport_physics/10_concave_tools.wgsl");
@@ -324,9 +323,54 @@ fn the_wgsl_tool_record_layout_and_constants_match_the_rust_producer() {
         constant("CT_RECORD_VECS"),
         format!("{}u", crate::geometry::tool::TOOL_RECORD_VECS)
     );
-    assert_eq!(constant("CT_T_FLOOR"), "1e-4");
-    assert_eq!(constant("CT_TANGENT_EPS"), "1e-7");
-    assert_eq!(constant("CT_PARALLEL_EPS"), "1e-7");
+    let bits = |name: &str| constant(name).parse::<f32>().unwrap().to_bits();
+    assert_eq!(
+        bits("CT_T_FLOOR"),
+        crate::optics::raytracer::intersect_stone::T_FLOOR.to_bits()
+    );
+    assert_eq!(
+        bits("CT_TANGENT_EPS"),
+        crate::geometry::tool::TANGENT_EPS.to_bits()
+    );
+    assert_eq!(
+        bits("CT_PARALLEL_EPS"),
+        crate::geometry::tool::PARALLEL_EPS.to_bits()
+    );
+}
+
+/// Every WGSL slab loop's `abs(denom) > <literal>` parallel guard equals the CPU's
+/// `SLAB_PARALLEL_EPS` bit for bit.
+#[test]
+fn the_wgsl_slab_parallel_guards_match_the_cpu_constant() {
+    let sources = [
+        (
+            "intersect_polyhedron.wgsl",
+            include_str!("../shaders/intersect_polyhedron.wgsl"),
+        ),
+        (
+            "05_intersect_and_edge_rounding.wgsl",
+            include_str!("../shaders/transport_bounce/05_intersect_and_edge_rounding.wgsl"),
+        ),
+        (
+            "08_nee_and_intersect.wgsl",
+            include_str!("../shaders/transport_functions/08_nee_and_intersect.wgsl"),
+        ),
+    ];
+    let needle = "abs(denom) > ";
+    for (name, source) in sources {
+        let mut found = 0_usize;
+        for (at, _) in source.match_indices(needle) {
+            let rest = &source[at + needle.len()..];
+            let literal = rest.split(')').next().unwrap_or_default().trim();
+            assert_eq!(
+                literal.parse::<f32>().unwrap().to_bits(),
+                crate::optics::raytracer::intersect::SLAB_PARALLEL_EPS.to_bits(),
+                "{name}: `abs(denom) > {literal}` differs from SLAB_PARALLEL_EPS"
+            );
+            found += 1;
+        }
+        assert!(found >= 1, "{name} has no `abs(denom) > ` slab guard");
+    }
 }
 
 /// The echo units `build.rs` assembles from the echo shaders and the production struct
@@ -446,6 +490,264 @@ fn the_generated_transport_shaders_hold_the_zoning_units() {
             "{name}"
         );
     }
+}
+
+/// Whether the entry point `name` of `source` calls `ew_fill_planes_shared(local_index);` before
+/// any other statement (the sorted kernels may first call `sw_reach();`, which only touches
+/// bindings and returns).
+fn fills_planes_shared_first(source: &str, name: &str) -> bool {
+    let Some(start) = source.find(&format!("fn {name}(")) else {
+        return false;
+    };
+    let after_name = &source[start..];
+    let Some(open) = after_name.find(") {") else {
+        return false;
+    };
+    for line in after_name[open + 3..].lines() {
+        let statement = line.trim();
+        if statement.is_empty() || statement.starts_with("//") || statement == "sw_reach();" {
+            continue;
+        }
+        return statement == "ew_fill_planes_shared(local_index);";
+    }
+    false
+}
+
+/// Entry points that name `planes_shared` statically but never read it at run time:
+/// `ew_split_resolve` reaches the plane loop only through the exit-split re-entry probe, which
+/// passes `via_shared = false` and reads the `planes` binding (the Adreno 740 driver does not link
+/// the kernel with a shared copy), so it keeps no shared fill.
+const PLANES_SHARED_EXEMPT: [&str; 1] = ["ew_split_resolve"];
+
+/// A kernel that reads `planes_shared` (directly or through `plane_at`) without first filling it
+/// reads an unfilled workgroup cache: every such entry point of the event wavefront and the
+/// sorted wavefront calls `ew_fill_planes_shared(local_index);` before anything else, except the
+/// ones in [`PLANES_SHARED_EXEMPT`]. A failure here is a real bug in the kernel, not in the test.
+#[test]
+fn every_kernel_reading_planes_shared_fills_it_first() {
+    let mut units: Vec<(&str, &str)> = SHADERS
+        .iter()
+        .filter(|(name, _)| name.starts_with("ew_"))
+        .copied()
+        .collect();
+    units.push((
+        "sorted_wavefront.generated.wgsl",
+        include_str!(concat!(env!("OUT_DIR"), "/sorted_wavefront.generated.wgsl")),
+    ));
+    let mut checked = 0usize;
+    let mut failures = Vec::new();
+    for (name, source) in units {
+        let module = wgsl::parse_str(source)
+            .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
+        let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .unwrap_or_else(|e| panic!("{name}: {}", e.emit_to_string(source)));
+        let Some((handle, _)) = module
+            .global_variables
+            .iter()
+            .find(|(_, global)| global.name.as_deref() == Some("planes_shared"))
+        else {
+            continue;
+        };
+        for (index, entry) in module.entry_points.iter().enumerate() {
+            if info.get_entry_point(index)[handle].is_empty()
+                || PLANES_SHARED_EXEMPT.contains(&entry.name.as_str())
+            {
+                continue;
+            }
+            checked += 1;
+            if !fills_planes_shared_first(source, &entry.name) {
+                failures.push(format!("{name}: `{}`", entry.name));
+            }
+        }
+    }
+    assert_eq!(
+        failures,
+        [] as [String; 0],
+        "kernels reading `planes_shared` before `ew_fill_planes_shared(local_index);`"
+    );
+    // The sorted wavefront alone has seven such entry points.
+    assert!(checked >= 7, "only {checked} kernels read `planes_shared`");
+}
+
+const SOLVE4_BEGIN: &str = "// BEGIN GENERATED solve4 (tools/unroll_solve4.py)";
+const SOLVE4_END: &str = "// END GENERATED solve4";
+
+/// Port of `pivot_and_swap` of `tools/unroll_solve4.py`: pivot search plus one conditional swap.
+/// The last column has no row below it, so it gets only a comment (no search, no swap).
+fn solve4_pivot_and_swap(col: usize, rhs: &[&str]) -> Vec<String> {
+    if col == 3 {
+        return vec![format!(
+            "    // column {col}: the last column has no row below left to search"
+        )];
+    }
+    let mut out = vec![
+        format!("    // column {col}: pivot search"),
+        format!("    var piv{col}: u32 = {col}u;"),
+        format!("    var piv_mag{col}: f32 = cplx_norm_sqr(a[{col}][{col}]);"),
+    ];
+    for row in col + 1..4 {
+        out.push(format!(
+            "    let mag{col}_{row} = cplx_norm_sqr(a[{row}][{col}]);"
+        ));
+        out.push(format!("    if (mag{col}_{row} > piv_mag{col}) {{"));
+        out.push(format!("        piv{col} = {row}u;"));
+        out.push(format!("        piv_mag{col} = mag{col}_{row};"));
+        out.push("    }".to_string());
+    }
+    for row in col + 1..4 {
+        out.push(format!("    if (piv{col} == {row}u) {{"));
+        for j in 0..4 {
+            out.push(format!("        let t{col}_{row}_{j} = a[{col}][{j}];"));
+            out.push(format!("        a[{col}][{j}] = a[{row}][{j}];"));
+            out.push(format!("        a[{row}][{j}] = t{col}_{row}_{j};"));
+        }
+        for name in rhs {
+            out.push(format!("        let tb{col}_{row}_{name} = {name}[{col}];"));
+            out.push(format!("        {name}[{col}] = {name}[{row}];"));
+            out.push(format!("        {name}[{row}] = tb{col}_{row}_{name};"));
+        }
+        out.push("    }".to_string());
+    }
+    out
+}
+
+/// Port of `normalise_and_eliminate`: divide row `col` by the pivot, eliminate the column.
+fn solve4_normalise_and_eliminate(col: usize, rhs: &[&str]) -> Vec<String> {
+    let mut out = vec![
+        format!("    let pivot{col} = a[{col}][{col}];"),
+        format!("    let inv{col} = cplx_div(cplx_re(1.0), pivot{col});"),
+    ];
+    for j in col..4 {
+        out.push(format!(
+            "    a[{col}][{j}] = cplx_mul(a[{col}][{j}], inv{col});"
+        ));
+    }
+    for name in rhs {
+        out.push(format!(
+            "    {name}[{col}] = cplx_mul({name}[{col}], inv{col});"
+        ));
+    }
+    for row in (0..4).filter(|&row| row != col) {
+        out.push(format!("    let factor{col}_{row} = a[{row}][{col}];"));
+        out.push(format!(
+            "    if (cplx_norm_sqr(factor{col}_{row}) != 0.0) {{"
+        ));
+        for j in col..4 {
+            out.push(format!(
+                "        a[{row}][{j}] = cplx_sub(a[{row}][{j}], cplx_mul(factor{col}_{row}, a[{col}][{j}]));"
+            ));
+        }
+        for name in rhs {
+            out.push(format!(
+                "        {name}[{row}] = cplx_sub({name}[{row}], cplx_mul(factor{col}_{row}, {name}[{col}]));"
+            ));
+        }
+        out.push("    }".to_string());
+    }
+    out
+}
+
+/// Port of `body`: the four columns, each pivoting then eliminating.
+fn solve4_body(rhs: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for col in 0..4 {
+        out.extend(solve4_pivot_and_swap(col, rhs));
+        out.extend(solve4_normalise_and_eliminate(col, rhs));
+    }
+    out
+}
+
+/// Port of `generate`: the text between the markers, markers included, with a final newline.
+fn solve4_generated() -> String {
+    let mut lines: Vec<String> = [
+        SOLVE4_BEGIN,
+        "// Constant-index unrolled Gauss-Jordan: same arithmetic, same order, same pivoting as",
+        "// the rolled form (strict `>`, ascending rows, whole-row conditional swap, `!= 0.0`",
+        "// factor skip). DO NOT EDIT BY HAND: regenerate with",
+        "//     python crates/pleochroma/tools/unroll_solve4.py",
+        "// (`--check` verifies this region is current.)",
+        "",
+        "// optics::raytracer::uniaxial_fresnel::solve4 -- Gauss-Jordan, single RHS.",
+        "fn solve4_single(a_in: array<array<Cplx, 4>, 4>, b_in: array<Cplx, 4>) -> array<Cplx, 4> {",
+        "    var a = a_in;",
+        "    var b = b_in;",
+    ]
+    .iter()
+    .copied()
+    .map(String::from)
+    .collect();
+    lines.extend(solve4_body(&["b"]));
+    lines.extend(
+        [
+            "    return b;",
+            "}",
+            "",
+            "// optics::raytracer::uniaxial_fresnel::solve4_two_rhs",
+            "struct Solve4TwoRhsResult {",
+            "    b1: array<Cplx, 4>,",
+            "    b2: array<Cplx, 4>,",
+            "}",
+            "",
+            "fn solve4_two_rhs(a_in: array<array<Cplx, 4>, 4>, b1_in: array<Cplx, 4>, b2_in: array<Cplx, 4>) -> Solve4TwoRhsResult {",
+            "    var a = a_in;",
+            "    var b1 = b1_in;",
+            "    var b2 = b2_in;",
+        ]
+        .iter()
+        .copied()
+        .map(String::from),
+    );
+    lines.extend(solve4_body(&["b1", "b2"]));
+    lines.extend(
+        [
+            "    var result = Solve4TwoRhsResult();",
+            "    result.b1 = b1;",
+            "    result.b2 = b2;",
+            "    return result;",
+            "}",
+            SOLVE4_END,
+        ]
+        .iter()
+        .copied()
+        .map(String::from),
+    );
+    lines.join("\n") + "\n"
+}
+
+/// The generated `solve4` region of `06_uniaxial_fullwave_complex.wgsl` equals what
+/// `tools/unroll_solve4.py` generates (the script's `--check`, without needing Python).
+#[test]
+fn the_generated_solve4_region_matches_the_unroll_script() {
+    let source = include_str!("../shaders/transport_physics/06_uniaxial_fullwave_complex.wgsl")
+        .replace("\r\n", "\n");
+    let begin = source
+        .find(SOLVE4_BEGIN)
+        .expect("the WGSL file has the BEGIN GENERATED solve4 marker");
+    let end_marker = source
+        .find(SOLVE4_END)
+        .expect("the WGSL file has the END GENERATED solve4 marker")
+        + SOLVE4_END.len();
+    let end = if source[end_marker..].starts_with('\n') {
+        end_marker + 1
+    } else {
+        end_marker
+    };
+    let shipped = &source[begin..end];
+    let expected = solve4_generated();
+    let first_difference = shipped
+        .lines()
+        .zip(expected.lines())
+        .position(|(a, b)| a != b)
+        .map_or_else(
+            || "the line counts differ".to_string(),
+            |line| format!("the first difference is at region line {}", line + 1),
+        );
+    assert!(
+        shipped == expected,
+        "the generated solve4 region is stale ({first_difference}): run \
+         `python crates/pleochroma/tools/unroll_solve4.py` and commit the rewritten WGSL file"
+    );
 }
 
 // The cross-copy pins, the constant pins and the event wavefront checks (kernel binding tables,

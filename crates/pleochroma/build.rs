@@ -50,25 +50,16 @@ use std::{
 mod bisect;
 #[path = "build/echo.rs"]
 mod echo;
+// The FNV-1a hash and the CRLF normalizer; `lib.rs` includes the same file under `cfg(test)`.
+#[path = "build/source_hash.rs"]
+mod source_hash;
 #[path = "build/zoning.rs"]
 mod zoning;
 
 use bisect::{BISECT_PATCHES, bisect, bisect_keys, bisect_report};
 use echo::generate_echo_shaders;
+use source_hash::{FNV_OFFSET_BASIS, fnv1a_update, normalize_crlf};
 use zoning::zoned_bounce_shared;
-
-/// The 64-bit FNV-1a offset basis and prime. See
-/// <https://en.wikipedia.org/wiki/Fowler%E2%80%93Noll%E2%80%93Vo_hash_function>.
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-
-fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
-}
 
 /// Recursively collects every file under `dir`, returned as paths relative to `root`.
 /// An unreadable directory or entry fails the build: a file that drops out of the list
@@ -456,19 +447,7 @@ fn main() {
             .unwrap_or_else(|e| panic!("cannot read {} for the source hash: {e}", abs.display()));
         // Normalize CRLF -> LF before hashing so a Windows checkout and a Linux
         // checkout of byte-identical source hash identically.
-        let normalized: Vec<u8> = {
-            let mut out = Vec::with_capacity(contents.len());
-            let mut i = 0;
-            while i < contents.len() {
-                if contents[i] == b'\r' && contents.get(i + 1) == Some(&b'\n') {
-                    // Drop the \r; the loop picks up the \n on the next iteration.
-                } else {
-                    out.push(contents[i]);
-                }
-                i += 1;
-            }
-            out
-        };
+        let normalized = normalize_crlf(&contents);
 
         let rel_str = normalize_path(rel);
         hash = fnv1a_update(hash, rel_str.as_bytes());

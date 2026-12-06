@@ -82,12 +82,24 @@ it.
 
 ## Protocol version and message set
 
-`messages::PROTOCOL_VERSION: u16 = 46` (see its doc comment for the history). Three protocols share one authenticated
+`messages::PROTOCOL_VERSION: u16 = 47` (see its doc comment for the history). Three protocols share one authenticated
 connection: **render** (offload sample tracing), **tilt curves** (offload one design's
 full tilt-performance sweep), and **library** (read a design catalogue). A peer may
 serve any subset, and — for a viewer — consume all three. A fourth, the **admin**
 protocol (`admin::protocol`: `AdminRequest` and `AdminPush`), runs on a connection whose
 `HELLO` role is `Monitor` (read-only) or `Admin`.
+
+**Batched previews and credits.** A `BatchRenderRequest` (`messages::batch`) asks for up to
+`MAX_BATCH_ITEMS` finished pictures at once; the worker answers each with its own
+`BatchItemDone` the moment it finishes and ends the request with `BatchDone`. How many a worker
+accepts is its `Welcome::batch_credits`: up to that many outstanding items across all of the
+connection's batches, whatever the batch count (a request beyond that is refused with
+`VALIDATION_FAILED`, and each answered item returns a credit; the unanswered items of a
+cancelled batch return theirs at its `BatchDone`, which is always the last message of a request).
+A server that grants `0` credits takes no batches. A client reads the credits from the
+`Welcome`; the first request on a new connection is claimed before the connection exists, so it
+is trimmed to the credits once they are known. `messages::admits_items` is the rule as one pure
+function.
 
 **Beam tiles.** `BEAM_TILE_REQUEST` and `BEAM_TILES` are part of every `render` build so
 that indices and decoding agree between builds; only builds with the apps' retired `beam`

@@ -112,7 +112,9 @@ impl BinnedAbsorption {
         path_scale: f32,
         environment: EnvironmentSource<'_>,
     ) -> Self {
-        if path_scale <= 0.0 || modes.iter().all(|bands| bands.is_empty()) {
+        // A NaN scale is no absorption (it would otherwise turn every bin NaN and the stone black);
+        // an infinite one stays opaque, so `is_finite` is not the test.
+        if path_scale.is_nan() || path_scale <= 0.0 || modes.iter().all(|bands| bands.is_empty()) {
             return Self::NONE;
         }
         let mut out = Self::NONE;

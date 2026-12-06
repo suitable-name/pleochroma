@@ -61,13 +61,13 @@ pub fn wrapped_cauchy_density(cos_phi: f32, rho: f32) -> f32 {
 
 /// The unit vector `u` the azimuth is measured from: the component of `w_i` perpendicular to
 /// `t`, or an arbitrary perpendicular when `w_i` is (nearly) along `t`.
-fn azimuth_origin(w_i: Vec3, t: Vec3) -> (Vec3, bool) {
+fn azimuth_origin(w_i: Vec3, t: Vec3) -> Vec3 {
     let perp = w_i - t * w_i.dot(t);
     let len = perp.length();
     if len < 1e-6 {
-        (perpendicular_basis(t).0, false)
+        perpendicular_basis(t).0
     } else {
-        (perp / len, true)
+        perp / len
     }
 }
 
@@ -95,7 +95,7 @@ pub fn needle_sample(w_i: Vec3, t: Vec3, beta: f32, rho: f32, u1: f32, u2: f32) 
     let rho = rho.clamp(0.0, MAX_RHO);
     let a = (1.0 - rho) / (1.0 + rho);
     let phi = 2.0 * (a * (PI * (u2.clamp(1e-6, 1.0 - 1e-6) - 0.5)).tan()).atan();
-    let (u, _) = azimuth_origin(w_i, t);
+    let u = azimuth_origin(w_i, t);
     let v = t.cross(u);
     let (sin_phi, cos_phi) = phi.sin_cos();
     let radial = (1.0 - s * s).max(0.0).sqrt();
@@ -111,13 +111,15 @@ pub fn needle_pdf(w_i: Vec3, t: Vec3, beta: f32, rho: f32, w_o: Vec3) -> f32 {
     let xi = w_i.dot(t).clamp(-1.0, 1.0);
     let s = w_o.dot(t).clamp(-1.0, 1.0);
     let azimuth = {
-        let (u, defined) = azimuth_origin(w_i, t);
+        // At `w_i` along `t` the sampler measures the azimuth from an arbitrary perpendicular,
+        // so the density is the wrapped Cauchy about that same `u`, not uniform.
+        let u = azimuth_origin(w_i, t);
         let perp = w_o - t * w_o.dot(t);
         let len = perp.length();
-        if defined && len >= 1e-6 {
+        if len >= 1e-6 {
             wrapped_cauchy_density(perp.dot(u) / len, rho)
         } else {
-            // The azimuth is undefined at the poles of the cone: uniform there.
+            // The azimuth is undefined at `w_o` along `t` (the poles of the cone): uniform there.
             0.5 / PI
         }
     };

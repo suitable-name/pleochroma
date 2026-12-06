@@ -231,7 +231,7 @@ pub const EVENTS: &[&str] = &[
     tutorials::viewing_events::LIGHTING_PRESET_CHOSEN,
     tutorials::viewing_events::DESIGN_LIGHTING_SAVED,
     tutorials::viewing_events::DESIGN_LIGHTING_FORGOTTEN,
-    // The Stone tab's effects: inclusion haze, frosted girdle, edge rounding and stone width.
+    // The Stone tab's effects: inclusion haze, frosted girdle, edge rounding and girdle width.
     tutorials::viewing_events::STONE_HAZE_CHANGED,
     tutorials::viewing_events::STONE_GIRDLE_FROSTED_CHANGED,
     tutorials::viewing_events::STONE_EDGE_ROUNDING_CHANGED,

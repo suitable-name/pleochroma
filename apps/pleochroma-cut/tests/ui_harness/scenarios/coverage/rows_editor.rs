@@ -102,6 +102,7 @@ const EDITOR_MAIN_SHARED: &[Row] = rows!(MainWindow, Main, Editor, false;
     // compare a path). The four callbacks that start a run are on the allow list, and the ones that
     // change what later rows see (the gallery, the window, the Live Render switch) are fresh rows.
     PathsModel.invoke_apply(Default::default());
+    PathsModel.invoke_apply_step(Default::default(), Default::default());
     PathsModel.invoke_back_to_optimize();
     PathsModel.invoke_breadcrumb_start();
     PathsModel.invoke_close_detail();

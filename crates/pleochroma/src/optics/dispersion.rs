@@ -311,6 +311,10 @@ impl DispersionModel {
     /// [`Self::evaluate`] quietly floors a bad curve at 1, which would render a flat clear
     /// block with no hint why; this is where such a curve is refused instead.
     ///
+    /// This is the check for curves read from stored files and library rows, so a file that
+    /// opened before keeps opening. A curve typed or saved now also goes through
+    /// [`Self::validate_for_saving`], which covers the ultraviolet tail as well.
+    ///
     /// # Errors
     ///
     /// The first problem found, as a [`DispersionError`].
@@ -327,6 +331,48 @@ impl DispersionModel {
             if !physical {
                 return Err(DispersionError::IndexOutOfRange { lambda_nm, n });
             }
+        }
+        Ok(())
+    }
+
+    /// Checks a curve that is being typed or saved: [`Self::validate`] plus the index from
+    /// the model's evaluation floor ([`Self::min_valid_nm`]) up to 380 nm.
+    ///
+    /// Fluorescence paths evaluate below 380 nm, so a new curve whose `n^2` turns negative
+    /// there is refused. Stored curves are read with [`Self::validate`] alone, so an older
+    /// file with such a tail still opens.
+    ///
+    /// # Errors
+    ///
+    /// The first problem found, as a [`DispersionError`].
+    pub fn validate_for_saving(&self) -> Result<(), DispersionError> {
+        self.validate()?;
+        self.validate_ultraviolet_tail()
+    }
+
+    /// Checks a Sellmeier curve from its evaluation floor up to 380 nm (excluded).
+    ///
+    /// [`Self::evaluate`] reaches down to [`Self::min_valid_nm`] on fluorescence paths, so a
+    /// curve whose `n^2` turns negative there must be refused too. Cauchy clamps at 380 nm and
+    /// has no tail to check.
+    fn validate_ultraviolet_tail(&self) -> Result<(), DispersionError> {
+        if matches!(self, Self::Cauchy { .. }) {
+            return Ok(());
+        }
+        let floor_nm = self.min_valid_nm();
+        let mut lambda_nm = floor_nm;
+        let mut step = 0.0_f32;
+        // The walk ends at the visible band; a NaN floor (never below it) checks nothing.
+        loop {
+            if lambda_nm >= VISIBLE_MIN_NM || lambda_nm.is_nan() {
+                break;
+            }
+            let n = self.raw_index(lambda_nm);
+            if !(n.is_finite() && n > 1.0) {
+                return Err(DispersionError::IndexOutOfRange { lambda_nm, n });
+            }
+            step += 1.0;
+            lambda_nm = step.mul_add(BAND_STEP_NM, floor_nm);
         }
         Ok(())
     }
@@ -446,14 +492,14 @@ mod tests {
     fn every_builtin_curve_validates() {
         for material in GemMaterial::all_materials() {
             assert_eq!(
-                material.dispersion.validate(),
+                material.dispersion.validate_for_saving(),
                 Ok(()),
                 "{} (ordinary)",
                 material.name
             );
             if let Some(extraordinary) = material.uniaxial_extraordinary_dispersion {
                 assert_eq!(
-                    extraordinary.validate(),
+                    extraordinary.validate_for_saving(),
                     Ok(()),
                     "{} (extraordinary)",
                     material.name
@@ -603,6 +649,24 @@ mod tests {
             Err(DispersionError::IndexOutOfRange { lambda_nm, n }) => {
                 assert_eq!(lambda_nm, 380.0);
                 assert!(n.is_finite() && n < 1.0, "{n}");
+            }
+            other => panic!("expected an index error, got {other:?}"),
+        }
+    }
+
+    /// A curve that is fine from 380 nm up but has a negative `n^2` at its evaluation floor is
+    /// refused for saving (fluorescence paths evaluate that far down), while a stored copy of
+    /// it still opens.
+    #[test]
+    fn an_index_that_fails_below_380nm_is_refused() {
+        let model = DispersionModel::Sellmeier3 {
+            b: [1.0, -0.3, 0.0],
+            c: [0.01, 0.085, 0.0],
+        };
+        assert_eq!(model.validate(), Ok(()));
+        match model.validate_for_saving() {
+            Err(DispersionError::IndexOutOfRange { lambda_nm, .. }) => {
+                assert!((306.0..310.0).contains(&lambda_nm), "{lambda_nm}");
             }
             other => panic!("expected an index error, got {other:?}"),
         }

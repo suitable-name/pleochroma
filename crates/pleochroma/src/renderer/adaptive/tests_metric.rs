@@ -210,6 +210,33 @@ fn the_relative_metric_floors_the_lightness_so_black_does_not_divide_by_zero() {
 }
 
 #[test]
+fn a_real_dark_noisy_tile_is_divided_by_the_floor_not_by_its_lightness() {
+    // 256 pixels of 32 noisy samples about 5e-4 each: a measured tile far below `L_FLOOR`.
+    let (pixels, samples) = (256_u32, 32_u32);
+    let mut sum = vec![Vec3::ZERO; pixels as usize];
+    let mut half = vec![Vec3::ZERO; pixels as usize];
+    for pixel in 0..pixels {
+        for sample in 0..samples {
+            let value = Vec3::splat(unit(pixel, sample) * 1e-3);
+            sum[pixel as usize] += value;
+            if !sample.is_multiple_of(2) {
+                half[pixel as usize] += value;
+            }
+        }
+    }
+    let measure = tile_measure(&sum, &half, 16, (0, 0, 16, 16), samples, samples / 2, 1.0);
+    assert!(
+        measure.mean_lightness < L_FLOOR,
+        "mean L* {} is not below the floor",
+        measure.mean_lightness
+    );
+    assert_eq!(
+        tile_noise(&measure, NoiseMetric::RelativeLstar).to_bits(),
+        (measure.max_pixel_error / L_FLOOR).to_bits()
+    );
+}
+
+#[test]
 fn the_absolute_metric_is_the_worst_pixel_error() {
     let measure = TileMeasure {
         max_pixel_error: 1.25,

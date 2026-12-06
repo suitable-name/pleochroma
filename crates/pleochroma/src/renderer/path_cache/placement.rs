@@ -63,6 +63,9 @@ pub enum OffReason {
 
 /// Cost of one exit record in phase B, in path-tracer samples, fitted together with
 /// [`COMPLETION_COST`] to measured cached-pass times.
+///
+/// Fit data not recorded (neither the machine, the date nor the measured times): refit by the
+/// owner before relying on the placement decision near the break-even point.
 pub const PHASE_B_RECORD_COST: f64 = 0.006;
 
 /// Cost of one fired completion, in path-tracer samples.

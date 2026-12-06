@@ -101,7 +101,11 @@ fn index_f64(tag: &RawTag, key: &'static str) -> Result<Option<f64>, GcsParseErr
         .transpose()
 }
 
-fn index_u32(tag: &RawTag, key: &'static str) -> Result<Option<u32>, GcsParseError> {
+fn index_u32(
+    tag: &RawTag,
+    key: &'static str,
+    warnings: &mut Vec<String>,
+) -> Result<Option<u32>, GcsParseError> {
     // Parsed via f64 so a stray "4.0" works; bounded at `u32::MAX` because `as u32`
     // on a finite `f64` saturates rather than failing.
     let Some(raw) = tag.attr(key) else {
@@ -118,6 +122,13 @@ fn index_u32(tag: &RawTag, key: &'static str) -> Result<Option<u32>, GcsParseErr
             reason = "the guard above keeps value finite and within 0..=u32::MAX"
         )]
         let index = value.round() as u32;
+        // Read as the nearest whole number, never rejected: existing files keep opening.
+        if (value - value.round()).abs() > 1e-9 {
+            warnings.push(format!(
+                "line {}: <index> {key}=\"{raw}\" is not a whole number; read as {index}",
+                tag.line
+            ));
+        }
         Ok(Some(index))
     } else {
         Err(GcsParseError::IndexAttributeNotNumeric {
@@ -130,11 +141,11 @@ fn index_u32(tag: &RawTag, key: &'static str) -> Result<Option<u32>, GcsParseErr
 fn parse_index(tag: &RawTag, warnings: &mut Vec<String>) -> Result<GcsIndex, GcsParseError> {
     warn_unknown_attrs(tag, INDEX_ATTRS, warnings);
     Ok(GcsIndex {
-        gear: index_u32(tag, "gear")?
+        gear: index_u32(tag, "gear", warnings)?
             .ok_or(GcsParseError::IndexAttributeMissing { attr: "gear" })?,
         base: index_f64(tag, "base")?.unwrap_or(0.0),
-        symmetry: index_u32(tag, "symmetry")?.unwrap_or(1),
-        mirror: index_u32(tag, "mirror")?.unwrap_or(0),
+        symmetry: index_u32(tag, "symmetry", warnings)?.unwrap_or(1),
+        mirror: index_u32(tag, "mirror", warnings)?.unwrap_or(0),
     })
 }
 
@@ -261,9 +272,10 @@ fn parse_facet(
     let mut vertices = Vec::new();
     if !open.self_closing {
         loop {
-            let tag = tags
-                .get(*pos)
-                .ok_or(GcsParseError::UnterminatedElement { name: "facet" })?;
+            let tag = tags.get(*pos).ok_or(GcsParseError::UnterminatedElement {
+                name: "facet",
+                line: open.line,
+            })?;
             *pos += 1;
             if tag.name == "facet" && tag.closing {
                 break;
@@ -271,7 +283,10 @@ fn parse_facet(
             // Another facet or tier opening, or a parent closing, means this facet was
             // never closed: reading on would fold the next elements into its outline.
             if breaks_out_of(tag, &["facet", "tier"], &["tier", "GemCutStudio"]) {
-                return Err(GcsParseError::UnterminatedElement { name: "facet" });
+                return Err(GcsParseError::UnterminatedElement {
+                    name: "facet",
+                    line: open.line,
+                });
             }
             if tag.name == "vertex" && !tag.closing {
                 warn_unknown_attrs(tag, VERTEX_ATTRS, warnings);
@@ -356,15 +371,19 @@ fn parse_tier(
     let mut facets = Vec::new();
     if !open.self_closing {
         loop {
-            let tag = tags
-                .get(*pos)
-                .ok_or(GcsParseError::UnterminatedElement { name: "tier" })?;
+            let tag = tags.get(*pos).ok_or(GcsParseError::UnterminatedElement {
+                name: "tier",
+                line: open.line,
+            })?;
             if tag.name == "tier" && tag.closing {
                 *pos += 1;
                 break;
             }
             if breaks_out_of(tag, &["tier"], &["GemCutStudio"]) {
-                return Err(GcsParseError::UnterminatedElement { name: "tier" });
+                return Err(GcsParseError::UnterminatedElement {
+                    name: "tier",
+                    line: open.line,
+                });
             }
             if tag.name == "facet" && !tag.closing {
                 facets.push(parse_facet(tags, pos, tier_index, angle_deg, warnings)?);
@@ -415,18 +434,30 @@ fn parse_render(
     if open.self_closing {
         return Ok(render);
     }
+    let mut seen_color = false;
     loop {
-        let tag = tags
-            .get(*pos)
-            .ok_or(GcsParseError::UnterminatedElement { name: "render" })?;
+        let tag = tags.get(*pos).ok_or(GcsParseError::UnterminatedElement {
+            name: "render",
+            line: open.line,
+        })?;
         *pos += 1;
         if tag.name == "render" && tag.closing {
             return Ok(render);
         }
         if breaks_out_of(tag, &["render"], &["GemCutStudio"]) {
-            return Err(GcsParseError::UnterminatedElement { name: "render" });
+            return Err(GcsParseError::UnterminatedElement {
+                name: "render",
+                line: open.line,
+            });
         }
         if tag.name == "color" && !tag.closing {
+            if seen_color {
+                warnings.push(format!(
+                    "line {}: duplicate <color> overrides the earlier one",
+                    tag.line
+                ));
+            }
+            seen_color = true;
             warn_unknown_attrs(tag, COLOR_ATTRS, warnings);
             render.color = GcsColor {
                 r: color_f64(tag, "r")?,
@@ -436,6 +467,16 @@ fn parse_render(
         } else if tag.name != "color" {
             warn_unknown_element(tag, warnings);
         }
+    }
+}
+
+/// Warns that `tag` is a second element of its kind, when `already_seen`; the last one wins.
+fn warn_duplicate(already_seen: bool, tag: &RawTag, warnings: &mut Vec<String>) {
+    if already_seen {
+        warnings.push(format!(
+            "line {}: duplicate <{}> overrides the earlier one",
+            tag.line, tag.name
+        ));
     }
 }
 
@@ -501,6 +542,10 @@ pub fn parse_gcs_bytes(bytes: &[u8]) -> Result<GcsDesign, GcsParseError> {
 ///
 /// An unknown element is warned about and its tag skipped; the known elements inside it are read
 /// in its place, wherever it stands.
+///
+/// A second `<index>`, `<render>`, `<info>` or `<color>` replaces the first (the last wins) with
+/// a warning, tags after `</GemCutStudio>` are not read (one warning), and a fractional `<index>`
+/// integer is rounded to the nearest whole number (a warning).
 pub fn parse_gcs(content: &str) -> Result<GcsDesign, GcsParseError> {
     if content.trim().is_empty() {
         return Err(GcsParseError::EmptyInput);
@@ -531,6 +576,7 @@ pub fn parse_gcs(content: &str) -> Result<GcsDesign, GcsParseError> {
         match (tag.name.as_str(), tag.closing) {
             (_, true) => pos += 1,
             ("index", false) => {
+                warn_duplicate(index.is_some(), tag, &mut warnings);
                 index = Some(parse_index(tag, &mut warnings)?);
                 pos += 1;
             }
@@ -538,8 +584,12 @@ pub fn parse_gcs(content: &str) -> Result<GcsDesign, GcsParseError> {
                 let tier_index = tiers.len();
                 tiers.push(parse_tier(&tags, &mut pos, tier_index, &mut warnings)?);
             }
-            ("render", false) => render = Some(parse_render(&tags, &mut pos, &mut warnings)?),
+            ("render", false) => {
+                warn_duplicate(render.is_some(), tag, &mut warnings);
+                render = Some(parse_render(&tags, &mut pos, &mut warnings)?);
+            }
             ("info", false) => {
+                warn_duplicate(info.is_some(), tag, &mut warnings);
                 info = Some(parse_info(tag, &mut warnings));
                 pos += 1;
             }
@@ -548,6 +598,14 @@ pub fn parse_gcs(content: &str) -> Result<GcsDesign, GcsParseError> {
                 pos += 1;
             }
         }
+    }
+    // The loop stops at the root's closing tag; anything after it is never read.
+    if tags.get(pos).is_some() && pos + 1 < tags.len() {
+        warnings.push(format!(
+            "line {}: {} tag(s) after </GemCutStudio> ignored",
+            tags[pos + 1].line,
+            tags.len() - pos - 1
+        ));
     }
     Ok(GcsDesign {
         version,

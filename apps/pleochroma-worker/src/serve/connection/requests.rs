@@ -83,6 +83,11 @@ pub struct RequestContext<'a> {
     /// viewer with neither), so its requests are listed as running renders in the coordinator
     /// status. `None` on a `join`ed worker's connection, whose chunks the coordinator lists.
     pub viewer: Option<&'a str>,
+    /// How the process serves batched previews (`None`: the default setup, the stream pipeline
+    /// without a hub).
+    pub batch: Option<&'a crate::serve::stream_hub::BatchSetup>,
+    /// The batch credits this connection's handshake granted (`0`: none recorded).
+    pub granted_credits: u16,
 }
 
 /// What [`render_start`] reads off a request.

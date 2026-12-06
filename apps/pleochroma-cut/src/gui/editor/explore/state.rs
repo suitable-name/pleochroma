@@ -10,8 +10,8 @@ use pleochroma::{color::metrics::TiltWindow, optics::materials::GemMaterial};
 use pleochroma_cut_core::{
     Design,
     explore::{
-        ExploreConfig, ExploreOptions, ExploreProgress, ExploreResult, ExploreStage, MoveFamily,
-        PathId, SenseResult,
+        ExploreConfig, ExploreOptions, ExploreProgress, ExploreResult, ExploreStage, MAX_STEPS,
+        MoveFamily, PathId, SenseResult,
     },
 };
 use pleochroma_editor::explore_view::{
@@ -32,6 +32,8 @@ pub(super) const MIN_SEEDS: u32 = 1;
 pub(super) const MAX_SEEDS: u32 = 200;
 /// The most refine evaluations the run card takes. A start value.
 pub(super) const MAX_REFINE: u32 = 1_000;
+/// The fewest steps per path the run card takes.
+pub(super) const MIN_STEPS: u32 = 1;
 
 /// The separator of the breadcrumb.
 pub(super) const BREADCRUMB_SEPARATOR: &str = " \u{25b8} ";
@@ -69,6 +71,8 @@ pub(super) struct FormValues {
     pub seeds_text: String,
     /// The run card's refine evaluations, as typed.
     pub refine_text: String,
+    /// The run card's steps per path, as typed.
+    pub steps_text: String,
     /// The run card's seed, as typed.
     pub seed_text: String,
 }
@@ -124,6 +128,13 @@ pub(super) fn form_from_values(values: &FormValues) -> Result<RunForm, String> {
         MAX_REFINE,
         "Refine Steps",
     )?;
+    let steps = parse_count(
+        &values.steps_text,
+        own.steps,
+        MIN_STEPS,
+        u32::try_from(MAX_STEPS).unwrap_or(u32::MAX),
+        "Steps",
+    )?;
     let seed = parse_count(&values.seed_text, 0, 0, u32::MAX, "Paths Seed")?;
     Ok(RunForm {
         size,
@@ -145,6 +156,7 @@ pub(super) fn form_from_values(values: &FormValues) -> Result<RunForm, String> {
         max_paths: u32::try_from(values.max_paths).unwrap_or(0),
         seeds_per_family: seeds,
         refine_evaluations: refine,
+        steps,
         seed,
     })
 }
@@ -168,9 +180,11 @@ pub(super) const fn stage_code(stage: ExploreStage) -> i32 {
 /// How far a run is, kept from the events its lanes report.
 ///
 /// The events come from several threads, so a count can arrive late: the largest count seen in a
-/// stage is kept. A total is taken from every event. A scoring count that starts again at 0 after
-/// it had advanced is the fall back to this computer ([`Self::restarted`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// stage is kept. A total is taken from every event. The count starts again when the stage or the
+/// step changes, and when an event of the same stage and step opens at 0 after the count had
+/// advanced (the next carried design of a deep run). For scoring that last case is the fall back
+/// to this computer ([`Self::restarted`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct RunProgress {
     /// The stage, `None` before the first event.
     pub stage: Option<ExploreStage>,
@@ -182,20 +196,43 @@ pub(super) struct RunProgress {
     pub total: usize,
     /// The scoring count started again.
     pub restarted: bool,
+    /// The step the last event belongs to, from 1.
+    pub step: usize,
+    /// The steps the run goes up to, 1 for a run of single moves.
+    pub steps: usize,
+}
+
+impl Default for RunProgress {
+    fn default() -> Self {
+        Self {
+            stage: None,
+            family: None,
+            done: 0,
+            total: 0,
+            restarted: false,
+            step: 1,
+            steps: 1,
+        }
+    }
 }
 
 impl RunProgress {
     /// Takes one event.
     pub(super) fn apply(&mut self, event: ExploreProgress) {
-        if self.stage != Some(event.stage) {
+        let step = event.step.max(1);
+        if self.stage != Some(event.stage) || self.step != step {
             self.stage = Some(event.stage);
             self.done = event.done;
-        } else if event.stage == ExploreStage::Scoring && event.done == 0 && self.done > 0 {
+        } else if event.done == 0 && self.done > 0 {
             self.done = 0;
-            self.restarted = true;
+            if event.stage == ExploreStage::Scoring {
+                self.restarted = true;
+            }
         } else {
             self.done = self.done.max(event.done);
         }
+        self.step = step;
+        self.steps = event.steps.max(1);
         self.family = event.family;
         self.total = event.total;
     }
@@ -208,6 +245,8 @@ impl RunProgress {
             family: self.family,
             done: self.done,
             total: self.total,
+            step: self.step,
+            steps: self.steps,
         })
     }
 }

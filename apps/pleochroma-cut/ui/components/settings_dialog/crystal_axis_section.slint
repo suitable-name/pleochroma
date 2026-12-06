@@ -109,6 +109,13 @@ export component CrystalAxisSection inherits VerticalLayout {
         wrap: word-wrap;
     }
 
+    if SettingsModel.c_axis_override_available && CrystalAxisModel.biaxial_text != "": Text {
+        text: CrystalAxisModel.biaxial_text;
+        font-size: 11px;
+        color: Theme.text-muted;
+        wrap: word-wrap;
+    }
+
     // The presets: three geometry presets, then the ones named by the colors they give.
     if SettingsModel.c_axis_override_available: VerticalLayout {
         spacing: 8px;
@@ -189,7 +196,7 @@ export component CrystalAxisSection inherits VerticalLayout {
                 spacing: 4px;
                 SettingLabel {
                     text: "Second Axis";
-                    hint: "Second Axis: a biaxial stone has two more principal directions, at right angles to the crystal axis and to each other. This turns them around the crystal axis, from 0 to 180 degrees. Not Set keeps the material's own.";
+                    hint: "Second Axis, X (α): a biaxial stone has two more principal directions, at right angles to the crystal axis and to each other. This turns them around the crystal axis, from 0 to 180 degrees. Not Set keeps the material's own.";
                 }
                 HorizontalLayout {
                     spacing: 4px;

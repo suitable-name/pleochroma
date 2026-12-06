@@ -5,7 +5,7 @@
 //! planes, preform, mesh tolerances, plane choice and signed miss.
 
 use super::{
-    super::tests::{CAMS_PORTUGUESE, design_from_asc},
+    super::tests::{cams_portuguese, design_from_asc},
     MeetTarget,
 };
 use crate::{
@@ -52,7 +52,10 @@ fn turned_flatter(design: &Design) -> Design {
 /// two c facets. The facet passes within the meet tolerance of the point.
 #[test]
 fn every_meeting_tier_records_three_planes_of_earlier_tiers() {
-    let design = design_from_asc(CAMS_PORTUGUESE);
+    let Some(text) = cams_portuguese() else {
+        return;
+    };
+    let design = design_from_asc(&text);
     let solved = design.solve().expect("every imported tier is pinned");
     let targets = design.meet_targets(&solved).expect("the stone closes");
     let tiers: Vec<usize> = targets.iter().map(|target| target.tier).collect();
@@ -88,7 +91,10 @@ fn every_meeting_tier_records_three_planes_of_earlier_tiers() {
 /// a) keep their depth; the six meeting tiers move to the expected masts.
 #[test]
 fn reanchoring_puts_the_tiers_of_a_turned_design_back_on_their_points() {
-    let design = design_from_asc(CAMS_PORTUGUESE);
+    let Some(text) = cams_portuguese() else {
+        return;
+    };
+    let design = design_from_asc(&text);
     let solved = design.solve().expect("every imported tier is pinned");
     let targets = design.meet_targets(&solved).expect("the stone closes");
     let before = meetings(&design);
@@ -129,7 +135,10 @@ fn reanchoring_puts_the_tiers_of_a_turned_design_back_on_their_points() {
 /// A design whose angles did not change is already where its targets put it: nothing moves.
 #[test]
 fn an_unchanged_design_moves_nothing() {
-    let mut design = design_from_asc(CAMS_PORTUGUESE);
+    let Some(text) = cams_portuguese() else {
+        return;
+    };
+    let mut design = design_from_asc(&text);
     let solved = design.solve().expect("every imported tier is pinned");
     let targets = design.meet_targets(&solved).expect("the stone closes");
     let tiers = design.tiers.clone();
@@ -190,7 +199,10 @@ fn a_pin_prick_culet_keeps_its_hair_above_the_point() {
 /// mast list that does not belong to the design.
 #[test]
 fn a_degenerate_triple_gives_no_answer_and_changes_nothing() {
-    let mut design = design_from_asc(CAMS_PORTUGUESE);
+    let Some(text) = cams_portuguese() else {
+        return;
+    };
+    let mut design = design_from_asc(&text);
     let solved = design.solve().expect("every imported tier is pinned");
     let mut targets = design.meet_targets(&solved).expect("the stone closes");
     let tiers = design.tiers.clone();

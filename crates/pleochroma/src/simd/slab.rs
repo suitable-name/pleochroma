@@ -12,6 +12,7 @@ use glam::Vec3;
 #[cfg(target_arch = "x86_64")]
 use super::SimdLevel;
 use super::simd_level;
+use crate::optics::raytracer::intersect::SLAB_PARALLEL_EPS;
 
 /// Structure-of-arrays mirror of a `GpuFacetPlane` list for the slab kernel,
 /// built once per traced ray and scanned once per bounce.
@@ -125,7 +126,7 @@ impl SlabState {
     /// Returns `false` on the parallel-outside early exit.
     #[inline]
     fn step(&mut self, idx: i32, denom: f32, side: f32, t: f32) -> bool {
-        if denom.abs() > 1e-7 {
+        if denom.abs() > SLAB_PARALLEL_EPS {
             if denom < 0.0 {
                 if t > self.t_near {
                     self.t_near = t;
@@ -203,7 +204,7 @@ fn slab_scan_avx2(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
     use std::arch::x86_64::{
         _CMP_GT_OQ, _CMP_LT_OQ, _CMP_NGT_UQ, _mm256_add_ps, _mm256_and_ps, _mm256_andnot_ps,
         _mm256_blendv_ps, _mm256_cmp_ps, _mm256_div_ps, _mm256_loadu_ps, _mm256_movemask_ps,
-        _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm256_sub_ps,
+        _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps, _mm256_storeu_ps, _mm256_xor_ps,
     };
     let n = planes.len();
     let dx = _mm256_set1_ps(dir.x);
@@ -212,7 +213,7 @@ fn slab_scan_avx2(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
     let ox = _mm256_set1_ps(origin.x);
     let oy = _mm256_set1_ps(origin.y);
     let oz = _mm256_set1_ps(origin.z);
-    let thr = _mm256_set1_ps(1e-7);
+    let thr = _mm256_set1_ps(SLAB_PARALLEL_EPS);
     let sign_mask = _mm256_set1_ps(-0.0);
     let neg_inf = _mm256_set1_ps(f32::NEG_INFINITY);
     let pos_inf = _mm256_set1_ps(f32::INFINITY);
@@ -241,7 +242,9 @@ fn slab_scan_avx2(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
                 _mm256_mul_ps(nz, oz),
             );
             let side = _mm256_add_ps(d, dot_o);
-            let t = _mm256_div_ps(_mm256_sub_ps(_mm256_setzero_ps(), side), denom);
+            // `-side` as a sign-bit flip, like the scalar `-side`: `0 - side` would turn a
+            // `+0` side into `+0` where the scalar (and the WGSL twin) give `-0`.
+            let t = _mm256_div_ps(_mm256_xor_ps(side, sign_mask), denom);
             // Fast-path classification: a block only needs the exact scalar
             // replay when some lane could change the slab state. Skipped
             // blocks change nothing, so bit-identity is untouched.
@@ -304,7 +307,7 @@ fn slab_scan_avx512(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
         _CMP_GT_OQ, _CMP_LT_OQ, _CMP_NGT_UQ, _mm512_add_ps, _mm512_and_si512, _mm512_castps_si512,
         _mm512_castsi512_ps, _mm512_cmp_ps_mask, _mm512_div_ps, _mm512_loadu_ps,
         _mm512_mask_blend_ps, _mm512_mul_ps, _mm512_reduce_max_ps, _mm512_reduce_min_ps,
-        _mm512_set1_epi32, _mm512_set1_ps, _mm512_setzero_ps, _mm512_storeu_ps, _mm512_sub_ps,
+        _mm512_set1_epi32, _mm512_set1_ps, _mm512_setzero_ps, _mm512_storeu_ps, _mm512_xor_si512,
     };
     let n = planes.len();
     let dx = _mm512_set1_ps(dir.x);
@@ -313,8 +316,9 @@ fn slab_scan_avx512(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
     let ox = _mm512_set1_ps(origin.x);
     let oy = _mm512_set1_ps(origin.y);
     let oz = _mm512_set1_ps(origin.z);
-    let thr = _mm512_set1_ps(1e-7);
+    let thr = _mm512_set1_ps(SLAB_PARALLEL_EPS);
     let abs_mask = _mm512_set1_epi32(0x7FFF_FFFF);
+    let sign_bit = _mm512_set1_epi32(i32::MIN);
     let neg_inf = _mm512_set1_ps(f32::NEG_INFINITY);
     let pos_inf = _mm512_set1_ps(f32::INFINITY);
     let mut st = SlabState::new();
@@ -342,7 +346,10 @@ fn slab_scan_avx512(planes: &PlanesSoA32, origin: Vec3, dir: Vec3) -> SlabScan {
                 _mm512_mul_ps(nz, oz),
             );
             let side = _mm512_add_ps(d, dot_o);
-            let t = _mm512_div_ps(_mm512_sub_ps(_mm512_setzero_ps(), side), denom);
+            // `-side` as a sign-bit flip (AVX-512F only; `_mm512_xor_ps` needs DQ), see AVX2.
+            let neg_side =
+                _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(side), sign_bit));
+            let t = _mm512_div_ps(neg_side, denom);
             // Fast-path classification, mirroring the AVX2 body (see there).
             let abs_denom =
                 _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(denom), abs_mask));
@@ -424,7 +431,7 @@ mod tests {
             (((state >> 33) as f32) / (u32::MAX as f32)).mul_add(2.0, -1.0)
         };
         for count in [1usize, 5, 8, 9, 16, 17, 40, 100] {
-            for _round in 0..20 {
+            for round in 0..20 {
                 // A random unit direction per round: a fixed axis would leave the x/z
                 // dot-product terms of the denom/side/t lanes unexercised.
                 let dir = {
@@ -446,6 +453,12 @@ mod tests {
                         .sqrt()
                         .max(1e-3);
                     raw.push(([n[0] / len, n[1] / len, n[2] / len], next()));
+                }
+                // Every other 16-plane round repeats the first block in the second, so the
+                // second block's `ent_max`/`ex_min` equal the running state exactly (the
+                // fast path's strict `>` / `<` equality edge).
+                if count == 16 && round % 2 == 1 {
+                    raw.copy_within(0..8, 8);
                 }
                 let soa = PlanesSoA32::from_planes(&raw);
                 let origin = Vec3::new(next() * 3.0, next() * 3.0, next() * 3.0);
@@ -496,6 +509,37 @@ mod tests {
                     unsafe {
                         assert_eq!(slab_scan_avx512(&soa, origin, dir), want);
                     };
+                }
+            }
+        }
+    }
+
+    /// An origin exactly on a plane (`side == +0`) gives `t = -0 / denom`: the sign of that
+    /// zero must match the scalar `-side` at every dispatch level.
+    #[test]
+    fn slab_scan_zero_side_matches_scalar_bitwise() {
+        for count in [1usize, 8, 9, 16, 17] {
+            let raw: Vec<([f32; 3], f32)> = (0..count).map(|_| ([1.0, 0.0, 0.0], -3.0)).collect();
+            let soa = PlanesSoA32::from_planes(&raw);
+            let origin = Vec3::new(3.0, 0.0, 0.0);
+            for dir_x in [0.5f32, -0.5] {
+                let dir = Vec3::new(dir_x, 0.25, -0.25);
+                let want = slab_scan_scalar(&soa, origin, dir);
+                assert_eq!(bits_of(slab_scan(&soa, origin, dir)), bits_of(want));
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if std::arch::is_x86_feature_detected!("avx2") {
+                        // SAFETY: guarded by runtime detection above.
+                        unsafe {
+                            assert_eq!(bits_of(slab_scan_avx2(&soa, origin, dir)), bits_of(want));
+                        };
+                    }
+                    if std::arch::is_x86_feature_detected!("avx512f") {
+                        // SAFETY: guarded by runtime detection above.
+                        unsafe {
+                            assert_eq!(bits_of(slab_scan_avx512(&soa, origin, dir)), bits_of(want));
+                        };
+                    }
                 }
             }
         }

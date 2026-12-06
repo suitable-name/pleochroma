@@ -48,16 +48,18 @@
 //!
 //! ## Why draining before yielding a turn is required
 //!
-//! `GpuFrameRenderer`'s chunk pipeline is double-buffered and at most ONE chunk deep in
-//! flight (see `renderer::gpu::frame`'s "Overlapped chunk pipeline" section).
+//! `GpuFrameRenderer`'s chunk pipeline is a ring of R output and staging slots (two unless a
+//! stream raised it) and the interactive path keeps at most ONE chunk in flight (see
+//! `renderer::gpu::frame`'s "Overlapped chunk pipeline" section).
 //! `accumulate_turn` always drains that pending chunk before returning, so a finished turn
 //! leaves the output and staging slots idle. That is what lets the SAME renderer serve a
 //! different request's next turn: nothing is in flight for it to race with.
 //!
 //! This invariant is for turn boundaries. A batch
-//! ([`GpuBackend::try_accumulate_batch_cancellable`]) keeps one chunk in flight across
-//! picture boundaries while it holds its turn, and drains when it gives the turn up, so the
-//! idle-renderer invariant still holds for other requests.
+//! ([`GpuBackend::try_accumulate_batch_cancellable`]) keeps up to R - 1 chunks in flight across
+//! picture boundaries while it holds its turn, and drains them all when it gives the turn up, so
+//! the idle-renderer invariant still holds for other requests. A stream (see "Streams" below)
+//! does the same.
 //!
 //! ## Scene re-upload: the fairness cost
 //!
@@ -86,11 +88,28 @@
 //! `on_done` runs while the turn is held, with the next chunk already queued, so it should
 //! only hand the picture off (for example a channel send).
 //!
-//! Memory: the output ring (two slots of output, reduced-pixel, staging and params buffers)
-//! is sized once for the largest picture and reused for every picture. Per slot the output
-//! buffer is bounded by the chunk byte budget; the reduced-pixel and staging buffers take
-//! `12 B * pixels` each. On the host each picture in flight has its own `12 B * pixels`
-//! scratch (at most two, pooled).
+//! Memory: the output ring (R slots of output, reduced-pixel, staging and params buffers; R = 2
+//! unless a stream on the same renderer set it deeper) is sized once for the largest picture and
+//! reused for every picture. Per slot the output buffer is bounded by the chunk byte budget; the
+//! reduced-pixel and staging buffers take `12 B * pixels` each. On the host each picture in
+//! flight has its own `12 B * pixels` scratch (at most R, pooled).
+//!
+//! ## Streams: pictures that arrive while the GPU works
+//!
+//! [`GpuBackend::open_stream`] (native builds with the `gpu` feature) runs the same chunk
+//! discipline over a queue that keeps filling: one feeder thread takes owned, CPU-prepared
+//! pictures ([`StreamItem`]) from a bounded queue, keeps R - 1 chunks queued across picture
+//! boundaries (R is three on a discrete adapter, two on an integrated one) and reports each
+//! picture as a [`StreamOutcome`] the moment it completes. A picture's sum is bit-identical to
+//! [`GpuBackend::try_accumulate_cancellable`] on that scene alone. The feeder takes the same FIFO
+//! turns as every other caller, keeps its turn while nobody waits and gives it up after
+//! [`turnstile::CHUNKS_PER_TURN`] chunks when somebody does, so a single-picture request
+//! completes during a stream. A picture bigger than the ring holds makes the feeder read the queue
+//! back and grow the ring (counted in [`StreamStats::ring_barriers`]); [`StreamConfig::size_hint`]
+//! sizes it at the start instead. Each picture has its own cancel flag, a device loss fails every
+//! picture in flight with [`StreamOutcome::DeviceLost`] and ends the stream, and the backend
+//! answers [`StreamUnavailable::Retired`] until it recovers. The `stream` module's own
+//! documentation has the details.
 //!
 //! ## Chunk sample offsets stay deterministic regardless of interleaving
 //!
@@ -118,9 +137,10 @@
 //! do not contend. Pausing the viewport during an export (`RenderContext::export_active`) is
 //! a separate mechanism.
 //!
-//! The batch preview (`gui::batch::preview::wiring`) shares one [`GpuBackend`] across
-//! `local_lane_count()` worker lanes, and `pleochroma-worker`'s `serve` module shares one
-//! across connection threads. Both are the multi-caller case this turnstile exists for.
+//! The batch preview (`gui::batch::preview`) feeds one [`GpuStream`] from several producer
+//! threads, and `pleochroma-worker`'s `serve` module shares one backend between its stream hub
+//! and its connection threads' single-picture requests. Both are the multi-caller case this
+//! turnstile exists for.
 //!
 //! # Device loss and recovery
 //!
@@ -192,6 +212,8 @@ mod live_tests;
 mod recovery;
 #[cfg(all(test, feature = "gpu"))]
 mod resident_tests;
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+mod stream;
 #[cfg(not(feature = "gpu"))]
 mod stub;
 #[cfg(feature = "gpu")]
@@ -207,8 +229,16 @@ mod zoned_tests;
 
 #[cfg(feature = "gpu")]
 pub use backend::{GpuBackend, GpuResidentRun};
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+pub use stream::{
+    GpuStream, StreamClosed, StreamConfig, StreamItem, StreamOutcome, StreamStats, StreamSubmitter,
+    StreamUnavailable, TrySubmitError,
+};
 #[cfg(not(feature = "gpu"))]
-pub use stub::{GpuBackend, GpuResidentRun};
+pub use stub::{
+    GpuBackend, GpuResidentRun, GpuStream, StreamClosed, StreamConfig, StreamItem, StreamOutcome,
+    StreamStats, StreamSubmitter, StreamUnavailable, TrySubmitError,
+};
 
 /// The scene inputs one GPU accumulation call needs.
 ///

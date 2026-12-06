@@ -66,18 +66,19 @@ impl VertexAccumulator {
 /// Two planes are duplicates when their normals coincide under
 /// [`normals_coincide`] (the rule the `.asc` plane builder uses, which holds for
 /// `f32`-normalised inputs widened to `f64`) and their offsets differ by less
-/// than `1e-9`.
+/// than a relative `1e-9` of the larger offset magnitude (`<=`, so exact repeats at
+/// offset `0` still merge).
 ///
 /// The threshold only separates exact repeats from everything else. It runs before the
-/// offsets are divided by `pow2_scale_norm`, so it is an absolute bound on the raw
-/// offsets; planes that are merely close are merged afterwards, at normalised scale,
-/// by [`merge_near_parallel`].
+/// offsets are divided by `pow2_scale_norm`, and it is relative so that it does not grow
+/// past [`EPS_FACE`] on a small design; planes that are merely close are merged
+/// afterwards, at normalised scale, by [`merge_near_parallel`].
 pub(super) fn dedup_planes(planes: &[(DVec3, f64)]) -> Vec<(DVec3, f64)> {
     let mut out: Vec<(DVec3, f64)> = Vec::with_capacity(planes.len());
     for &(n, m) in planes {
-        let dup = out
-            .iter()
-            .any(|&(n2, m2)| normals_coincide(n, n2) && (m - m2).abs() < 1e-9);
+        let dup = out.iter().any(|&(n2, m2)| {
+            normals_coincide(n, n2) && (m - m2).abs() <= 1e-9 * m.abs().max(m2.abs())
+        });
         if !dup {
             out.push((n, m));
         }
@@ -136,14 +137,10 @@ fn flush_solid_batch(
     visit: &mut impl FnMut([usize; 3], f64, DVec3),
 ) -> Option<()> {
     let sol = crate::simd::solve_triple_batch(batch);
-    #[allow(
-        clippy::needless_range_loop,
-        reason = "the lane index addresses several parallel SoA arrays (det, vx, vy, vz, lanes)"
-    )]
-    for lane in 0..batch.len {
+    for (lane, (&det, &triple)) in sol.det.iter().zip(lanes.iter()).enumerate().take(batch.len) {
         // A NaN determinant fails every ordered comparison, so a plain `< det_floor`
         // test would let it through to the accumulator; `is_nan()` rejects it.
-        let det_abs = sol.det[lane].abs();
+        let det_abs = det.abs();
         if det_abs.is_nan() || det_abs < det_floor {
             continue;
         }
@@ -165,7 +162,7 @@ fn flush_solid_batch(
             }
             continue;
         }
-        visit(lanes[lane], sol.det[lane], v);
+        visit(triple, det, v);
     }
     Some(())
 }

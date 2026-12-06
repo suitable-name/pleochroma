@@ -56,3 +56,8 @@ pub use source::{
     COMPLETE_UNIFORM_BUFFERS, PHASE_B_BINDINGS, PHASE_B_ENTRY, PHASE_B_SHADER_SRC,
     completion_variant, phase_b_source,
 };
+
+#[cfg(test)]
+mod tests_decode;
+#[cfg(test)]
+mod tests_phase_b;

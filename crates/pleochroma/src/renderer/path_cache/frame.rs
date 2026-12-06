@@ -17,10 +17,11 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 
 use super::{
     eligibility::{PathCacheOff, StoneTraits, check_eligibility},
+    key::CacheKey,
     layout::{TileCache, tile_rect},
     positions::BuildSettings,
     shade::{SampleParts, Shader},
@@ -57,6 +58,8 @@ pub struct PathCacheFrame<'s, 'a> {
     held_bytes: AtomicUsize,
     size: (u32, u32),
     budget_bytes: Option<u64>,
+    /// The key of the scene the frame was built for (identity stone transform).
+    fingerprint: CacheKey,
 }
 
 impl<'s, 'a> PathCacheFrame<'s, 'a> {
@@ -102,6 +105,7 @@ impl<'s, 'a> PathCacheFrame<'s, 'a> {
         let prepared = PreparedMaterial::new(scene.material);
         let builder = TileBuilder::new(scene, &prepared, plane_soa, options.settings);
         let tiles = (0..builder.tile_count()).map(|_| OnceLock::new()).collect();
+        let fingerprint = CacheKey::from_scene(scene, Mat4::IDENTITY, builder.settings());
         Ok(Self {
             builder,
             shader: Shader::new(scene, plane_soa, prepared),
@@ -109,7 +113,16 @@ impl<'s, 'a> PathCacheFrame<'s, 'a> {
             held_bytes: AtomicUsize::new(0),
             size: (scene.width, scene.height),
             budget_bytes: options.budget_bytes,
+            fingerprint,
         })
+    }
+
+    /// The key of the scene the frame was built for, with the identity as stone transform.
+    ///
+    /// The re-shade (`reshade::reshade`) compares it with the key of the scene it is asked to shade.
+    #[must_use]
+    pub const fn fingerprint(&self) -> CacheKey {
+        self.fingerprint
     }
 
     /// `true` when the cache was built for a frame of `width` x `height` pixels.

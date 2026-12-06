@@ -71,6 +71,9 @@ pub struct StoneView {
     pub axis_azimuth_deg: f32,
     /// Whether the material is biaxial, so the Second Axis can be set.
     pub axis_biaxial: bool,
+    /// For a biaxial material, which principal direction each axis sets and the optic angle 2V;
+    /// empty otherwise.
+    pub axis_biaxial_text: String,
     /// Whether the design sets a Second Axis.
     pub axis_second_on: bool,
     /// The Second Axis turn about the Crystal Axis, degrees (`0..=180`).
@@ -121,6 +124,10 @@ pub fn stone_view(state: &AppState) -> StoneView {
         axis_tilt_deg: narrow(effects.c_axis_tilt_deg),
         axis_azimuth_deg: narrow(effects.c_axis_azimuth_deg),
         axis_biaxial,
+        axis_biaxial_text: gem
+            .as_ref()
+            .and_then(pleochroma_cut_core::biaxial_axes_text)
+            .unwrap_or_default(),
         axis_second_on: effects.c_axis_second_azimuth_deg.is_some(),
         axis_second_deg: effects.c_axis_second_azimuth_deg.map_or(0.0, narrow),
         axis_material_default: material_default.is_some(),
@@ -136,10 +143,10 @@ pub fn stone_view(state: &AppState) -> StoneView {
 ///
 /// A sentence when the text is not a positive number, or the editor refuses.
 pub fn set_stone_width(state: &mut AppState, text: &str) -> Result<bool, String> {
-    let girdle_diameter_mm = parse_optional_positive("Stone width", text)?;
+    let girdle_diameter_mm = parse_optional_positive("Girdle width", text)?;
     if girdle_diameter_mm.is_some_and(|mm| mm > MAX_WIDTH_MM) {
         return Err(format!(
-            "Stone width must be at most {MAX_WIDTH_MM} millimeters."
+            "Girdle width must be at most {MAX_WIDTH_MM} millimeters."
         ));
     }
     if girdle_diameter_mm == state.session.design.girdle_diameter_mm {

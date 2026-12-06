@@ -70,12 +70,28 @@ pub const fn collect_applies(
     ideal_surface && no_light_sampling && tool_count == 0 && !tray_mirror
 }
 
+/// The chunk ring depth every renderer starts with, and the shallowest [`GpuFrameRenderer::set_ring`]
+/// accepts.
+pub(super) const DEFAULT_RING: usize = 2;
+
+/// The deepest chunk ring [`GpuFrameRenderer::set_ring`] accepts.
+pub(super) const MAX_RING: usize = 4;
+
+/// A per-slot vector of `count` empty slots (`Option` of a non-`Clone` buffer type, so no `vec![None; n]`).
+pub(super) fn empty_slots<T>(count: usize) -> Vec<Option<T>> {
+    std::iter::repeat_with(|| None).take(count).collect()
+}
+
 /// A GPU-backed renderer for arbitrary scenes, owning its device and pipeline across
 /// frames.
 ///
 /// Construct once and keep it: [`GpuFrameRenderer::new`] acquires an adapter and
 /// compiles the small reduction kernel; the megakernel for a material class compiles on
 /// that class's first frame. Both take long enough to be worth doing off the frame loop.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "`poisoned`, `turn_in_progress`, `timing_inherited` and `tables_in_use` are independent state flags set and cleared at different points of the frame lifecycle; they do not form one state machine"
+)]
 pub struct GpuFrameRenderer {
     /// The GENERIC (`MATERIAL_CLASS = 0`) pipeline, compiled on first request through
     /// [`Self::pipeline_for_class`](super::specialisation): only the self-tests and the
@@ -95,43 +111,46 @@ pub struct GpuFrameRenderer {
     /// is small.
     pub(super) reduce_pipeline: wgpu::ComputePipeline,
     pub(super) adapter_label: String,
-    /// TWO chunk-output buffer sets, alternated by chunk index so one chunk's dispatch
-    /// can be queued into the other slot while the previous chunk's readback is still in
+    /// The chunk ring depth R (2 to 4, see [`Self::set_ring`]): how many output slots every
+    /// per-slot vector below holds. Two unless a streaming caller raised it between pictures.
+    pub(super) ring: usize,
+    /// R chunk-output buffer sets, indexed by `chunk_index % ring` so one chunk's dispatch
+    /// can be queued into another slot while an earlier chunk's readback is still in
     /// flight -- see the parent module's doc comment's "Overlapped chunk pipeline"
     /// section.
-    pub(super) outputs: [Option<TransportOutputs>; 2],
-    /// TWO double-buffered [`PixelXyzOutput`]s, alternated in lockstep with `outputs` --
+    pub(super) outputs: Vec<Option<TransportOutputs>>,
+    /// R [`PixelXyzOutput`]s, indexed in lockstep with `outputs` --
     /// `reduce_xyz_main`'s destination, and what `Self::dispatch_chunk`'s readback copy
     /// reads from instead of `outputs[..].xyz()` directly (see `Self::dispatch_chunk`'s
     /// "Why a second dispatch" doc comment).
-    pub(super) pixel_outputs: [Option<PixelXyzOutput>; 2],
-    /// TWO persistent staging buffers, alternated by chunk index in lockstep with
+    pub(super) pixel_outputs: Vec<Option<PixelXyzOutput>>,
+    /// R persistent staging buffers, indexed by chunk index in lockstep with
     /// `outputs` -- reused across every chunk of every frame and grown (never shrunk)
     /// only when [`Self::ensure_staging_capacity`] finds one too small. See the parent
     /// module's doc comment's "Per-frame uploads, persistent staging" section.
-    pub(super) staging: [Option<StagingSlot>; 2],
-    /// TWO persistent per-output-slot `GpuTransportParams` uniform buffers, written via
+    pub(super) staging: Vec<Option<StagingSlot>>,
+    /// R persistent per-output-slot `GpuTransportParams` uniform buffers, written via
     /// `queue.write_buffer` immediately before that slot's dispatch rather than recreated
     /// every chunk (see `Self::dispatch_chunk`). Safe to overwrite a
-    /// slot's buffer two chunks later because `wgpu` executes queue operations in
+    /// slot's buffer R chunks later because `wgpu` executes queue operations in
     /// submission order: the write is submitted strictly after the earlier chunk that
-    /// read the same slot, matching `outputs`/`staging`'s own double-buffering depth.
-    pub(super) params_buffers: [Option<wgpu::Buffer>; 2],
-    /// TWO persistent per-output-slot [`GpuReduceParams`] uniform buffers for
+    /// read the same slot, matching `outputs`/`staging`'s own ring depth.
+    pub(super) params_buffers: Vec<Option<wgpu::Buffer>>,
+    /// R persistent per-output-slot [`GpuReduceParams`] uniform buffers for
     /// `reduce_xyz_main`, mirroring `params_buffers`' same write-before-dispatch,
-    /// two-deep-safe reuse policy.
-    pub(super) reduce_params_buffers: [Option<wgpu::Buffer>; 2],
+    /// ring-deep-safe reuse policy.
+    pub(super) reduce_params_buffers: Vec<Option<wgpu::Buffer>>,
     /// The four scene-input buffers, persistent across every `accumulate` call (not just
     /// within one) -- see [`FrameSceneBuffers::ensure`]. `None` only before this
     /// renderer's very first `accumulate` call.
     pub(super) scene_buffers: Option<FrameSceneBuffers>,
-    /// Reusable scratch buffer for `Self::drain_pending_chunk`'s per-chunk GPU-reduced
-    /// XYZ readback -- avoids a fresh `Vec` allocation every chunk (see
+    /// Reusable scratch buffers for `Self::drain_pending_chunk`'s per-chunk GPU-reduced
+    /// XYZ readback, one per ring slot -- avoids a fresh `Vec` allocation every chunk (see
     /// `compute::finish_map_read_into`). Safe to reuse across chunks: the overlapped
-    /// pipeline's pending queue is exactly one chunk deep (see the parent module's doc
-    /// comment's "Overlapped chunk pipeline" section), so at most one
-    /// `drain_pending_chunk` call is ever using it at a time.
-    pub(super) xyz_scratch: Vec<f32>,
+    /// pipeline's pending queue is at most R-1 chunks deep (see the parent module's doc
+    /// comment's "Overlapped chunk pipeline" section), and a drain only touches the scratch
+    /// of its own chunk's slot, which no other queued chunk shares.
+    pub(super) xyz_scratch: Vec<Vec<f32>>,
     pub(super) chunk_budget_bytes: usize,
     /// Running exponential moving average of nanoseconds-per-(pixel,sample)-tuple,
     /// measured from dispatch submission to readback completion in
@@ -144,6 +163,15 @@ pub struct GpuFrameRenderer {
     pub(super) last_scene_key: Option<u64>,
     /// Tuple count of the most recently completed chunk, used to bound growth.
     pub(super) measured_chunk_tuples: Option<usize>,
+    /// Which identity `Self::last_scene_key` is made of -- see `super::workload::TimingKeyMode`.
+    /// Fine unless [`Self::set_timing_mode`] chose otherwise.
+    pub(super) timing_mode: super::workload::TimingKeyMode,
+    /// The fine identity of the picture whose chunks the current timing belongs to. Under the
+    /// coarse key it tells a new picture of the same cost class from a later turn of the same one.
+    pub(super) timing_owner: Option<u64>,
+    /// `true` while the current timing was taken over from another picture and its own first
+    /// chunk has not been measured yet: the estimate then predicts half a chunk (the cold seed).
+    pub(super) timing_inherited: bool,
     /// The chunk timings of the scenes this renderer served just before the current one, most
     /// recent last, so scenes that take turns keep their own estimates (see
     /// [`Self::note_workload`]).
@@ -267,17 +295,21 @@ impl GpuFrameRenderer {
             pipelines_specialised: HashMap::new(),
             reduce_pipeline,
             adapter_label,
-            outputs: [None, None],
-            pixel_outputs: [None, None],
-            staging: [None, None],
-            params_buffers: [None, None],
-            reduce_params_buffers: [None, None],
+            ring: DEFAULT_RING,
+            outputs: empty_slots(DEFAULT_RING),
+            pixel_outputs: empty_slots(DEFAULT_RING),
+            staging: empty_slots(DEFAULT_RING),
+            params_buffers: empty_slots(DEFAULT_RING),
+            reduce_params_buffers: empty_slots(DEFAULT_RING),
             scene_buffers: None,
-            xyz_scratch: Vec::new(),
+            xyz_scratch: vec![Vec::new(); DEFAULT_RING],
             chunk_budget_bytes: CHUNK_BUDGET_BYTES,
             ns_per_tuple_ema: None,
             last_scene_key: None,
             measured_chunk_tuples: None,
+            timing_mode: super::workload::TimingKeyMode::default(),
+            timing_owner: None,
+            timing_inherited: false,
             timing_memory: Vec::new(),
             pipeline_kind: GpuPipelineKind::default(),
             wavefront_pipelines: HashMap::new(),
@@ -430,7 +462,7 @@ impl GpuFrameRenderer {
         &self.adapter_label
     }
 
-    /// Drops both persistent staging slots and marks this renderer unusable for good.
+    /// Drops every persistent staging slot and marks this renderer unusable for good.
     ///
     /// A staging buffer `compute::finish_map_read_into` failed to finish reading (a
     /// poll timeout, a `recv_timeout` failure, or a `get_mapped_range` error -- see that
@@ -457,14 +489,99 @@ impl GpuFrameRenderer {
     /// directly, without needing to actually wedge a real GPU dispatch to reach this
     /// state -- see `renderer::gpu::frame`'s test module.
     pub(crate) fn abandon_in_flight(&mut self) {
-        self.staging = [None, None];
+        self.staging.fill_with(|| None);
+        self.timing_inherited = false;
         self.poisoned = true;
+    }
+
+    /// The chunk ring depth R: how many chunks can be dispatched before the oldest one's slot is
+    /// reused (2 unless [`Self::set_ring`] raised it).
+    #[must_use]
+    pub const fn ring(&self) -> usize {
+        self.ring
+    }
+
+    /// Sets the chunk ring depth R to `ring`, clamped to 2..=4 (two is what every renderer starts
+    /// with and what the interactive path keeps).
+    ///
+    /// Only legal between pictures, with no chunk pending: the pending queue belongs to the
+    /// caller (a batch cursor), so the renderer can only assert that no turn is running; the
+    /// caller must have drained its queue. A deeper ring grows lazily: the new slots start empty
+    /// and the `ensure_*` growers of the next picture (or [`Self::grow_ring`]) allocate them. A
+    /// shallower one drops the surplus slots' buffers.
+    ///
+    /// # Panics
+    ///
+    /// If called while a turn or a batch step is running (`turn_in_progress`).
+    pub fn set_ring(&mut self, ring: u8) {
+        assert!(
+            !self.turn_in_progress,
+            "the chunk ring depth can only change between pictures, with nothing pending"
+        );
+        let ring = usize::from(ring).clamp(DEFAULT_RING, MAX_RING);
+        self.outputs.resize_with(ring, || None);
+        self.pixel_outputs.resize_with(ring, || None);
+        self.staging.resize_with(ring, || None);
+        self.params_buffers.resize_with(ring, || None);
+        self.reduce_params_buffers.resize_with(ring, || None);
+        self.xyz_scratch.resize_with(ring, Vec::new);
+        self.ring = ring;
+    }
+
+    /// Whether every ring slot already holds `max_pixels` pixels and `max_tuples` tuples per chunk.
+    ///
+    /// Binding a picture of that size then replaces no buffer.
+    ///
+    /// The ring barrier of a stream asks this before binding a picture: when it is `false`, the
+    /// feeder drains every pending chunk and then calls [`Self::grow_ring`].
+    #[must_use]
+    pub fn ring_holds(&self, max_pixels: usize, max_tuples: usize) -> bool {
+        if max_pixels == 0 && max_tuples == 0 {
+            return true;
+        }
+        let outputs = self
+            .outputs
+            .iter()
+            .all(|slot| slot.as_ref().is_some_and(|o| o.capacity >= max_tuples));
+        let pixel_outputs = self
+            .pixel_outputs
+            .iter()
+            .all(|slot| slot.as_ref().is_some_and(|o| o.capacity >= max_pixels));
+        let staging = self.staging.iter().all(|slot| {
+            slot.as_ref()
+                .is_some_and(|s| !staging_needs_growth(s.capacity, max_pixels))
+        });
+        let params = self.params_buffers.iter().all(Option::is_some)
+            && self.reduce_params_buffers.iter().all(Option::is_some);
+        outputs && pixel_outputs && staging && params
+    }
+
+    /// Grows every slot of the ring to hold `max_pixels` pixels and `max_tuples` tuples per chunk
+    /// (never shrinks), replacing the buffers that are too small.
+    ///
+    /// Legal only with nothing in flight: a staging buffer replaced while its chunk is pending
+    /// would be read in the wrong buffer. `pending_chunks` is the caller's queue length and must
+    /// be zero. It may run inside a batch step (the step marks its turn in progress).
+    ///
+    /// # Panics
+    ///
+    /// If `pending_chunks` is not zero.
+    pub fn grow_ring(&mut self, max_pixels: usize, max_tuples: usize, pending_chunks: usize) {
+        assert!(
+            pending_chunks == 0,
+            "the ring can only grow with no chunk pending"
+        );
+        self.ensure_capacity(max_tuples);
+        self.ensure_pixel_capacity(max_pixels);
+        self.ensure_staging_capacity(max_pixels);
+        self.ensure_params_buffers();
+        self.ensure_reduce_params_buffers();
     }
 
     /// Grows the cached output buffers to hold at least `tuples`, reusing them when
     /// already large enough (the common case: a progressive render re-dispatches the same
-    /// resolution until the camera moves). Grows BOTH double-buffered slots identically,
-    /// since a chunk can land in either.
+    /// resolution until the camera moves). Grows EVERY ring slot identically,
+    /// since a chunk can land in any of them.
     pub(super) fn ensure_capacity(&mut self, tuples: usize) {
         for slot in &mut self.outputs {
             let big_enough = slot.as_ref().is_some_and(|o| o.capacity >= tuples);
@@ -476,7 +593,7 @@ impl GpuFrameRenderer {
 
     /// Grows the persistent staging buffers to hold at least `pixels` pixels' worth of
     /// (GPU-reduced) XYZ floats, reusing them when already large enough. Mirrors
-    /// [`Self::ensure_capacity`]'s policy for `outputs` -- grow both slots identically,
+    /// [`Self::ensure_capacity`]'s policy for `outputs` -- grow every slot identically,
     /// never shrink -- via the same pure predicate, [`staging_needs_growth`]. Sized in
     /// PIXELS, not (pixel, sample) tuples, since `Self::dispatch_chunk`'s readback copy
     /// reads from [`PixelXyzOutput`], not `TransportOutputs::xyz`
@@ -506,7 +623,7 @@ impl GpuFrameRenderer {
         }
     }
 
-    /// Creates both persistent `GpuTransportParams` uniform buffers on first use --
+    /// Creates every persistent `GpuTransportParams` uniform buffer on first use --
     /// see [`Self::params_buffers`]'s doc comment. Fixed-size (the struct never changes
     /// size), so unlike [`Self::ensure_capacity`] this only ever creates, never grows.
     pub(super) fn ensure_params_buffers(&mut self) {

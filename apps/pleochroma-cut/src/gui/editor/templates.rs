@@ -239,7 +239,7 @@ fn parse_stone_width(text: &str) -> Result<Option<f64>, String> {
     match text.parse::<f64>() {
         Ok(mm) if mm.is_finite() && mm > 0.0 && mm <= MAX_STONE_WIDTH_MM => Ok(Some(mm)),
         _ => Err(format!(
-            "The stone width must be a number above 0 and at most {MAX_STONE_WIDTH_MM} mm."
+            "The girdle width must be a number above 0 and at most {MAX_STONE_WIDTH_MM} mm."
         )),
     }
 }

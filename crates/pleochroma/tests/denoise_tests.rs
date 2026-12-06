@@ -825,6 +825,51 @@ fn a_non_finite_texel_does_not_contaminate_its_neighbours() {
     }
 }
 
+/// A NaN or infinite depth, or a NaN normal, is neutral: the frame filters bit for bit like one
+/// whose guides there equal every neighbour's.
+#[test]
+fn a_non_finite_guide_texel_is_neutral() {
+    let width = 40;
+    let height = 40;
+    let len = width * height;
+    let mut rng = Xorshift32::new(0x5eed);
+    let color: Vec<Vec3> = (0..len)
+        .map(|_| Vec3::new(rng.next_f32(), rng.next_f32(), rng.next_f32()))
+        .collect();
+    let facet_id = vec![0i32; len];
+    let clean_depth = vec![1.0f32; len];
+    let clean_normal = vec![Vec3::Z; len];
+
+    let mut depth = clean_depth.clone();
+    depth[20 * width + 20] = f32::NAN;
+    depth[7 * width + 31] = f32::INFINITY;
+    let mut normal = clean_normal.clone();
+    normal[30 * width + 9] = Vec3::splat(f32::NAN);
+
+    let run = |depth: &[f32], normal: &[Vec3]| {
+        let inputs = GBuffers {
+            color: &color,
+            depth,
+            normal,
+            facet_id: &facet_id,
+            width,
+            height,
+            spp: 1,
+            path_sig: None,
+        };
+        AtrousDenoiser::new().denoise(&inputs, &AtrousParams::default())
+    };
+    let damaged = run(&depth, &normal);
+    let reference = run(&clean_depth, &clean_normal);
+    assert!(all_finite(&damaged));
+    for (i, (a, b)) in damaged.iter().zip(&reference).enumerate() {
+        let same = a.x.to_bits() == b.x.to_bits()
+            && a.y.to_bits() == b.y.to_bits()
+            && a.z.to_bits() == b.z.to_bits();
+        assert!(same, "pixel {i}: {a:?} vs {b:?}");
+    }
+}
+
 /// A pixel with a negative facet id is background: its value passes through every pass
 /// bit for bit, while the foreground beside it is still filtered.
 #[test]

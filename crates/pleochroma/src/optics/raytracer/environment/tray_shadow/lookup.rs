@@ -77,6 +77,8 @@ impl TrayShadowMap {
 
     /// Irradiance ratio at map coordinates and wavelength, interpolated over centres.
     /// Coordinates outside the map give exactly one, leaving the tray unchanged.
+    ///
+    /// `lambda_nm` must be finite: a NaN wavelength propagates through the clamp.
     #[must_use]
     pub fn factor_at(&self, uv: [f32; 2], lambda_nm: f32) -> f32 {
         if !uv.iter().all(|v| v.abs() <= 1.0) {

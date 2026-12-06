@@ -185,7 +185,7 @@ pub const STONE_GIRDLE_FROSTED_CHANGED: &str = "stone_girdle_frosted_changed";
 /// The Edge Rounding slider of the Stone tab changed the design (`gui/render/stone_effects.rs`).
 pub const STONE_EDGE_ROUNDING_CHANGED: &str = "stone_edge_rounding_changed";
 
-/// A Stone Width was set in the design from the Stone tab or the Preform tab
+/// A Girdle Width was set in the design from the Stone tab or the Preform tab
 /// (`gui/editor/callbacks/tier_actions/viewport_material.rs`).
 pub const STONE_WIDTH_SET: &str = "stone_width_set";
 

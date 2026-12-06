@@ -267,7 +267,7 @@ fn zero_tier_hint_condition_differs_from_the_empty_state_condition() {
 
 // --- the Stone tab is the design: no silent unlink, one stone width ---
 
-/// The Stone tab's width field and the Preform tab's Girdle Diameter field are one value:
+/// The Stone tab's width field and the Preform tab's Girdle Width field are one value:
 /// both go through `parse_yield_form` into `Edit::SetGirdleDiameterMm`, so the same text gives
 /// the same width (arithmetic included), and the design holds exactly that one number.
 #[test]

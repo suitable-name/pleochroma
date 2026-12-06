@@ -9,8 +9,11 @@
 
 use super::{VariantProvenance, built_in_variants, face_up_swatch_path};
 use crate::{
-    color::body_color::{Illuminant, body_colors, lab_to_lch},
-    optics::materials::AbsorptionUnit,
+    color::body_color::{Illuminant, body_colors, delta_e_2000, lab_to_lch},
+    optics::{
+        chromophore::{ChromophoreCatalogue, ColorRecipe, resolve},
+        materials::AbsorptionUnit,
+    },
 };
 
 /// `[L*, C*, h]` of the variant `key` at 7 mm, face-up.
@@ -66,6 +69,43 @@ fn more_manganese_turns_yellow_into_orange() {
         h_orange < h_yellow && l_orange < l_yellow,
         "orange (L* {l_orange:.1}, h {h_orange:.1}) must be darker and redder than yellow (L* {l_yellow:.1}, h {h_yellow:.1})"
     );
+}
+
+/// Each colored entry is the `nanosital` host's recipe at the amounts its sources name: the stored
+/// bands and the resolved ones give the same color at the face-up path, within one CIEDE2000 unit.
+#[test]
+fn each_colored_entry_matches_its_stated_recipe() {
+    // (variant key, [(element, amount in the host's input unit)])
+    let recipes: [(&str, &[(&str, f64)]); 6] = [
+        ("nanosital.ni_green", &[("Ni", 0.12)]),
+        ("nanosital.mn_yellow", &[("Mn", 0.6)]),
+        ("nanosital.mn_orange", &[("Mn", 3.0)]),
+        ("nanosital.au_red", &[("Au", 10.0)]),
+        ("nanosital.nd_er_pink", &[("Er", 2.0), ("Nd", 1.0)]),
+        ("nanosital.pr_yellow_green", &[("Pr", 2.0)]),
+    ];
+    let catalogue = ChromophoreCatalogue::global();
+    for (key, amounts) in recipes {
+        let variant = built_in_variants("Nanosital")
+            .into_iter()
+            .find(|v| v.key == key)
+            .unwrap_or_else(|| panic!("no variant {key}"));
+        let path = face_up_swatch_path(variant.unit, variant.reference_path_mm);
+        let mut recipe = ColorRecipe::new("nanosital", catalogue.data_version);
+        for (id, amount) in amounts {
+            assert!(recipe.set_amount(id, *amount), "{key}: {id}");
+        }
+        let (tensor, _) = resolve(&recipe, catalogue).unwrap_or_else(|e| panic!("{key}: {e:?}"));
+        let stored = body_colors(&variant.absorption, path, Illuminant::D65)
+            .unpolarised
+            .lab;
+        let resolved = body_colors(&tensor, path, Illuminant::D65).unpolarised.lab;
+        let de = delta_e_2000(stored, resolved);
+        assert!(
+            de <= 1.0,
+            "{key}: dE00 {de:.2} between the data and its recipe"
+        );
+    }
 }
 
 /// Every entry cites the GIA study and links the calibration record and is an estimate; the

@@ -152,8 +152,9 @@ pub struct FurnaceCheckResult {
     /// Two independent dispatches of `furnace_accumulate_main` against identical
     /// input, compared byte-for-byte.
     pub determinism_mismatches: usize,
-    /// Determinism sample count.
-    pub determinism_sample_count: usize,
+    /// Number of `f32` pixel-sum values compared by the determinism check (three per pixel), not a
+    /// sample count.
+    pub determinism_value_count: usize,
 }
 
 /// The comparison with the largest error in the furnace ulp check.
@@ -272,7 +273,7 @@ pub fn run(ctx: &crate::renderer::gpu::GpuContext) -> FurnaceCheckResult {
         cpu_relative_error,
         gpu_relative_error,
         determinism_mismatches,
-        determinism_sample_count: run1.len(),
+        determinism_value_count: run1.len(),
     }
 }
 
@@ -325,6 +326,12 @@ fn dispatch_furnace_samples(
 /// Compares every `(pixel, sample)` tuple's GPU result against
 /// [`cpu_furnace_xyz`], returning `(max_genuine_ulp, over_budget_count, argmax,
 /// cpu_mean)`. Pulled out of [`run`] to keep that function's line count down.
+///
+/// The CPU mean is accumulated in `f64`, like [`mean_of_interleaved_component`].
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the f64 mean of f32 samples is returned as a Vec3 of f32, the render precision"
+)]
 fn compare_per_tuple(
     gpu_persample: &[f32],
     total_tuples: usize,
@@ -332,13 +339,15 @@ fn compare_per_tuple(
     let mut max_ulp = 0u32;
     let mut argmax = None;
     let mut over_budget = 0usize;
-    let mut cpu_sum = Vec3::ZERO;
+    let mut cpu_sum = [0.0f64; 3];
     for idx in 0..total_tuples {
         let tuple = u32::try_from(idx).expect("pixels times samples is small");
         let pixel = tuple / NUM_SAMPLES;
         let sample = tuple % NUM_SAMPLES;
         let cpu_xyz = cpu_furnace_xyz(pixel, sample, L0);
-        cpu_sum += cpu_xyz;
+        cpu_sum[0] += f64::from(cpu_xyz.x);
+        cpu_sum[1] += f64::from(cpu_xyz.y);
+        cpu_sum[2] += f64::from(cpu_xyz.z);
         let gpu_xyz = Vec3::new(
             gpu_persample[idx * 3],
             gpu_persample[idx * 3 + 1],
@@ -367,7 +376,12 @@ fn compare_per_tuple(
             }
         }
     }
-    let cpu_mean = cpu_sum / (total_tuples as f32);
+    let n = total_tuples as f64;
+    let cpu_mean = Vec3::new(
+        (cpu_sum[0] / n) as f32,
+        (cpu_sum[1] / n) as f32,
+        (cpu_sum[2] / n) as f32,
+    );
     (max_ulp, over_budget, argmax, cpu_mean)
 }
 

@@ -122,12 +122,27 @@ mod tests {
         }
     }
 
-    /// Cross-check that `optics::raytracer::sample_studio_environment`, which the
-    /// metrics' illumination test and the renderer both read, derives its key/fill
-    /// directions from this same `StudioRig` construction: driving it with `dir` set
-    /// exactly to `rig.key_dir` must land on the key softbox's own peak-alignment term
-    /// (`key_dot == 1.0`), which only holds if the renderer is using this exact same
-    /// `key_dir` vector rather than an independently (and possibly drifted) recomputed one.
+    /// The fill pitch is `0.65 * light_pitch` clamped to `[0.15, 1.2]` radians.
+    #[test]
+    fn the_fill_pitch_is_clamped() {
+        let low = StudioRig::new(0.0, -0.5);
+        assert!(
+            (low.fill_dir.y - 0.15f32.sin()).abs() < 1e-6,
+            "{}",
+            low.fill_dir.y
+        );
+        let high = StudioRig::new(0.0, 3.0);
+        assert!(
+            (high.fill_dir.y - 1.2f32.sin()).abs() < 1e-6,
+            "{}",
+            high.fill_dir.y
+        );
+    }
+
+    /// Coarse cross-check that `optics::raytracer::sample_studio_environment`, which the
+    /// metrics' illumination test and the renderer both read, uses this rig: the radiance
+    /// along `rig.key_dir` exceeds the radiance in a direction turned 90 degrees away in
+    /// yaw. It does not pin an exact peak, only that the renderer follows this key direction.
     #[test]
     fn sample_studio_environment_peaks_exactly_along_this_rigs_key_direction() {
         let light_yaw = 0.3f32;

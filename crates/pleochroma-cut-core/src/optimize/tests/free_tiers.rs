@@ -13,7 +13,9 @@ use pleochroma::geometry::meet_solver::MeetConstraint;
 
 #[test]
 fn free_tier_indices_excludes_scale_reference_horizontal_and_vertical_tiers() {
-    let design = rbc_445();
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let free = free_tier_indices(&design);
     // The G-instructions on two tiers ("G TCP"/"G PCP") classify as MeetNamed/MeetExisting,
     // so the only ScaleReference tiers are the ones the fixture's bootstrap loop adds, one
@@ -46,7 +48,9 @@ fn free_tier_indices_excludes_scale_reference_horizontal_and_vertical_tiers() {
 
 #[test]
 fn a_table_or_a_culet_is_never_free_even_when_it_meets_something() {
-    let mut design = rbc_445();
+    let Some(mut design) = rbc_445() else {
+        return;
+    };
     // Tier 11 is the +0.0 table "E" (a meet-derived tier here); tier 1 is an ordinary
     // meet-derived pavilion tier, free until it is turned into a culet by giving it
     // the sign-negative zero that marks one.
@@ -60,7 +64,9 @@ fn a_table_or_a_culet_is_never_free_even_when_it_meets_something() {
 
 #[test]
 fn a_tier_at_exactly_the_vertical_bound_is_not_free_and_just_inside_it_is() {
-    let mut design = rbc_445();
+    let Some(mut design) = rbc_445() else {
+        return;
+    };
     // Tier 8 ("B") is a meet-derived crown tier.
     assert!(free_tier_indices(&design).contains(&8));
     design.tiers[8].angle_deg = candidate::MAX_SAFE_CANDIDATE_ANGLE_DEG;
@@ -71,13 +77,17 @@ fn a_tier_at_exactly_the_vertical_bound_is_not_free_and_just_inside_it_is() {
 
 #[test]
 fn a_freshly_imported_design_has_no_free_tiers() {
-    let imported = imported_rbc();
+    let Some(imported) = imported_rbc() else {
+        return;
+    };
     assert_eq!(free_tier_indices(&imported), Vec::<usize>::new());
 }
 
 #[test]
 fn the_default_options_ask_for_the_same_free_tiers_as_free_tier_indices() {
-    let design = rbc_445();
+    let Some(design) = rbc_445() else {
+        return;
+    };
     assert_eq!(
         free_tier_indices_with(&design, &OptimizeOptions::default()),
         free_tier_indices(&design)
@@ -88,7 +98,9 @@ fn the_default_options_ask_for_the_same_free_tiers_as_free_tier_indices() {
 
 #[test]
 fn an_anchored_tier_joins_the_free_set_only_with_vary_anchored_and_a_hinge() {
-    let imported = imported_rbc();
+    let Some(imported) = imported_rbc() else {
+        return;
+    };
     let hinge = DVec3::new(0.5, -0.3, 0.2);
     let mut options = OptimizeOptions::default();
     options.anchor_hinges.insert(0, hinge);
@@ -106,7 +118,9 @@ fn an_anchored_tier_joins_the_free_set_only_with_vary_anchored_and_a_hinge() {
 
 #[test]
 fn a_hinge_never_frees_a_horizontal_or_vertical_tier_or_a_non_finite_hinge() {
-    let imported = imported_rbc();
+    let Some(imported) = imported_rbc() else {
+        return;
+    };
     let mut options = OptimizeOptions {
         vary_anchored: true,
         ..OptimizeOptions::default()

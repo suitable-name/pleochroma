@@ -23,8 +23,8 @@ use pleochroma::{
 const PAVILION_MAIN: usize = 0;
 
 /// RBC-445 with its pavilion mains frosted.
-fn frosted_rbc() -> Design {
-    let mut design = rbc_445();
+fn frosted_rbc() -> Option<Design> {
+    let mut design = rbc_445()?;
     design
         .apply_edit(Edit::SetTierFrosting {
             index: PAVILION_MAIN,
@@ -32,7 +32,7 @@ fn frosted_rbc() -> Design {
         })
         .expect("the tier exists");
     assert!(design.has_frosting());
-    design
+    Some(design)
 }
 
 fn solved_and_planes(design: &Design) -> (Vec<SolvedTier>, Vec<(glam::DVec3, f64)>) {
@@ -43,7 +43,9 @@ fn solved_and_planes(design: &Design) -> (Vec<SolvedTier>, Vec<(glam::DVec3, f64
 
 #[test]
 fn an_unfrosted_design_has_no_finishes_and_scores_the_polished_stone_bit_for_bit() {
-    let design = rbc_445();
+    let Some(design) = rbc_445() else {
+        return;
+    };
     let material = GemMaterial::diamond();
     let (solved, planes) = solved_and_planes(&design);
     let gpu = objective::to_gpu_planes(&planes);
@@ -73,7 +75,9 @@ fn an_unfrosted_design_has_no_finishes_and_scores_the_polished_stone_bit_for_bit
 
 #[test]
 fn the_finishes_of_a_frosted_design_mark_exactly_the_frosted_planes() {
-    let design = frosted_rbc();
+    let Some(design) = frosted_rbc() else {
+        return;
+    };
     let (solved, planes) = solved_and_planes(&design);
     let gpu = objective::to_gpu_planes(&planes);
     let finishes = design.facet_finishes_from_solved(&solved, &gpu);
@@ -93,7 +97,9 @@ fn the_finishes_of_a_frosted_design_mark_exactly_the_frosted_planes() {
 
 #[test]
 fn the_frosted_girdle_flag_frosts_the_girdle_band_on_top_of_the_facets() {
-    let mut design = rbc_445();
+    let Some(mut design) = rbc_445() else {
+        return;
+    };
     let (solved, planes) = solved_and_planes(&design);
     let gpu = objective::to_gpu_planes(&planes);
     design.render_effects.girdle_frosted = true;
@@ -101,7 +107,9 @@ fn the_frosted_girdle_flag_frosts_the_girdle_band_on_top_of_the_facets() {
     assert!(girdle_only.contains(&FacetFinish::Frosted));
     assert!(girdle_only.contains(&FacetFinish::Polished));
 
-    let mut both = frosted_rbc();
+    let Some(mut both) = frosted_rbc() else {
+        return;
+    };
     both.render_effects.girdle_frosted = true;
     let with_both = both.facet_finishes_from_solved(&solved, &gpu);
     let frosted_count =
@@ -111,8 +119,12 @@ fn the_frosted_girdle_flag_frosts_the_girdle_band_on_top_of_the_facets() {
 
 #[test]
 fn a_frosted_design_is_scored_differently_from_the_polished_one_and_repeatably() {
-    let polished = rbc_445();
-    let frosted = frosted_rbc();
+    let Some(polished) = rbc_445() else {
+        return;
+    };
+    let Some(frosted) = frosted_rbc() else {
+        return;
+    };
     let material = GemMaterial::diamond();
     let weights = ObjectiveWeights::default();
     let score = |design: &Design| {
@@ -146,7 +158,9 @@ fn a_frosted_design_is_scored_differently_from_the_polished_one_and_repeatably()
 
 #[test]
 fn the_design_score_equals_the_direct_finished_stone_call() {
-    let design = frosted_rbc();
+    let Some(design) = frosted_rbc() else {
+        return;
+    };
     let material = GemMaterial::diamond();
     let weights = ObjectiveWeights::default();
     let (solved, planes) = solved_and_planes(&design);
@@ -180,8 +194,12 @@ fn the_design_score_equals_the_direct_finished_stone_call() {
 
 #[test]
 fn a_candidate_of_a_frosted_design_scores_the_frosted_stone() {
-    let polished = rbc_445();
-    let frosted = frosted_rbc();
+    let Some(polished) = rbc_445() else {
+        return;
+    };
+    let Some(frosted) = frosted_rbc() else {
+        return;
+    };
     let material = GemMaterial::diamond();
     let weights = ObjectiveWeights::default();
     let score_of = |design: &Design| {
@@ -218,7 +236,9 @@ fn a_candidate_of_a_frosted_design_scores_the_frosted_stone() {
 #[test]
 #[ignore = "frosted Full sweeps, see doc comment -- run with --release --ignored"]
 fn an_optimizer_run_on_a_frosted_design_is_deterministic() {
-    let design = frosted_rbc();
+    let Some(design) = frosted_rbc() else {
+        return;
+    };
     let material = GemMaterial::diamond();
     let config = OptimizeConfig {
         seed: 42,

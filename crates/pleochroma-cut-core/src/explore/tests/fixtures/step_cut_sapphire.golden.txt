@@ -1,6 +1,6 @@
 golden: Design Paths; floats have three decimals
 fixture: step_cut_sapphire
-explore_model_version: 1
+explore_model_version: 2
 pattern_model_version: 1
 tilt_rating_range_deg: 30
 scored_on: this computer
@@ -10,24 +10,24 @@ base.facet_count: 57
 base.girdle: Level
 base.floating: []
 base.figure.table_up.brilliance_pct: 40.909
-base.figure.table_up.fire_index: 8.351
+base.figure.table_up.fire_index: 8.361
 base.figure.table_up.scintillation_pct: 32.134
 base.figure.table_up.windowing_pct: 10.000
 base.figure.table_up.extinction_pct: 49.091
 base.figure.table_up.doubling_arcmin: 0.865
-base.figure.table_up.contrast: 16.549
+base.figure.table_up.contrast: 16.548
 base.figure.table_up.fire_and_scintillation_measured: true
-base.figure.pattern.center: lit=79.268 observer=20.732 dark=0.000 zone=[79.268, 0.000, 20.732] evenness=0.368 static=36.585 flip=9.756 grain=3.905 edge=6.074 spread_deg=2.934 virtual_facets=3 overhead_contrast=5.825
-base.figure.pattern.mid: lit=16.631 observer=82.942 dark=0.426 zone=[39.360, 0.000, 60.640] evenness=0.344 static=24.733 flip=30.490 grain=0.878 edge=12.500 spread_deg=2.744 virtual_facets=38 overhead_contrast=13.258
+base.figure.pattern.center: lit=79.268 observer=20.732 dark=0.000 zone=[79.268, 0.000, 20.732] evenness=0.368 static=36.585 flip=9.756 grain=3.905 edge=6.074 spread_deg=2.930 virtual_facets=3 overhead_contrast=5.825
+base.figure.pattern.mid: lit=16.631 observer=82.942 dark=0.426 zone=[39.359, 0.000, 60.641] evenness=0.344 static=24.733 flip=30.490 grain=0.878 edge=12.500 spread_deg=2.745 virtual_facets=38 overhead_contrast=13.258
 base.figure.pattern.rim: lit=45.632 observer=23.077 dark=31.291 zone=[41.059, 25.069, 33.872] evenness=0.984 static=47.979 flip=6.845 grain=0.269 edge=4.888 spread_deg=15.239 virtual_facets=140 overhead_contrast=6.875
-base.figure.pattern.face: lit=39.857 observer=42.857 dark=17.286 zone=[45.785, 11.409, 42.806] evenness=0.902 static=38.857 flip=15.107 grain=0.595 edge=7.712 spread_deg=8.889 virtual_facets=139 overhead_contrast=9.040
-base.figure.pattern_second_grid.center: lit=69.055 observer=24.756 dark=6.189 zone=[73.611, 0.000, 26.389] evenness=0.558 static=26.059 flip=15.472 grain=1.511 edge=9.756 spread_deg=1.640 virtual_facets=7 overhead_contrast=6.620
-base.figure.pattern_second_grid.mid: lit=21.692 observer=77.440 dark=0.868 zone=[39.526, 0.000, 60.474] evenness=0.412 static=34.924 flip=26.735 grain=0.645 edge=11.728 spread_deg=2.396 virtual_facets=52 overhead_contrast=11.514
+base.figure.pattern.face: lit=39.857 observer=42.857 dark=17.286 zone=[45.785, 11.409, 42.806] evenness=0.902 static=38.857 flip=15.107 grain=0.595 edge=7.712 spread_deg=8.888 virtual_facets=139 overhead_contrast=9.040
+base.figure.pattern_second_grid.center: lit=69.055 observer=24.756 dark=6.189 zone=[73.611, 0.000, 26.389] evenness=0.558 static=26.059 flip=15.472 grain=1.511 edge=9.756 spread_deg=1.635 virtual_facets=7 overhead_contrast=6.620
+base.figure.pattern_second_grid.mid: lit=21.692 observer=77.440 dark=0.868 zone=[39.525, 0.000, 60.475] evenness=0.412 static=34.924 flip=26.735 grain=0.645 edge=11.728 spread_deg=2.397 virtual_facets=52 overhead_contrast=11.514
 base.figure.pattern_second_grid.rim: lit=45.515 observer=22.356 dark=32.129 zone=[42.539, 24.086, 33.375] evenness=0.979 static=48.996 flip=6.203 grain=0.266 edge=4.604 spread_deg=15.237 virtual_facets=140 overhead_contrast=6.658
-base.figure.pattern_second_grid.face: lit=40.103 observer=41.278 dark=18.619 zone=[45.334, 11.021, 43.644] evenness=0.907 static=41.645 flip=14.200 grain=0.554 edge=8.021 spread_deg=8.752 virtual_facets=147 overhead_contrast=8.913
+base.figure.pattern_second_grid.face: lit=40.103 observer=41.278 dark=18.619 zone=[45.334, 11.021, 43.644] evenness=0.907 static=41.645 flip=14.200 grain=0.554 edge=8.021 spread_deg=8.751 virtual_facets=147 overhead_contrast=8.913
 base.figure.dark_pocket_pct: 0.000
 base.figure.small_tilt_windowing_pct: [6.522, 9.642, 23.616, 36.984]
-base.figure.tilt_means: brilliance=54.753 windowing=26.089 extinction=19.157
+base.figure.tilt_means: brilliance=54.753 windowing=26.090 extinction=19.157
 base.figure.tilt_rating_range_deg: 30
 base.figure.shape.volumetric_yield: 0.159
 base.figure.shape.carat_weight: none

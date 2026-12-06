@@ -541,7 +541,11 @@ mod tests {
     /// offset is 4-byte aligned and fits within the buffer.
     #[test]
     fn build_produces_a_structurally_valid_profile() {
-        for space in [ColorSpace::DisplayP3, ColorSpace::Rec2020] {
+        for space in [
+            ColorSpace::DisplayP3,
+            ColorSpace::Rec2020,
+            ColorSpace::AcesCg,
+        ] {
             let bytes = build(space);
 
             assert!(

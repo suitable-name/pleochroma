@@ -111,7 +111,7 @@ pub fn scenario_name_for(slug: &str, names: &[&str], wanted: &[String]) -> Strin
             .map(|letter| letter.to_ascii_lowercase())
             .collect()
     };
-    let named = wanted.iter().find(|argument| {
+    let picked = wanted.iter().find(|argument| {
         let folded = fold(argument.as_str());
         !folded.is_empty()
             && !plain.contains(argument.as_str())
@@ -119,7 +119,7 @@ pub fn scenario_name_for(slug: &str, names: &[&str], wanted: &[String]) -> Strin
                 .chain(names.iter().copied())
                 .any(|name| fold(name).contains(&folded))
     });
-    match named {
+    match picked {
         Some(argument) => format!("{plain} ({argument})"),
         None => plain,
     }

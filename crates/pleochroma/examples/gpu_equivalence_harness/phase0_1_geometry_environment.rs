@@ -426,7 +426,7 @@ fn report_furnace_check(ctx: &GpuContext) -> bool {
     );
     println!(
         "  determinism: {}/{} pixel-sum values differed between two runs",
-        result.determinism_mismatches, result.determinism_sample_count
+        result.determinism_mismatches, result.determinism_value_count
     );
     passed
 }

@@ -7,7 +7,9 @@
 
 use super::{
     EnvironmentSource, LightingPreset, environment_nee_pdf, hdr_rgb_at_exposure,
-    sample_environment_channel, sample_environment_channels, sample_environment_for_nee,
+    sample_environment_channel, sample_environment_channels, sample_environment_channels_at,
+    sample_environment_channels_at_with_bases, sample_environment_channels_with_bases,
+    sample_environment_for_nee,
 };
 use crate::renderer::env_map::EnvironmentMap;
 use glam::Vec3;
@@ -59,6 +61,23 @@ fn unit_exposure_returns_the_texel_and_others_scale_each_channel() {
         );
     }
     assert_eq!(hdr_rgb_at_exposure([1.0, 2.0, 4.0], 0.0), [0.0; 3]);
+}
+
+/// An all-black map gives zero radiance on every channel in every direction, and its pdf stays
+/// finite (the sampler's own degenerate case is `env_map_tests`).
+#[test]
+fn an_all_black_hdr_map_gives_zero_radiance_on_every_channel() {
+    let black = EnvironmentMap::from_rgb(16, 8, vec![[0.0; 3]; 128]).expect("a valid black map");
+    let env = EnvironmentSource::hdr(&black);
+    for i in 0..64u32 {
+        let y = 2.0f32.mul_add((i as f32 + 0.5) / 64.0, -1.0);
+        let radius = y.mul_add(-y, 1.0).max(0.0).sqrt();
+        let phi = i as f32 * (std::f32::consts::PI * (3.0 - 5.0_f32.sqrt()));
+        let dir = Vec3::new(radius * phi.cos(), y, radius * phi.sin());
+        let radiance = sample_environment_channels(env, dir, &LAMBDAS, None, Vec3::ZERO);
+        assert_eq!(radiance.map(f32::to_bits), [0.0f32; 8].map(f32::to_bits));
+        assert!(black.pdf(dir).is_finite(), "{dir:?}");
+    }
 }
 
 #[test]
@@ -190,4 +209,33 @@ fn the_exposure_scales_an_nee_draw_but_not_its_pdf() {
         drawn > 300,
         "the fixture's distribution draws almost everywhere: {drawn}"
     );
+}
+
+/// Shared spectral bases give the same bits as the one-shot lookup, with and without an origin.
+#[test]
+fn shared_bases_give_the_same_bits_as_the_one_shot_channel_lookups() {
+    let map = map();
+    let env = EnvironmentSource::hdr(&map);
+    let lambdas = [430.0f32, 515.0, 560.0, 610.0];
+    let bases = lambdas.map(crate::renderer::env_map::SpectralBasis::at);
+    for dir in DIRS {
+        let want = sample_environment_channels_at(env, Vec3::ZERO, dir, &lambdas, None, Vec3::Y);
+        let got = sample_environment_channels_at_with_bases(
+            env,
+            Vec3::ZERO,
+            dir,
+            &lambdas,
+            &bases,
+            None,
+            Vec3::Y,
+        );
+        let plain =
+            sample_environment_channels_with_bases(env, dir, &lambdas, &bases, None, Vec3::Y);
+        assert_eq!(got.map(f32::to_bits), want.map(f32::to_bits), "at {dir}");
+        assert_eq!(
+            plain.map(f32::to_bits),
+            want.map(f32::to_bits),
+            "plain {dir}"
+        );
+    }
 }

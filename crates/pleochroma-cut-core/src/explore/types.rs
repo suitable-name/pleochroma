@@ -696,6 +696,22 @@ pub const QUICK_SEEDS_PER_FAMILY: usize = 8;
 pub const QUICK_KEEP_PER_FAMILY: usize = 1;
 /// Quick: refinement evaluations per kept seed.
 pub const QUICK_REFINE_EVALUATIONS: usize = 0;
+/// Quick: seeds per family that get a probe refinement in step 1; 0 means none.
+pub const QUICK_PROBE_PER_FAMILY: usize = 0;
+/// Quick: evaluations of one probe refinement.
+pub const QUICK_PROBE_EVALUATIONS: usize = 0;
+/// Quick: the tiers a refinement may vary.
+pub const QUICK_REFINE_SCOPE: RefineScope = RefineScope::Seed;
+/// Quick: the most structural moves of one path in a run.
+pub const QUICK_STEPS: usize = 1;
+/// Quick: the designs carried on after steps 1 to 4.
+pub const QUICK_CARRY: [usize; MAX_STEPS - 1] = [0, 0, 0, 0];
+/// Quick: seeds per family when a carried design is expanded in step 2 or later.
+pub const QUICK_LATER_SEEDS_PER_FAMILY: usize = 0;
+/// Quick: probe refinements per carried design in step 2 or later.
+pub const QUICK_LATER_PROBE_PER_DESIGN: usize = 0;
+/// Quick: children kept per carried design in step 2 or later.
+pub const QUICK_LATER_KEEP_PER_DESIGN: usize = 0;
 /// Quick: the most gate checks (one solve and one meet walk each).
 pub const QUICK_GATE_CHECKS: usize = 48;
 /// Quick: the screening budget in units (one unit is one core pose, 900 traces).
@@ -719,20 +735,63 @@ pub const STANDARD_SEEDS_PER_FAMILY: usize = 20;
 pub const STANDARD_KEEP_PER_FAMILY: usize = 2;
 /// Standard: refinement evaluations per kept seed.
 pub const STANDARD_REFINE_EVALUATIONS: usize = 60;
+/// Standard: seeds per family that get a probe refinement in step 1.
+///
+/// Start value until the calibration.
+pub const STANDARD_PROBE_PER_FAMILY: usize = 4;
+/// Standard: evaluations of one probe refinement.
+///
+/// Start value until the calibration.
+pub const STANDARD_PROBE_EVALUATIONS: usize = 20;
+/// Standard: the tiers a refinement may vary.
+///
+/// Start value until the calibration.
+pub const STANDARD_REFINE_SCOPE: RefineScope = RefineScope::Blocks;
+/// Standard: the most structural moves of one path in a run.
+///
+/// Start value until the calibration.
+pub const STANDARD_STEPS: usize = 3;
+/// Standard: the designs carried on after steps 1 to 4.
+///
+/// Start value until the calibration.
+pub const STANDARD_CARRY: [usize; MAX_STEPS - 1] = [6, 4, 0, 0];
+/// Standard: seeds per family when a carried design is expanded in step 2 or later.
+///
+/// Start value until the calibration.
+pub const STANDARD_LATER_SEEDS_PER_FAMILY: usize = 8;
+/// Standard: probe refinements per carried design in step 2 or later.
+///
+/// Start value until the calibration.
+pub const STANDARD_LATER_PROBE_PER_DESIGN: usize = 6;
+/// Standard: children kept per carried design in step 2 or later.
+///
+/// Start value until the calibration.
+pub const STANDARD_LATER_KEEP_PER_DESIGN: usize = 2;
 /// Standard: the most gate checks.
-pub const STANDARD_GATE_CHECKS: usize = 240;
+///
+/// Start value until the calibration. Step 1 keeps 18 seeds per family at 12 families: the
+/// earlier 240 checks less a reserve of 12 * 2 = 24 for the kept seeds leave 216. Each probe result
+/// and each finished refinement is gated once, so the reserve is now 12 * (4 + 2) = 72, and 216 + 72
+/// = 288.
+pub const STANDARD_GATE_CHECKS: usize = 288;
 /// Standard: the screening budget in units.
 pub const STANDARD_SCREENING_UNITS: u32 = 3_360;
-/// Standard: the refinement budget in units.
-pub const STANDARD_REFINEMENT_UNITS: u32 = 20_160;
-/// Standard: the most solves refinement may spend.
-pub const STANDARD_REFINEMENT_SOLVES: u32 = 1_440;
-/// Standard: the final scoring budget in units, at the default rating range.
-pub const STANDARD_FINAL_SCORING_UNITS: u32 = 8_120;
-/// Standard: the total optics in units at the default rating range.
-pub const STANDARD_TOTAL_UNITS: u32 = 32_000;
+/// Standard: the refinement budget in units, step 1 with its probes.
+///
+/// 1,920 solves of 14 units: 12 * 4 probes of 20 evaluations and 12 * 2 kept seeds of 40 more.
+pub const STANDARD_REFINEMENT_UNITS: u32 = 26_880;
+/// Standard: the most solves refinement may spend in step 1.
+pub const STANDARD_REFINEMENT_SOLVES: u32 = 1_920;
+/// Standard: the final scoring budget in units, at the default rating range (30 finalists).
+pub const STANDARD_FINAL_SCORING_UNITS: u32 = 10_140;
+/// Standard: the total optics in units at the default rating range, every step included.
+///
+/// [`ExploreBudget::estimated_units`] gives 86,896.
+pub const STANDARD_TOTAL_UNITS: u32 = 87_000;
 /// Standard: the total optics in units when the tilt is rated over the wide range.
-pub const STANDARD_TOTAL_UNITS_WIDE: u32 = 44_000;
+///
+/// [`ExploreBudget::estimated_units`] gives 106,699.
+pub const STANDARD_TOTAL_UNITS_WIDE: u32 = 107_000;
 
 /// Thorough: the most families tried.
 pub const THOROUGH_FAMILIES: usize = 12;
@@ -742,20 +801,62 @@ pub const THOROUGH_SEEDS_PER_FAMILY: usize = 40;
 pub const THOROUGH_KEEP_PER_FAMILY: usize = 3;
 /// Thorough: refinement evaluations per kept seed.
 pub const THOROUGH_REFINE_EVALUATIONS: usize = 150;
+/// Thorough: seeds per family that get a probe refinement in step 1.
+///
+/// Start value until the calibration.
+pub const THOROUGH_PROBE_PER_FAMILY: usize = 6;
+/// Thorough: evaluations of one probe refinement.
+///
+/// Start value until the calibration.
+pub const THOROUGH_PROBE_EVALUATIONS: usize = 30;
+/// Thorough: the tiers a refinement may vary.
+///
+/// Start value until the calibration.
+pub const THOROUGH_REFINE_SCOPE: RefineScope = RefineScope::Blocks;
+/// Thorough: the most structural moves of one path in a run.
+///
+/// Start value until the calibration.
+pub const THOROUGH_STEPS: usize = 5;
+/// Thorough: the designs carried on after steps 1 to 4.
+///
+/// Start value until the calibration.
+pub const THOROUGH_CARRY: [usize; MAX_STEPS - 1] = [8, 6, 4, 2];
+/// Thorough: seeds per family when a carried design is expanded in step 2 or later.
+///
+/// Start value until the calibration.
+pub const THOROUGH_LATER_SEEDS_PER_FAMILY: usize = 12;
+/// Thorough: probe refinements per carried design in step 2 or later.
+///
+/// Start value until the calibration.
+pub const THOROUGH_LATER_PROBE_PER_DESIGN: usize = 8;
+/// Thorough: children kept per carried design in step 2 or later.
+///
+/// Start value until the calibration.
+pub const THOROUGH_LATER_KEEP_PER_DESIGN: usize = 2;
 /// Thorough: the most gate checks.
-pub const THOROUGH_GATE_CHECKS: usize = 480;
+///
+/// Start value until the calibration. Step 1 keeps 37 seeds per family at 12 families: the earlier
+/// 480 checks less a reserve of 12 * 3 = 36 leave 444. The reserve is now 12 * (6 + 3) = 108, and
+/// 444 + 108 = 552.
+pub const THOROUGH_GATE_CHECKS: usize = 552;
 /// Thorough: the screening budget in units.
 pub const THOROUGH_SCREENING_UNITS: u32 = 6_720;
-/// Thorough: the refinement budget in units.
-pub const THOROUGH_REFINEMENT_UNITS: u32 = 75_600;
-/// Thorough: the most solves refinement may spend.
-pub const THOROUGH_REFINEMENT_SOLVES: u32 = 5_400;
-/// Thorough: the final scoring budget in units, at the default rating range.
-pub const THOROUGH_FINAL_SCORING_UNITS: u32 = 12_170;
-/// Thorough: the total optics in units at the default rating range.
-pub const THOROUGH_TOTAL_UNITS: u32 = 95_000;
+/// Thorough: the refinement budget in units, step 1 with its probes.
+///
+/// 6,480 solves of 14 units: 12 * 6 probes of 30 evaluations and 12 * 3 kept seeds of 120 more.
+pub const THOROUGH_REFINEMENT_UNITS: u32 = 90_720;
+/// Thorough: the most solves refinement may spend in step 1.
+pub const THOROUGH_REFINEMENT_SOLVES: u32 = 6_480;
+/// Thorough: the final scoring budget in units, at the default rating range (48 finalists).
+pub const THOROUGH_FINAL_SCORING_UNITS: u32 = 16_224;
+/// Thorough: the total optics in units at the default rating range, every step included.
+///
+/// [`ExploreBudget::estimated_units`] gives 297,876.
+pub const THOROUGH_TOTAL_UNITS: u32 = 298_000;
 /// Thorough: the total optics in units when the tilt is rated over the wide range.
-pub const THOROUGH_TOTAL_UNITS_WIDE: u32 = 113_000;
+///
+/// [`ExploreBudget::estimated_units`] gives 331,203.
+pub const THOROUGH_TOTAL_UNITS_WIDE: u32 = 331_000;
 
 /// The three run sizes of blueprint 4.5.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -780,6 +881,39 @@ impl BudgetPreset {
     }
 }
 
+/// The most structural moves one path may hold in a run.
+pub const MAX_STEPS: usize = 5;
+
+/// The designs carried on after step 1 when a budget without any asks for more steps.
+///
+/// Start value until the calibration.
+pub const CARRY_START: usize = 6;
+
+/// The fewest designs a deeper step carries on while the carry shrinks.
+///
+/// Start value until the calibration.
+pub const CARRY_FLOOR: usize = 2;
+
+/// `units` rounded to the nearest 1,000.
+const fn round_to_thousand(units: u32) -> u32 {
+    units.saturating_add(500) / 1_000 * 1_000
+}
+
+/// Which tiers a refinement may vary.
+///
+/// The tiers a move made or changed keep the full span of the refinement; the other tiers a wider
+/// scope adds get a narrower one. Anchored tiers vary about their hinges in every scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RefineScope {
+    /// The seed's own refinement tiers: the new or changed tiers and their direct meet partners.
+    Seed,
+    /// The seed's tiers plus every variable tier of the blocks the move touched (crown, pavilion,
+    /// girdle).
+    Blocks,
+    /// Every variable tier of the stone; Advanced only, no preset uses it.
+    Stone,
+}
+
 /// How much one run may spend (blueprint 4.5). The Advanced interface shows and edits the numbers.
 ///
 /// A unit is one core pose of 900 traces. All figures are start values until the owner's
@@ -792,15 +926,31 @@ pub struct ExploreBudget {
     pub seeds_per_family: usize,
     /// Seeds kept per family after screening (never fewer than one per family with a survivor).
     pub keep_per_family: usize,
-    /// Refinement evaluations per kept seed; 0 skips refinement.
+    /// Seeds per family that get a probe refinement in step 1; 0 means none.
+    pub probe_per_family: usize,
+    /// Evaluations of one probe refinement.
+    pub probe_evaluations: usize,
+    /// Refinement evaluations per kept seed in total, the probe included; 0 skips refinement.
     pub refine_evaluations: usize,
+    /// The tiers a refinement may vary.
+    pub refine_scope: RefineScope,
+    /// The most structural moves of one path in this run, 1 to [`MAX_STEPS`].
+    pub steps: usize,
+    /// The designs carried on after steps 1 to 4; entries past `steps - 1` are 0.
+    pub carry: [usize; MAX_STEPS - 1],
+    /// Seeds per family of a carried design in step 2 and later.
+    pub later_seeds_per_family: usize,
+    /// Probe refinements per carried design in step 2 and later.
+    pub later_probe_per_design: usize,
+    /// Children kept per carried design in step 2 and later.
+    pub later_keep_per_design: usize,
     /// The most gate checks, one solve and one meet walk each.
     pub gate_checks: usize,
     /// The screening budget in units.
     pub screening_units: u32,
-    /// The refinement budget in units.
+    /// The refinement budget in units, step 1 with its probes.
     pub refinement_units: u32,
-    /// The most solves refinement may spend.
+    /// The most solves refinement may spend in step 1.
     pub refinement_solves: u32,
     /// The final scoring budget in units, at the default rating range.
     pub final_scoring_units: u32,
@@ -818,7 +968,15 @@ impl ExploreBudget {
             families: QUICK_FAMILIES,
             seeds_per_family: QUICK_SEEDS_PER_FAMILY,
             keep_per_family: QUICK_KEEP_PER_FAMILY,
+            probe_per_family: QUICK_PROBE_PER_FAMILY,
+            probe_evaluations: QUICK_PROBE_EVALUATIONS,
             refine_evaluations: QUICK_REFINE_EVALUATIONS,
+            refine_scope: QUICK_REFINE_SCOPE,
+            steps: QUICK_STEPS,
+            carry: QUICK_CARRY,
+            later_seeds_per_family: QUICK_LATER_SEEDS_PER_FAMILY,
+            later_probe_per_design: QUICK_LATER_PROBE_PER_DESIGN,
+            later_keep_per_design: QUICK_LATER_KEEP_PER_DESIGN,
             gate_checks: QUICK_GATE_CHECKS,
             screening_units: QUICK_SCREENING_UNITS,
             refinement_units: QUICK_REFINEMENT_UNITS,
@@ -836,7 +994,15 @@ impl ExploreBudget {
             families: STANDARD_FAMILIES,
             seeds_per_family: STANDARD_SEEDS_PER_FAMILY,
             keep_per_family: STANDARD_KEEP_PER_FAMILY,
+            probe_per_family: STANDARD_PROBE_PER_FAMILY,
+            probe_evaluations: STANDARD_PROBE_EVALUATIONS,
             refine_evaluations: STANDARD_REFINE_EVALUATIONS,
+            refine_scope: STANDARD_REFINE_SCOPE,
+            steps: STANDARD_STEPS,
+            carry: STANDARD_CARRY,
+            later_seeds_per_family: STANDARD_LATER_SEEDS_PER_FAMILY,
+            later_probe_per_design: STANDARD_LATER_PROBE_PER_DESIGN,
+            later_keep_per_design: STANDARD_LATER_KEEP_PER_DESIGN,
             gate_checks: STANDARD_GATE_CHECKS,
             screening_units: STANDARD_SCREENING_UNITS,
             refinement_units: STANDARD_REFINEMENT_UNITS,
@@ -854,7 +1020,15 @@ impl ExploreBudget {
             families: THOROUGH_FAMILIES,
             seeds_per_family: THOROUGH_SEEDS_PER_FAMILY,
             keep_per_family: THOROUGH_KEEP_PER_FAMILY,
+            probe_per_family: THOROUGH_PROBE_PER_FAMILY,
+            probe_evaluations: THOROUGH_PROBE_EVALUATIONS,
             refine_evaluations: THOROUGH_REFINE_EVALUATIONS,
+            refine_scope: THOROUGH_REFINE_SCOPE,
+            steps: THOROUGH_STEPS,
+            carry: THOROUGH_CARRY,
+            later_seeds_per_family: THOROUGH_LATER_SEEDS_PER_FAMILY,
+            later_probe_per_design: THOROUGH_LATER_PROBE_PER_DESIGN,
+            later_keep_per_design: THOROUGH_LATER_KEEP_PER_DESIGN,
             gate_checks: THOROUGH_GATE_CHECKS,
             screening_units: THOROUGH_SCREENING_UNITS,
             refinement_units: THOROUGH_REFINEMENT_UNITS,
@@ -863,6 +1037,94 @@ impl ExploreBudget {
             total_units: THOROUGH_TOTAL_UNITS,
             total_units_wide: THOROUGH_TOTAL_UNITS_WIDE,
         }
+    }
+
+    /// This budget with `steps` structural moves per path, kept between 1 and [`MAX_STEPS`].
+    ///
+    /// Carry entries past the preset's last non-zero one continue the shrink with
+    /// `max(2, previous * 2 / 3)`; a preset without any (Quick) starts at 6. Entries at or past
+    /// `steps - 1` are 0. Later-step counts that are 0 take Standard's values when `steps` is
+    /// above 1. When the depth changes, the stored totals follow [`Self::estimated_units`],
+    /// rounded to the nearest 1,000.
+    #[must_use]
+    pub const fn with_steps(mut self, steps: usize) -> Self {
+        let before = self;
+        let steps = if steps < 1 {
+            1
+        } else if steps > MAX_STEPS {
+            MAX_STEPS
+        } else {
+            steps
+        };
+        self.steps = steps;
+        let last = MAX_STEPS - 1;
+        let mut filled = 0;
+        let mut at = 0;
+        while at < last {
+            if self.carry[at] > 0 {
+                filled = at + 1;
+            }
+            at += 1;
+        }
+        if filled == 0 && steps > 1 {
+            self.carry[0] = CARRY_START;
+            filled = 1;
+        }
+        if filled > 0 {
+            let mut at = filled;
+            while at < last {
+                let shrunk = self.carry[at - 1] * 2 / 3;
+                self.carry[at] = if shrunk < CARRY_FLOOR {
+                    CARRY_FLOOR
+                } else {
+                    shrunk
+                };
+                at += 1;
+            }
+        }
+        let mut at = 0;
+        while at < last {
+            if at + 1 >= steps {
+                self.carry[at] = 0;
+            }
+            at += 1;
+        }
+        if steps > 1 {
+            if self.later_seeds_per_family == 0 {
+                self.later_seeds_per_family = STANDARD_LATER_SEEDS_PER_FAMILY;
+            }
+            if self.later_probe_per_design == 0 {
+                self.later_probe_per_design = STANDARD_LATER_PROBE_PER_DESIGN;
+            }
+            if self.later_keep_per_design == 0 {
+                self.later_keep_per_design = STANDARD_LATER_KEEP_PER_DESIGN;
+            }
+        }
+        if !self.same_depth(&before) {
+            self.total_units =
+                round_to_thousand(self.estimated_units(PATHS_TILT_RATING_DEFAULT_DEG));
+            self.total_units_wide = round_to_thousand(self.estimated_units(TILT_RATING_WIDE_DEG));
+        }
+        self
+    }
+
+    /// Whether `other` has the same depth: steps, carry and the later-step counts.
+    const fn same_depth(&self, other: &Self) -> bool {
+        if self.steps != other.steps
+            || self.later_seeds_per_family != other.later_seeds_per_family
+            || self.later_probe_per_design != other.later_probe_per_design
+            || self.later_keep_per_design != other.later_keep_per_design
+        {
+            return false;
+        }
+        let mut at = 0;
+        while at < MAX_STEPS - 1 {
+            if self.carry[at] != other.carry[at] {
+                return false;
+            }
+            at += 1;
+        }
+        true
     }
 
     /// The total optics in units for a run that rates the tilt over `tilt_rating_range_deg`.
@@ -1053,6 +1315,10 @@ pub struct ExploreProgress {
     pub done: usize,
     /// Work in this stage; known per stage.
     pub total: usize,
+    /// The step of the run this report belongs to, counted from 1.
+    pub step: usize,
+    /// The steps the run goes up to; 1 for a run of single moves.
+    pub steps: usize,
 }
 
 /// What the caller hands a run to watch and to stop it (blueprint 7.2).
@@ -1136,6 +1402,23 @@ pub struct Cost {
     pub cost: f32,
 }
 
+/// One structural move of a path and the design it led to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PathStep {
+    /// The family of the move.
+    pub family: MoveFamily,
+    /// What the move did.
+    pub params: MoveParams,
+    /// The design after this step.
+    pub design: Design,
+    /// The path utility of the design against the run's base.
+    pub utility: f32,
+    /// Whether `utility` comes from a full score (else from screening).
+    pub full_figures: bool,
+    /// The figures of the design, when it was scored in full.
+    pub figures: Option<PathFigures>,
+}
+
 /// One continuation a run found (blueprint 7.2).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Path {
@@ -1149,6 +1432,11 @@ pub struct Path {
     pub params: MoveParams,
     /// Every move from the first run's base to this path, the last one included.
     pub chain: Vec<MoveParams>,
+    /// One entry per move of THIS run; a one-step path has one.
+    ///
+    /// `chain` keeps its meaning (every move since the first run's base); `params` and `family`
+    /// name the last step.
+    pub steps: Vec<PathStep>,
     /// The complete design, applied through a replacement edit.
     pub design: Design,
     /// The weakness the path addresses.
@@ -1208,6 +1496,8 @@ pub struct FamilyTried {
     pub too_sensitive: usize,
     /// Seeds dropped because they were worse than the base design.
     pub worse: usize,
+    /// Children dropped because their stone was seen before in the run.
+    pub same_as_earlier: usize,
     /// Paths of the family in the result.
     pub shown: usize,
 }
@@ -1223,6 +1513,7 @@ impl FamilyTried {
             gate_failures: BTreeMap::new(),
             too_sensitive: 0,
             worse: 0,
+            same_as_earlier: 0,
             shown: 0,
         }
     }
@@ -1237,6 +1528,7 @@ impl FamilyTried {
             gate_failures: BTreeMap::new(),
             too_sensitive: 0,
             worse: 0,
+            same_as_earlier: 0,
             shown: 0,
         }
     }

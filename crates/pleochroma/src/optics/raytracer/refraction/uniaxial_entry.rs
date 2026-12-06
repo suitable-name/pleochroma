@@ -11,6 +11,7 @@ use super::{
     },
     direction_matches,
     exit_split::{EntryLeaf, deposit_entry_leaf, restore_densities},
+    geometry::snell_sin2_t,
 };
 use crate::optics::{
     birefringence::BirefringenceParams,
@@ -183,14 +184,14 @@ pub(super) fn apply_uniaxial_entry_bounce(
         p_o_hero
     };
 
-    // Geometry: bit-identical to apply_refract_bounce's own non-biaxial branch.
+    // Geometry: the same Snell helper as apply_refract_bounce's own non-biaxial branch.
     let n2_hero_dir = if use_extraordinary {
         geo.n2
     } else {
         geo.n_o_hero
     };
     let eta_dir = geo.n1 / n2_hero_dir;
-    let sin2_t_dir = (eta_dir * eta_dir * geo.cos_i.mul_add(-geo.cos_i, 1.0)).min(1.0);
+    let sin2_t_dir = snell_sin2_t(eta_dir, geo.cos_i).min(1.0);
     let cos_t_dir = (1.0 - sin2_t_dir).max(0.0).sqrt();
     let refr_wave_dir =
         (eta_dir * k_hat + f32::mul_add(eta_dir, geo.cos_i, -cos_t_dir) * normal).normalize();
@@ -420,7 +421,7 @@ fn apply_uniaxial_entry_transmit_channels(
         } else {
             n_o_k
         };
-        let sin2_t_k = (geo.n1 / n2k_dir).powi(2) * geo.cos_i.mul_add(-geo.cos_i, 1.0);
+        let sin2_t_k = snell_sin2_t(geo.n1 / n2k_dir, geo.cos_i);
         if sin2_t_k > 1.0 {
             stokes[k] = stokes[k].scale(0.0);
             path_pdf[k] = 0.0;

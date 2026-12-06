@@ -11,7 +11,8 @@ use super::{
 };
 use pleochroma::{color::metrics::PATHS_TILT_RATING_DEFAULT_DEG, geometry::meet_solver::Block};
 use pleochroma_cut_core::explore::{
-    BudgetPreset, DEFAULT_MAX_PATHS, ExploreOptions, MAX_PATHS, MoveFamily, TILT_RATING_WIDE_DEG,
+    BudgetPreset, DEFAULT_MAX_PATHS, ExploreOptions, MAX_PATHS, MAX_STEPS, MoveFamily,
+    TILT_RATING_WIDE_DEG,
 };
 use pleochroma_editor::optimize_view::parse_seed;
 use std::{collections::BTreeSet, path::PathBuf};
@@ -24,6 +25,14 @@ fn parse_budget_word(word: &str) -> Result<BudgetPreset, String> {
         .find(|(known, _)| *known == lower)
         .map(|(_, preset)| *preset)
         .ok_or_else(|| format!("unknown run size {word:?} (expected quick, standard or thorough)"))
+}
+
+/// The step count a `--steps` value names, 1 to the most moves one path holds.
+fn parse_steps(text: &str) -> Result<usize, String> {
+    parse_count("--steps", text)
+        .ok()
+        .filter(|count| (1..=MAX_STEPS).contains(count))
+        .ok_or_else(|| format!("--steps needs a whole number from 1 to {MAX_STEPS}, got {text:?}"))
 }
 
 /// The range a `--rate-tilt` value names: 30 or 90 degrees.
@@ -109,6 +118,7 @@ pub(super) fn parse_explore(args: &[String]) -> Result<Command, String> {
     let mut designs = Vec::new();
     let mut material = None;
     let mut budget = BudgetPreset::Standard;
+    let mut steps = None;
     let mut rate_tilt_deg = PATHS_TILT_RATING_DEFAULT_DEG;
     let mut paths = DEFAULT_MAX_PATHS;
     let mut seed = 0_u64;
@@ -126,6 +136,7 @@ pub(super) fn parse_explore(args: &[String]) -> Result<Command, String> {
                 set_material(&mut material, MaterialArg::Ri(ri))?;
             }
             "--budget" => budget = parse_budget_word(cursor.value("--budget")?)?,
+            "--steps" => steps = Some(parse_steps(cursor.value("--steps")?)?),
             "--rate-tilt" => rate_tilt_deg = parse_rate_tilt(cursor.value("--rate-tilt")?)?,
             "--paths" => paths = parse_paths(cursor.value("--paths")?)?,
             "--seed" => seed = parse_seed(cursor.value("--seed")?)?,
@@ -179,6 +190,7 @@ pub(super) fn parse_explore(args: &[String]) -> Result<Command, String> {
         design,
         material,
         budget,
+        steps,
         rate_tilt_deg,
         paths,
         seed,

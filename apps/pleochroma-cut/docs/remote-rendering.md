@@ -5,9 +5,11 @@ configured remote, and how denoising and the TLS connection are handled across t
 handoff. For everything else see [the README](../README.md); for the
 `RemoteEndpoint` configuration itself see [settings.md](settings.md).
 
-## Protocol 46: Update the Whole Fleet Together
+## Protocol 47: Update the Whole Fleet Together
 
-The current protocol is **46**. It adds the remote-administration roles, the shader warm-up
+The current protocol is **47**. It adds batch credits: a worker grants each connection a number
+of preview pictures it may have outstanding and returns each picture as soon as it is done.
+Protocol 46 added the remote-administration roles, the shader warm-up
 progress a worker reports while it prepares, the RI range request that lets the Compute
 RI Ranges batch run on a worker, and the pattern-score request that lets a worker rate the
 finalists of Design Paths (the figures by region and the tilt profile of a stone already
@@ -56,7 +58,7 @@ the Stone Shadow's map itself, for the posed stone.
 Beam tracing is retired and is an optional build feature (`beam`, for example `cargo build -p
 pleochroma-worker --features beam`). Only builds with the feature send or render beam tiles.
 The wire definition (`BeamTileRequest`, `StreamEvent::BeamTiles`) is in every build, so beam
-and standard builds of protocol 46 pair at the handshake. A worker or coordinator built
+and standard builds of protocol 47 pair at the handshake. A worker or coordinator built
 without the feature answers every `BeamTileRequest` with `StreamEvent::Error` (code
 `UNSUPPORTED_REQUEST`, 5) and keeps the connection; a standard coordinator does not forward
 beam tiles. A beam build of the app treats that error like a lost worker: the tiles move to

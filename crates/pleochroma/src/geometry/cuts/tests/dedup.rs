@@ -202,6 +202,25 @@ fn an_index_listed_twice_survives_as_exactly_one_plane() {
     }
 }
 
+/// A tier repeating one of an earlier tier's planes: the boundaries stay contiguous and end
+/// at the output length, and the provenance lists the repeat under the first plane.
+#[test]
+fn tier_boundaries_and_provenance_follow_a_repeated_plane_across_tiers() {
+    let text = "GemCad 5.0\ng 96 0.0\ny 1 n\nI 1.54\nH Test\n\
+                a 41.000000 0.5 0 24\n\
+                a 41.000000 0.5 24 48\n";
+    let schedule = parse_asc(text).expect("valid .asc text");
+    let total = StandardGemCuts::from_asc_schedule(&schedule).len();
+    assert_eq!(total, 3, "index 24 repeats across the two tiers");
+
+    let boundaries = StandardGemCuts::asc_tier_plane_boundaries(&schedule, 0.0);
+    assert_eq!(boundaries, vec![2, 3]);
+    assert_eq!(boundaries.last().copied(), Some(total));
+
+    let provenance = StandardGemCuts::asc_plane_provenance(&schedule);
+    assert_eq!(provenance, vec![vec![0, 1], vec![1, 2]]);
+}
+
 /// The coincidence rule is about direction only: it normalises in `f64`, never
 /// matches a zero normal, and separates directions a degree apart.
 #[test]

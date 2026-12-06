@@ -748,7 +748,7 @@ pub fn sample_studio_environment_with_rig_shadow(
 /// (`rho * E_rig / pi`, see `tray.rs`), seen below the horizon in place of the preset's own
 /// ground. `0.0` is As Lit and is bit-identical to the unsuffixed entry point.
 #[must_use]
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "the unsuffixed entry point plus the tray, kept flat to mirror its WGSL twin"
 )]
@@ -839,7 +839,7 @@ pub fn sample_studio_environment_with_rig_spec_power_shadow(
 /// `tray` is [`EnvironmentSource::Studio`]'s `backdrop` (radiance at exposure 1, see
 /// `tray.rs`); `0.0` is As Lit and bit-identical to the unsuffixed entry point.
 #[must_use]
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "the unsuffixed entry point plus the tray, kept flat to mirror its WGSL twin"
 )]
@@ -891,7 +891,7 @@ pub fn sample_studio_environment_with_rig_spec_power_tray(
 /// [`sample_studio_environment_with_rig_shadow_tray`] up to Planck rounding, so comparisons
 /// with separately evaluated channels need a small tolerance.
 #[must_use]
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "the single-wavelength entry's parameters plus the lambda array and the tray"
 )]
@@ -1027,6 +1027,13 @@ pub fn sample_environment_channels<const N: usize>(
 /// Panics when `environment` is `Studio` and `studio_rig` is `None`, as
 /// [`sample_environment_channel`] does.
 #[must_use]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the tests' one-shot reference; production uses `sample_environment_channels_at_with_bases`"
+    )
+)]
 pub fn sample_environment_channels_at<const N: usize>(
     environment: EnvironmentSource<'_>,
     origin: Vec3,
@@ -1035,6 +1042,95 @@ pub fn sample_environment_channels_at<const N: usize>(
     studio_rig: Option<&crate::optics::studio_rig::StudioRig>,
     observer: Vec3,
 ) -> [f32; N] {
+    if let Some(lit) = studio_tray_channels(environment, origin, dir, lambdas, studio_rig, observer)
+    {
+        return lit;
+    }
+    sample_environment_channels(environment, dir, lambdas, studio_rig, observer)
+}
+
+/// [`sample_environment_channels`] with the spectral bases of `lambdas` already built.
+///
+/// `bases[k]` must be `SpectralBasis::at(lambdas[k])`. An HDR map then converts each channel with
+/// `bases[k].radiance(rgb)` instead of rebuilding the basis on every call; that equals
+/// `rgb_to_spectral_radiance(rgb, lambdas[k])` bit for bit, so the result is bit-identical to
+/// [`sample_environment_channels`]. A Studio source ignores `bases`.
+///
+/// # Panics
+///
+/// Panics when `environment` is `Studio` and `studio_rig` is `None`, as
+/// [`sample_environment_channels`] does.
+#[inline]
+pub fn sample_environment_channels_with_bases<const N: usize>(
+    environment: EnvironmentSource<'_>,
+    dir: Vec3,
+    lambdas: &[f32; N],
+    bases: &[crate::renderer::env_map::SpectralBasis; N],
+    studio_rig: Option<&crate::optics::studio_rig::StudioRig>,
+    observer: Vec3,
+) -> [f32; N] {
+    debug_assert!(
+        // A NaN wavelength (a NaN hero draw) has NaN bases, which never compare equal.
+        (0..N).all(|k| lambdas[k].is_nan()
+            || bases[k] == crate::renderer::env_map::SpectralBasis::at(lambdas[k])),
+        "spectral bases are stale for these lambdas"
+    );
+    match environment {
+        EnvironmentSource::HdrMap {
+            map,
+            exposure,
+            rotation,
+        } => {
+            let rgb = super::hdr_rgb_at_exposure(map.radiance_rgb_rotated(dir, rotation), exposure);
+            std::array::from_fn(|k| bases[k].radiance(rgb))
+        }
+        EnvironmentSource::Studio { .. } => {
+            sample_environment_channels(environment, dir, lambdas, studio_rig, observer)
+        }
+    }
+}
+
+/// [`sample_environment_channels_at`] with the spectral bases of `lambdas` already built.
+///
+/// `bases[k]` must be `SpectralBasis::at(lambdas[k])`; the result is bit-identical to
+/// [`sample_environment_channels_at`].
+///
+/// # Panics
+///
+/// Panics when `environment` is `Studio` and `studio_rig` is `None`, as
+/// [`sample_environment_channels_at`] does.
+#[must_use]
+pub fn sample_environment_channels_at_with_bases<const N: usize>(
+    environment: EnvironmentSource<'_>,
+    origin: Vec3,
+    dir: Vec3,
+    lambdas: &[f32; N],
+    bases: &[crate::renderer::env_map::SpectralBasis; N],
+    studio_rig: Option<&crate::optics::studio_rig::StudioRig>,
+    observer: Vec3,
+) -> [f32; N] {
+    debug_assert!(
+        // A NaN wavelength (a NaN hero draw) has NaN bases, which never compare equal.
+        (0..N).all(|k| lambdas[k].is_nan()
+            || bases[k] == crate::renderer::env_map::SpectralBasis::at(lambdas[k])),
+        "spectral bases are stale for these lambdas"
+    );
+    if let Some(lit) = studio_tray_channels(environment, origin, dir, lambdas, studio_rig, observer)
+    {
+        return lit;
+    }
+    sample_environment_channels_with_bases(environment, dir, lambdas, bases, studio_rig, observer)
+}
+
+/// The Studio lookup of a ray that lands inside the tray shadow map, or `None` otherwise.
+fn studio_tray_channels<const N: usize>(
+    environment: EnvironmentSource<'_>,
+    origin: Vec3,
+    dir: Vec3,
+    lambdas: &[f32; N],
+    studio_rig: Option<&crate::optics::studio_rig::StudioRig>,
+    observer: Vec3,
+) -> Option<[f32; N]> {
     if let EnvironmentSource::Studio {
         preset,
         exposure,
@@ -1050,7 +1146,7 @@ pub fn sample_environment_channels_at<const N: usize>(
             .expect("sample_environment_channels_at: Studio environment needs a pre-built rig");
         let trays: [f32; N] =
             std::array::from_fn(|k| (backdrop * factors[k]).max(f32::MIN_POSITIVE));
-        return sample_studio_environment_channels_with_trays(
+        return Some(sample_studio_environment_channels_with_trays(
             dir,
             lambdas,
             preset,
@@ -1059,9 +1155,9 @@ pub fn sample_environment_channels_at<const N: usize>(
             observer,
             head_shadow_cosines_cached(head_shadow_deg),
             &trays,
-        );
+        ));
     }
-    sample_environment_channels(environment, dir, lambdas, studio_rig, observer)
+    None
 }
 
 /// Radiance of one wavelength escaping from `origin`, including its landing on the paper.

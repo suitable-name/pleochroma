@@ -7,7 +7,7 @@ use pleochroma::{
     geometry::cuts::StandardGemCuts,
     optics::{
         materials::GemMaterial,
-        raytracer::{Camera, EnvironmentSource, LightingPreset},
+        raytracer::{BACKDROP_GREY, Camera, EnvironmentSource, LightingPreset},
     },
 };
 
@@ -372,8 +372,45 @@ fn fire_and_scintillation_are_finite_and_in_range_for_every_material_on_both_cut
     }
 }
 
+/// A lit tray under the stone (`with_backdrop`) is an environment the other tests never score
+/// under: every metric must stay finite and inside its documented range on a diamond and on a
+/// non-diamond stone.
 #[test]
-#[ignore = "manual probe"]
+fn every_metric_is_finite_and_in_range_under_a_lit_tray() {
+    let srb = StandardGemCuts::standard_round_brilliant();
+    let tray = studio().with_backdrop(BACKDROP_GREY);
+    let quartz = GemMaterial::by_name("Quartz").unwrap();
+    for material in [GemMaterial::diamond(), quartz] {
+        for &(yaw, pitch) in &COMPARISON_POSES {
+            let m = evaluate_gem_optical_metrics(&srb, &material, yaw, pitch, tray);
+            let label = format!("{} at yaw {yaw} pitch {pitch}", material.name);
+            for (name, value) in [
+                ("brilliance_pct", m.brilliance_pct),
+                ("windowing_pct", m.windowing_pct),
+                ("extinction_pct", m.extinction_pct),
+                ("scintillation_pct", m.scintillation_pct),
+            ] {
+                assert!(
+                    value.is_finite() && (0.0..=100.0).contains(&value),
+                    "{label}: {name} must be finite and in [0, 100], got {value}"
+                );
+            }
+            assert!(
+                m.fire_index.is_finite() && (0.1..1000.0).contains(&m.fire_index),
+                "{label}: fire_index must be finite and in [0.1, 1000), got {}",
+                m.fire_index
+            );
+            assert!(
+                m.doubling_arcmin.is_finite() && m.doubling_arcmin >= 0.0,
+                "{label}: doubling_arcmin must be finite and non-negative, got {}",
+                m.doubling_arcmin
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "manual probe; run with: cargo test -p pleochroma --test metrics_tests debug_sweep_fire_energy_weighted -- --ignored --nocapture"]
 fn debug_sweep_fire_energy_weighted() {
     let srb = StandardGemCuts::standard_round_brilliant();
     let ec = StandardGemCuts::emerald_cut();
@@ -395,7 +432,7 @@ fn debug_sweep_fire_energy_weighted() {
 }
 
 #[test]
-#[ignore = "manual probe"]
+#[ignore = "manual probe; run with: cargo test -p pleochroma --test metrics_tests debug_investigate_diamond_vs_quartz_ec -- --ignored --nocapture"]
 fn debug_investigate_diamond_vs_quartz_ec() {
     let ec = StandardGemCuts::emerald_cut();
     let diamond = GemMaterial::diamond();

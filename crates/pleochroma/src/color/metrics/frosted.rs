@@ -62,7 +62,10 @@ pub(super) fn path_seed(origin: Vec3, dir: Vec3) -> u32 {
         })
 }
 
-/// One uniform `[0, 1)` draw of the stream `salt` for `bounce` of the path `seed`.
+/// One uniform `[0, 1]` draw of the stream `salt` for `bounce` of the path `seed`.
+///
+/// The upper end is inclusive: `4_294_967_295.0` rounds to 2^32 in `f32`, so 128 hash values give
+/// exactly 1.0. It is not clamped, to keep parity with `apply_ground_bounce`.
 const fn draw(seed: u32, bounce: u32, salt: u32) -> f32 {
     (hash_u32(seed ^ hash_u32(bounce ^ salt)) as f32) / 4_294_967_295.0
 }
@@ -137,16 +140,23 @@ mod tests {
 
     /// `apply_ground_bounce` with next-event estimation off: its new direction and whether the
     /// ray changed side.
+    ///
+    /// `anisotropic` swaps the isotropic custom material for sapphire (uniaxial, optic axis +Y):
+    /// the frosted bounce must not depend on the material's optics.
     fn render_tracer(
         (n1, n2): (f32, f32),
         cos_i: f32,
         sin2_t: f32,
         (normal, incident): (Vec3, Vec3),
         inside_gem: bool,
-        seed: u32,
-        bounce: u32,
+        (seed, bounce): (u32, u32),
+        anisotropic: bool,
     ) -> (Vec3, bool) {
-        let material = GemMaterial::new_custom("frosted metrics", 1.8, 0.02, 0.0, [0.0; 3]);
+        let material = if anisotropic {
+            GemMaterial::sapphire()
+        } else {
+            GemMaterial::new_custom("frosted metrics", 1.8, 0.02, 0.0, [0.0; 3])
+        };
         let geo = BounceRefractionGeometry {
             cos_i,
             n1,
@@ -159,7 +169,7 @@ mod tests {
             lambdas: [550.0; 8],
             hero_idx: 0,
             c_axis: Vec3::Y,
-            is_anisotropic: false,
+            is_anisotropic: anisotropic,
             enable_internal_mode_coupling: true,
         };
         let mut stokes: [StokesVector; 8] = std::array::from_fn(|_| StokesVector::unpolarized(1.0));
@@ -195,6 +205,17 @@ mod tests {
     /// total internal reflection, over a spread of angles, indices, seeds and bounce numbers.
     #[test]
     fn a_frosted_event_is_the_render_tracers_frosted_bounce() {
+        assert_frosted_event_parity(false);
+    }
+
+    /// The same parity for a uniaxial material (sapphire): the frosted bounce reads no optics of
+    /// the material beyond the two indices of the interface.
+    #[test]
+    fn a_frosted_event_is_the_render_tracers_frosted_bounce_for_a_uniaxial_material() {
+        assert_frosted_event_parity(true);
+    }
+
+    fn assert_frosted_event_parity(anisotropic: bool) {
         let outward = Vec3::new(0.3, 0.8, 0.2).normalize();
         let mut crossed = 0;
         let mut stayed = 0;
@@ -214,8 +235,8 @@ mod tests {
                             sin2_in,
                             from_air,
                             false,
-                            seed,
-                            bounce,
+                            (seed, bounce),
+                            anisotropic,
                         );
                         assert_eq!(bits(ours.dir), bits(reference.0));
                         assert_eq!(ours.crossed, reference.1);
@@ -231,8 +252,8 @@ mod tests {
                             sin2_out,
                             from_inside,
                             true,
-                            seed,
-                            bounce,
+                            (seed, bounce),
+                            anisotropic,
                         );
                         assert_eq!(bits(ours.dir), bits(reference.0));
                         assert_eq!(ours.crossed, reference.1);

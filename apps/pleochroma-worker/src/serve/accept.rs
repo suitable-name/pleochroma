@@ -165,6 +165,8 @@ pub struct RenderSetup {
     pub jobs: Option<Arc<crate::jobs::JobService>>,
     /// `--payload-encoding`: how frames sent to a viewer are compressed.
     pub payload: pleochroma_net::messages::adaptive::PayloadChoice,
+    /// How batched previews are served: the pipeline and the stream hub.
+    pub batch: Arc<super::stream_hub::BatchSetup>,
 }
 
 /// What TLS established about a viewer: its certificate's role and the certificate
@@ -482,6 +484,7 @@ fn serve_accepted<S>(
         assets: render.assets.as_deref(),
         jobs: render.jobs.as_ref(),
         admitted: Some(admitted),
+        batch: Some(render.batch.as_ref()),
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         connection::handle_viewer_connection(stream, &ctx)

@@ -601,6 +601,38 @@ mod nee_sample_pdf_tests {
     }
 }
 
+/// The bilinear lookup at the wrap seam, the poles and a texel centre.
+#[cfg(test)]
+mod bilinear_edge_tests {
+    use super::*;
+
+    /// A 4x2 map whose texel `(x, y)` is `[x, y, 0]`.
+    fn ramp_map() -> EnvironmentMap {
+        let pixels: Vec<[f32; 3]> = (0..2u8)
+            .flat_map(|y| (0..4u8).map(move |x| [f32::from(x), f32::from(y), 0.0]))
+            .collect();
+        EnvironmentMap::from_rgb(4, 2, pixels).expect("self-consistent by construction")
+    }
+
+    #[test]
+    fn a_texel_centre_returns_that_texel() {
+        assert_eq!(ramp_map().sample_bilinear(0.125, 0.25), [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn the_u_seam_blends_the_last_and_the_first_column() {
+        // u = 0 sits between column 3 and column 0: half of each.
+        assert_eq!(ramp_map().sample_bilinear(0.0, 0.25)[0], 1.5);
+    }
+
+    #[test]
+    fn the_poles_clamp_to_the_first_and_the_last_row() {
+        let map = ramp_map();
+        assert_eq!(map.sample_bilinear(0.3, 0.0)[1], 0.0);
+        assert_eq!(map.sample_bilinear(0.3, 1.0)[1], 1.0);
+    }
+}
+
 /// The process-unique id the GPU upload caches key on.
 #[cfg(test)]
 mod identity_tests {

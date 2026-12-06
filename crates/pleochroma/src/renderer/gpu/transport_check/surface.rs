@@ -527,7 +527,20 @@ fn albedo_cases() -> Vec<SurfAlbedoCase> {
     let mut cases = Vec::new();
     for &alpha in &[0.03f32, 0.05, 0.12, 0.3, 0.45, 0.7, 1.0] {
         for &cos_i in &[0.01f32, 0.05, 0.15, 0.3, 0.5, 0.7, 0.9, 0.99, 1.0] {
-            for &eta_rel in &[0.57f32, 0.65, 1.0, 1.54, 1.76] {
+            // The common values, plus 0.0005 (below the `max(1e-3)` guard), 1/3 and 3.0 (the exact
+            // ends of the log-uniform axis) and 0.2 and 4.5 (beyond both ends, so the clamps fire).
+            for &eta_rel in &[
+                0.57f32,
+                0.65,
+                1.0,
+                1.54,
+                1.76,
+                0.0005,
+                0.2,
+                1.0 / 3.0,
+                3.0,
+                4.5,
+            ] {
                 cases.push(SurfAlbedoCase {
                     alpha,
                     cos_i,
@@ -608,10 +621,12 @@ fn ground_cases() -> Vec<SurfGroundCase> {
     // (n1, n2)
     let interfaces = [(1.0f32, 1.76f32), (1.76, 1.0), (1.54, 1.0)];
     // The incident direction against the macro normal: steep and shallow, near normal incidence
-    // and near grazing (a ground event on a steep facet). Exact normal incidence is not a case:
-    // there the local incident direction is `(noise, noise, 1)` and the sampler builds its basis
-    // from that noise, so the CPU and the GPU turn the sample by different azimuths.
-    let incidences = [0.9f32, 0.45, 0.999, 0.99, 0.2, 0.05];
+    // and near grazing (a ground event on a steep facet). Exact normal incidence (1.0) is a case
+    // for the isotropic lobes only: there the local incident direction is `(noise, noise, 1)` and
+    // the sampler builds its basis from that noise, so the CPU and the GPU turn the sample by
+    // different azimuths. `run_surface_ground` records only the azimuth-independent outputs for
+    // it (flags, weight, densities, `dot(dir, normal)`).
+    let incidences = [0.9f32, 0.45, 0.999, 0.99, 0.2, 0.05, 1.0];
     // (u1, u2, u_branch): a reflection draw and a transmission draw clear of every clamp.
     let draws = [
         (0.13f32, 0.37f32, 0.001f32),
@@ -622,6 +637,10 @@ fn ground_cases() -> Vec<SurfGroundCase> {
     for (l, &(alpha_x, alpha_y, has_across)) in lobes.iter().enumerate() {
         for &(n1, n2) in &interfaces {
             for &cos_i in &incidences {
+                if cos_i == 1.0 && has_across {
+                    // An anisotropic lobe depends on the azimuth the noise basis picks.
+                    continue;
+                }
                 let sin_i = (1.0 - cos_i * cos_i).sqrt();
                 let k_in = (tangent * sin_i - normal * cos_i).normalize();
                 let sin2_t = (n1 / n2) * (n1 / n2) * (1.0 - cos_i * cos_i);
@@ -699,9 +718,16 @@ pub fn run_surface_ground(
         let sample = event.sample(case.u1, case.u2, case.u_branch);
         let eval = event.eval(Vec3::from_array(case.o_dir), case.reflect_eval != 0);
         let out = &gpu[idx * 12..idx * 12 + 12];
-        acc.record(case, "dir.x", sample.dir.x, out[0]);
-        acc.record(case, "dir.y", sample.dir.y, out[1]);
-        acc.record(case, "dir.z", sample.dir.z, out[2]);
+        if case.cos_i >= 1.0 {
+            // Exact normal incidence: the azimuth is noise-dependent, the polar angle is not.
+            let normal = Vec3::from_array(case.normal);
+            let gpu_dir = Vec3::new(out[0], out[1], out[2]);
+            acc.record(case, "dir.n", sample.dir.dot(normal), gpu_dir.dot(normal));
+        } else {
+            acc.record(case, "dir.x", sample.dir.x, out[0]);
+            acc.record(case, "dir.y", sample.dir.y, out[1]);
+            acc.record(case, "dir.z", sample.dir.z, out[2]);
+        }
         record_exact(&mut acc, case, "crossed", flag(sample.crossed), out[3]);
         record_exact(
             &mut acc,

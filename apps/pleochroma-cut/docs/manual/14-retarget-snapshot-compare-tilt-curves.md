@@ -218,10 +218,12 @@ the same face-up pass as the other figures, but they stay the same under every r
 A Retarget or Optimize that keeps brilliance can still lose contrast; the Contrast row
 shows it.
 
-**Tilt Average.** The button next to the sentences measures four directions and 181
-tilt angles for both stones (1,448 measurements, a few seconds) and averages them.
-It runs in the background; the button turns into **Cancel** with the percent done,
-and closing the window or opening another comparison stops it. When it finishes,
+**Tilt Average.** As soon as the strip shows, the comparison measures four directions and
+181 tilt angles for both stones (1,448 measurements, a few seconds) and averages them; you
+do not press anything. It runs in the background, with **Cancel** and the percent done next
+to the sentences, and closing the window or opening another comparison stops it. After a
+Cancel, or when it stopped on an error, the button reads **Tilt Average** and measures
+again. When it finishes,
 a caption, "Tilt average to ±90°", and three rows under it are added (tilt brilliance,
 windowing and extinction), and one more sentence, "Averaged over all tilts, ...".
 Fire, scintillation and contrast are not part of a tilt sweep. Like every tilt curve,
@@ -237,13 +239,13 @@ rows on screen, in every open Compare window; nothing is measured again, because
 measurement always covers every tilt and only the averaging changes. Retarget and
 Tune rate all tilts to ±90°, whatever the preference says.
 
-**The Pattern.** Under the Zones row the table has one more row with a button, **Rate the
-Pattern**. It rates both stones for the pattern of the face (Chapter 31, "What the App
-Sees"): the stone is traced table up and rocked by up to 6° in two directions, in each
-side's own material and under the Grading tray, whatever the viewport shows. It takes a
-few seconds, never starts by itself, and the button is dimmed and reads "Rating…" while it
-runs. Until then the row says that neither side has pattern figures. When it ends, the
-button is replaced by three rows with before, after, change and a word, like the others:
+**The Pattern.** At the same time as the tilt average, and also by itself, the comparison
+rates both stones for the pattern of the face (Chapter 31, "What the App Sees"): the stone
+is traced table up and rocked by up to 6° in two directions, in each side's own material
+and under the Grading tray, whatever the viewport shows. It takes a few seconds. While it
+runs, a row after Contrast reads "Pattern (center): measuring both stones" and its button,
+**Rate the Pattern**, is dimmed and reads "Rating…". When it ends, that row is replaced by
+three rows with before, after, change and a word, like the others:
 
 - **Viewer's reflection (center)**, the share of the center that mirrors the viewer (lower
   is better);
@@ -255,9 +257,11 @@ button is replaced by three rows with before, after, change and a word, like the
 A sentence above the maps says in words what moved ("The pattern of the center is about
 the same." when nothing did), and a pair of maps of the face shows your two stones, with a
 choice **Static When Rocked | Viewer's Reflection**: a cell is filled where the stone is
-static when rocked, or where it shows the viewer's reflection table up. Before the rating
-the place of the maps holds a frame with the line "The maps show when both sides are
-rated." The footnote of the window then names both lightings: "Table up under the viewport
+static when rocked, or where it shows the viewer's reflection table up. While the rating
+runs, the place of the maps holds a frame with the line "The maps show when both sides are
+rated." If the rating stops on an error, the row says that neither side has pattern
+figures, a note under the sentences says what happened, and **Rate the Pattern** tries
+again. The footnote of the window names both lightings: "Table up under the viewport
 lighting. Tilt rows are means over four axes, tilted up to 90° each way. The pattern rows
 and maps are rated table up and rocked by up to 6° under the grading tray. The zones and
 Contrast do not depend on the lighting." (The words "up to 90°" follow the Tilt Average

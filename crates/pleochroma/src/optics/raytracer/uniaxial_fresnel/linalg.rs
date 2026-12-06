@@ -9,6 +9,9 @@ use super::complex::Cplx;
 /// Solves `a11 x + a12 y = b1`, `a21 x + a22 y = b2` by Cramer's rule with one reciprocal.
 /// The reciprocal floors the squared magnitude of the determinant at `1e-20`
 /// ([`Cplx::div`]), so a singular system gives a finite result.
+///
+/// Near the optic axis the two crystal modes coincide: the total transmitted power is
+/// meaningful, the split between `t_o` and `t_e` depends on the mode basis.
 pub(super) fn solve2(a: [[Cplx; 2]; 2], b: [Cplx; 2]) -> [Cplx; 2] {
     let det = a[0][0].mul(a[1][1]).sub(a[0][1].mul(a[1][0]));
     let inv = Cplx::re(1.0).div(det);
@@ -20,6 +23,9 @@ pub(super) fn solve2(a: [[Cplx; 2]; 2], b: [Cplx; 2]) -> [Cplx; 2] {
 
 /// [`solve2`] for two right-hand sides against the same matrix: one determinant, one
 /// reciprocal. Each solution equals the single [`solve2`] call on the same right-hand side.
+///
+/// Near the optic axis the two crystal modes coincide: the total transmitted power is
+/// meaningful, the split between `t_o` and `t_e` depends on the mode basis.
 pub(super) fn solve2_two_rhs(
     a: [[Cplx; 2]; 2],
     b1: [Cplx; 2],
@@ -69,10 +75,6 @@ pub(super) fn solve4(mut a: [[Cplx; 4]; 4], mut b: [Cplx; 4]) -> [Cplx; 4] {
             if factor.norm_sqr() == 0.0 {
                 continue;
             }
-            #[allow(
-                clippy::needless_range_loop,
-                reason = "row `row` is updated from row `col` of the same matrix; an iterator would need a split borrow"
-            )]
             for j in col..4 {
                 a[row][j] = a[row][j].sub(factor.mul(a[col][j]));
             }
@@ -119,10 +121,6 @@ pub(super) fn solve4_two_rhs(
             if factor.norm_sqr() == 0.0 {
                 continue;
             }
-            #[allow(
-                clippy::needless_range_loop,
-                reason = "row `row` is updated from row `col` of the same matrix; an iterator would need a split borrow"
-            )]
             for j in col..4 {
                 a[row][j] = a[row][j].sub(factor.mul(a[col][j]));
             }

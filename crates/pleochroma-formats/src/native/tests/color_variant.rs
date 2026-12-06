@@ -8,6 +8,7 @@ fn band(center_nm: f64, width_nm: f64, peak: f64, shape: &str) -> ColorVariantBa
         width_nm,
         peak,
         shape: shape.to_owned(),
+        unknown: toml::Table::new(),
     }
 }
 
@@ -72,6 +73,19 @@ fn a_sparse_hand_written_variant_table_reads() {
     assert_eq!(variant.beta_ray, None);
     // A table without `fallback_rgb` reads as having no recorded fallback.
     assert_eq!(variant.fallback_rgb, None);
+}
+
+/// A variant table without a `label` reads with an empty label; the key stays required.
+#[test]
+fn a_variant_table_without_a_label_reads_with_an_empty_label() {
+    let text = hand_written(1, BLOCK_PREFORM, "").replace(
+        "name = \"Diamond\"\n",
+        "name = \"Diamond\"\n\n[material.color_variant]\nkey = \"custom\"\n\
+         unit = \"model_unit\"\nreference_path_mm = 7\npleochroic = false\n",
+    );
+    let variant = read(&text).material.color_variant.expect("the table loads");
+    assert_eq!(variant.key, "custom");
+    assert_eq!(variant.label, "");
 }
 
 /// With no recorded fallback triple the key is not written at all.

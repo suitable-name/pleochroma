@@ -5,7 +5,8 @@
 //! poison a solve. The rules are the `.asc` reader's: a finite angle, index position,
 //! gear reference angle and mast, a refractive index above 1, a symmetry order between 1
 //! and [`AscParseError::MAX_GEAR_TEETH`]. The same bound caps the side count of a cylinder
-//! preform, which follows the index gear's tooth count.
+//! preform, which follows the index gear's tooth count. A cylinder below 3 sides and a girdle
+//! diameter at or below zero are stored as written.
 
 use super::{codec::DesignFileError, schema::DesignFile};
 use crate::{
@@ -70,7 +71,9 @@ fn constraint_finite(
 }
 
 /// Checks every number of `file` that feeds the solver: the schedule, the preform, the
-/// girdle diameter, the material overrides and each tier.
+/// girdle diameter, the material overrides and each tier. `[source]`, `[render_effects]` and
+/// `[crystal_axis_plan]` are not checked: a non-finite value there opens, and
+/// `pleochroma-cut-core` brings it into range.
 ///
 /// # Errors
 ///
@@ -93,6 +96,34 @@ pub(super) fn check_numbers(file: &DesignFile) -> Result<(), DesignFileError> {
     }
     for (row, tier) in file.concave_tiers.iter().enumerate() {
         check_concave_tier(row, tier)?;
+    }
+    Ok(())
+}
+
+/// Checks the numbers only the writer holds a document to: a refractive-index override that
+/// is not finite and above 1, and a concave tier whose tool diameter ratio is not positive.
+///
+/// The reader accepts both (a stored file must keep opening; `pleochroma-cut-core` refuses
+/// the first at open and the second when it loads the concave tier), and a girdle diameter at
+/// or below zero is stored as written.
+///
+/// # Errors
+///
+/// [`DesignFileError::InvalidField`] for the override,
+/// [`DesignFileError::ConcaveTierMissingGeometry`] for the diameter.
+pub(super) fn check_writable_numbers(file: &DesignFile) -> Result<(), DesignFileError> {
+    if let Some(ri) = file.material.refractive_index_override
+        && (!ri.is_finite() || ri <= 1.0)
+    {
+        return Err(invalid(
+            "material.refractive_index_override",
+            format!("{ri} is not a finite number above 1"),
+        ));
+    }
+    for (index, tier) in file.concave_tiers.iter().enumerate() {
+        if tier.diameter_ratio <= 0.0 {
+            return Err(DesignFileError::ConcaveTierMissingGeometry { index });
+        }
     }
     Ok(())
 }

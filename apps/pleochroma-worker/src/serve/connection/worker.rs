@@ -70,6 +70,9 @@ pub struct ViewerContext<'a> {
     /// Called once the peer's `HELLO` was accepted (its role is right): the coordinator lists
     /// the connection then and not before. `None` lists nothing.
     pub admitted: Option<&'a dyn Fn()>,
+    /// How the process serves batched previews (`None`: the default setup, the stream pipeline
+    /// without a hub).
+    pub batch: Option<&'a crate::serve::stream_hub::BatchSetup>,
 }
 
 /// Handles one connection end to end, always on the CPU.
@@ -132,6 +135,7 @@ pub fn handle_connection_with_gpu<S: Read + Write + TimeoutRead + TimeoutWrite>(
             assets: None,
             jobs: None,
             admitted: None,
+            batch: None,
         },
     )
 }
@@ -229,9 +233,11 @@ pub fn handle_viewer_connection<S: Read + Write + TimeoutRead + TimeoutWrite>(
     // lane and its joined workers, which get the zones ahead of every chunk. A plain
     // worker without an own lane renders nothing. The bit is only sent back to a viewer that
     // carried it in its own HELLO.
+    let granted_credits = granted_batch_credits(ctx);
     #[cfg(feature = "worker")]
     let welcome = Welcome {
         zoning: remote_hello.zoning && (ctx.own_lane || ctx.coordinator.is_some()),
+        batch_credits: granted_credits,
         ..welcome
     };
     #[cfg(not(feature = "worker"))]
@@ -277,7 +283,24 @@ pub fn handle_viewer_connection<S: Read + Write + TimeoutRead + TimeoutWrite>(
                     .as_ref()
                     .map_or("", |(_, viewer)| viewer.as_str()),
             ),
+            batch: ctx.batch,
+            granted_credits,
         },
+    )
+}
+
+/// The batch credits this connection's `WELCOME` grants; the request loop admits batches
+/// against the same number.
+///
+/// `0` without an own lane (batches are refused there anyway); otherwise the connection's
+/// share of the stream hub's credits.
+fn granted_batch_credits(ctx: &ViewerContext<'_>) -> u16 {
+    if !ctx.own_lane {
+        return 0;
+    }
+    ctx.batch.map_or_else(
+        || crate::serve::stream_hub::BatchSetup::default().credits_for_new_connection(),
+        crate::serve::stream_hub::BatchSetup::credits_for_new_connection,
     )
 }
 

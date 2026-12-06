@@ -23,6 +23,8 @@
 //! The WGSL twins are written against these expressions and draw from the same RNG streams,
 //! named below.
 
+use std::sync::Arc;
+
 pub mod compensation;
 pub mod dispatch;
 pub mod edge;
@@ -54,7 +56,9 @@ pub use sweep::{FacetingMachine, ScratchBasis, SweepPreset, SweepRange};
 pub(crate) use edge::EdgeBand;
 pub(crate) use ground::apply_ground_bounce;
 
-use crate::optics::raytracer::sampling::discrete_draw;
+// The tracer's one unit-draw form (`sampling::unit_draw`), kept reachable as `surface::unit_draw`
+// for the surface hooks and for `renderer::path_cache`.
+pub(crate) use crate::optics::raytracer::sampling::unit_draw;
 
 /// The draw that decides whether a polished event takes the halo branch.
 pub(crate) const SURFACE_HALO_STREAM: u32 = 0x85EB_CA6B;
@@ -68,12 +72,6 @@ pub(crate) const SURFACE_VNDF_V_STREAM: u32 = 0xD6E8_FEB8;
 /// The draw of the contact radius in the sweep, which turns into the scratch angle. The CPU and
 /// the GPU twin draw the angle from this one stream.
 pub(crate) const SURFACE_SWEEP_STREAM: u32 = 0xA136_AAAD;
-
-/// A `[0, 1]` draw from `rng_seed`'s stream `stream` at `bounce`, in the form every per-bounce
-/// draw of the tracer uses.
-pub(crate) fn unit_draw(rng_seed: u32, bounce: u32, stream: u32) -> f32 {
-    (discrete_draw(rng_seed, bounce, stream) as f32) / 4_294_967_295.0
-}
 
 /// The surface inputs of one trace: the facet surfaces parallel to the planes, the faceting
 /// machine, the up and side directions the scratches are measured against, and the abraded-edge
@@ -108,5 +106,89 @@ impl SurfaceScene<'_> {
     #[must_use]
     pub fn is_ideal(&self) -> bool {
         self.facet_surfaces.is_empty() && !self.edge.active()
+    }
+
+    /// An owned copy of this scene that can leave the borrow's thread and be shared.
+    ///
+    /// The facet-surface table is copied once into an [`Arc`], so cloning the result (or sharing
+    /// it between pictures of one design) never copies it again.
+    #[must_use]
+    pub fn to_owned_parts(self) -> OwnedSurfaceScene {
+        OwnedSurfaceScene {
+            facet_surfaces: Arc::from(self.facet_surfaces),
+            machine: self.machine,
+            scratch: self.scratch,
+            edge: self.edge,
+        }
+    }
+}
+
+/// The owned form of a [`SurfaceScene`]: the same data, with the facet-surface table behind an
+/// [`Arc`] instead of a borrow.
+///
+/// [`Self::as_ref`] gives the borrowed scene back, equal to the one it was made from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OwnedSurfaceScene {
+    /// The surface of every facet, indexed like the planes (see [`SurfaceScene::facet_surfaces`]).
+    pub facet_surfaces: Arc<[FacetSurface]>,
+    /// The faceting machine.
+    pub machine: FacetingMachine,
+    /// The directions the scratches are measured against.
+    pub scratch: ScratchBasis,
+    /// The abraded-edge band.
+    pub edge: EdgeAbrasion,
+}
+
+impl OwnedSurfaceScene {
+    /// The ideal scene: no facet surfaces and no abrasion.
+    #[must_use]
+    pub fn ideal() -> Self {
+        SurfaceScene::IDEAL.to_owned_parts()
+    }
+
+    /// The borrowed scene over this one's data.
+    #[must_use]
+    pub fn as_ref(&self) -> SurfaceScene<'_> {
+        SurfaceScene {
+            facet_surfaces: &self.facet_surfaces,
+            machine: self.machine,
+            scratch: self.scratch,
+            edge: self.edge,
+        }
+    }
+}
+
+#[cfg(test)]
+mod owned_tests {
+    use super::{EdgeAbrasion, FacetSurface, OwnedSurfaceScene, ScratchBasis, SurfaceScene};
+    use std::sync::Arc;
+
+    #[test]
+    fn the_owned_form_round_trips_through_as_ref() {
+        let table = [FacetSurface::default(), FacetSurface::default()];
+        let scene = SurfaceScene {
+            facet_surfaces: &table,
+            machine: super::FacetingMachine::DEFAULT,
+            scratch: ScratchBasis::MODEL,
+            edge: EdgeAbrasion::NONE,
+        };
+        let owned = scene.to_owned_parts();
+        let back = owned.as_ref();
+        assert_eq!(back.facet_surfaces, scene.facet_surfaces);
+        assert_eq!(back.machine, scene.machine);
+        assert_eq!(back.scratch, scene.scratch);
+        assert_eq!(back.edge, scene.edge);
+        assert_eq!(back.is_ideal(), scene.is_ideal());
+        // A clone shares the table instead of copying it.
+        let shared = owned.clone();
+        assert!(Arc::ptr_eq(&shared.facet_surfaces, &owned.facet_surfaces));
+        assert_eq!(shared, owned);
+    }
+
+    #[test]
+    fn the_ideal_scene_is_ideal_in_both_forms() {
+        let owned = OwnedSurfaceScene::ideal();
+        assert!(owned.as_ref().is_ideal());
+        assert_eq!(&*owned.facet_surfaces, [] as [FacetSurface; 0]);
     }
 }

@@ -294,6 +294,7 @@ pub(super) fn push(props: &PropsModel, state: &AppState, pushed: &mut Pushed) {
     props.set_width_note(view.width_note.as_str().into());
     props.set_axis_available(view.axis_available);
     props.set_axis_biaxial(view.axis_biaxial);
+    props.set_axis_biaxial_text(view.axis_biaxial_text.as_str().into());
     props.set_axis_summary(view.axis_summary.as_str().into());
     props.set_axis_material_default(view.axis_material_default);
     if was.is_none() {

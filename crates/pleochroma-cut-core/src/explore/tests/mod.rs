@@ -4,6 +4,7 @@
 //! `design::cut_meets` use. Tests of later packages (the moves, the sensing, the search) add their
 //! own files beside these and use the fixtures below.
 
+mod deep;
 mod gate;
 mod golden;
 mod helpers;
@@ -20,6 +21,7 @@ mod move_star;
 mod move_table;
 mod move_turn;
 mod plan;
+mod refine;
 mod score;
 mod search;
 mod select;

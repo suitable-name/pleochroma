@@ -1,4 +1,4 @@
-use glam::Vec3;
+use glam::{DVec3, Vec3};
 
 use super::{WhittedDecline, WhittedEnv, WhittedPrep, frost, tint, tint::BinnedAbsorption};
 use crate::{
@@ -612,6 +612,110 @@ fn frost_of_a_uniform_environment_is_the_environment() {
     ] {
         close(frost::mean(&env, normal, Vec3::Z), rgb, 2.0e-6);
     }
+}
+
+/// The cosine-weighted mean of `env.leaf` over the hemisphere of `normal`, by brute force on a
+/// 1 degree grid (midpoints in the polar angle and the azimuth, solid-angle weights).
+fn cosine_mean_reference(env: &WhittedEnv<'_>, normal: Vec3, observer: Vec3) -> Vec3 {
+    let normal = normal.as_dvec3();
+    let mut sum = DVec3::ZERO;
+    let mut weights = 0.0_f64;
+    for polar in 0_u16..180 {
+        let theta = (f64::from(polar) + 0.5).to_radians();
+        let (sin_theta, cos_theta) = theta.sin_cos();
+        for azimuth in 0_u16..360 {
+            let phi = (f64::from(azimuth) + 0.5).to_radians();
+            let direction = DVec3::new(sin_theta * phi.cos(), cos_theta, sin_theta * phi.sin());
+            let cosine = direction.dot(normal);
+            if cosine <= 0.0 {
+                continue;
+            }
+            let weight = cosine * sin_theta;
+            sum += env.leaf(direction.as_vec3(), observer).as_dvec3() * weight;
+            weights += weight;
+        }
+    }
+    (sum / weights).as_vec3()
+}
+
+/// The frosted facet's 256-direction quadrature against the brute-force integral, on lit
+/// environments that are not uniform: a smooth Studio preset, a Studio preset with lights, and a
+/// smooth HDR map. The bounds are relative to the largest channel of the reference: the 256
+/// golden-spiral directions resolve the smooth sources to a few percent and the lights to about a
+/// tenth; they are first-run bounds, not measured ones.
+#[test]
+fn frost_quadrature_matches_a_brute_force_cosine_integral_on_lit_environments() {
+    let observer = Vec3::Z;
+    let normals = [
+        Vec3::Y,
+        Vec3::X,
+        Vec3::new(0.4, -0.7, 0.2).normalize(),
+        Vec3::new(-0.3, 0.2, 0.9).normalize(),
+    ];
+    // Periodic in the azimuth, so the map has no seam.
+    let pixels: Vec<[f32; 3]> = (0..8_u16)
+        .flat_map(|y| {
+            (0..16_u16).map(move |x| {
+                let u = f32::from(x) / 16.0;
+                let v = f32::from(y) / 8.0;
+                let wave = (std::f32::consts::TAU * u).sin();
+                [
+                    wave.mul_add(0.5, v.mul_add(0.3, 0.8)),
+                    wave.mul_add(0.3, v.mul_add(0.5, 0.7)),
+                    v.mul_add(0.9, 0.2),
+                ]
+            })
+        })
+        .collect();
+    let map = EnvironmentMap::from_rgb(16, 8, pixels).expect("self-consistent by construction");
+    let sources = [
+        (
+            "iso hemisphere",
+            LightingPreset::IsoHemisphere.studio(1.0, 0.85, 0.95),
+            0.03,
+        ),
+        (
+            "light tent",
+            LightingPreset::LightTent.studio(1.0, 0.85, 0.95),
+            0.12,
+        ),
+        ("hdr map", EnvironmentSource::hdr(&map), 0.03),
+    ];
+    for (label, source, relative) in sources {
+        let env = WhittedEnv::new(source);
+        for normal in normals {
+            let reference = cosine_mean_reference(&env, normal, observer);
+            let quadrature = frost::mean(&env, normal, observer);
+            let allowed = reference.abs().max_element().max(1.0e-3) * relative;
+            let error = (quadrature - reference).abs().max_element();
+            assert!(
+                error <= allowed,
+                "{label}, normal {normal:?}: {quadrature:?} vs {reference:?} (allowed {allowed})"
+            );
+        }
+    }
+}
+
+/// A NaN path scale is no absorption, not a black stone; zero and negative are none as well, and
+/// an infinite scale is not mistaken for NaN.
+#[test]
+fn a_nan_path_scale_gives_no_absorption() {
+    let bands = [AbsorptionBand::new(600.0, 40.0, 1.0)];
+    let environment = LightingPreset::IsoHemisphere.studio(1.0, 0.85, 0.95);
+    for scale in [f32::NAN, 0.0, -1.0] {
+        assert_eq!(single_mode(&bands, scale, environment).modes, 0, "{scale}");
+    }
+    assert_eq!(single_mode(&bands, 1.0, environment).modes, 1);
+    assert_eq!(single_mode(&bands, f32::INFINITY, environment).modes, 1);
+}
+
+#[test]
+fn the_fire_probe_constants_are_pinned() {
+    assert_eq!(
+        super::prep::FIRE_PROBE_WAVELENGTHS_NM,
+        [615.0, 545.0, 465.0]
+    );
+    assert_eq!(super::prep::FIRE_MIN_INDEX_SPREAD, 1.0e-5);
 }
 
 #[test]

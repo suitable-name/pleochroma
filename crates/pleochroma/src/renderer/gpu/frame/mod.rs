@@ -50,21 +50,23 @@
 //!
 //! # Overlapped chunk pipeline
 //!
-//! `accumulate` alternates between TWO [`TransportOutputs`] (`self.outputs[chunk_index %
-//! 2]`), each paired with its own persistent [`StagingSlot`]: chunk i's dispatch and
-//! readback-copy are submitted (non-blocking) BEFORE chunk i-1's result is
-//! mapped/read/summed, so chunk i's GPU work is already queued while the CPU blocks on
-//! chunk i-1's map. Reusing a slot two chunks later is safe because a chunk's own
-//! result is always drained before its slot is reused -- the pending queue is exactly
-//! one chunk deep. This changes only WHEN a result is read back, never WHAT is
+//! `accumulate` alternates between R [`TransportOutputs`] (`self.outputs[chunk_index %
+//! ring]`, R = [`GpuFrameRenderer::ring`], two unless a stream raised it), each paired with
+//! its own persistent [`StagingSlot`]: chunk i's dispatch and readback-copy are submitted
+//! (non-blocking) BEFORE chunk i-1's result is mapped/read/summed, so chunk i's GPU work is
+//! already queued while the CPU blocks on chunk i-1's map. Reusing a slot R chunks later is
+//! safe because a chunk's own result is always drained before its slot is reused -- the
+//! pending queue is at most R-1 chunks deep (exactly one chunk deep for R = 2, which every
+//! single-picture call uses). This changes only WHEN a result is read back, never WHAT is
 //! computed, so results stay bit-identical (`run_chunk_equivalence` checks this).
 //!
 //! The batch stepper (`batch.rs`, driven by `GpuBackend::try_accumulate_batch_cancellable`)
-//! extends the same one-deep overlap ACROSS pictures: the slot index comes from a
-//! batch-global chunk counter, so the next picture's first chunk is queued before the
-//! previous picture's last chunk is read back, and the next picture's scene is written
-//! into the persistent scene buffers while that last chunk may still run (safe by
-//! `wgpu`'s submission-order semantics for `write_buffer`).
+//! extends the same overlap ACROSS pictures: the slot index comes from a batch-global chunk
+//! counter, so the next picture's first chunk is queued before the previous picture's last
+//! chunk is read back, and the next picture's scene is written into the persistent scene
+//! buffers while that last chunk may still run (safe by `wgpu`'s submission-order semantics
+//! for `write_buffer`). A stream (`GpuBackend::open_stream`) runs the same discipline with
+//! R = 3 or 4 and one feeder thread.
 //!
 //! # Per-frame uploads, persistent staging
 //!
@@ -76,7 +78,7 @@
 //! in place via `queue.write_buffer` (every later call), avoiding a four-buffer
 //! reallocation on every call. [`GpuTransportParams`] itself is likewise a persistent
 //! per-output-slot buffer (see [`GpuFrameRenderer::params_buffers`]), written rather than
-//! recreated each chunk. Likewise [`GpuFrameRenderer::staging`] holds two persistent
+//! recreated each chunk. Likewise [`GpuFrameRenderer::staging`] holds R persistent
 //! [`StagingSlot`]s, grown -- never shrunk -- only when
 //! [`GpuFrameRenderer::ensure_staging_capacity`] finds one too small (see
 //! [`staging_needs_growth`]), mirroring [`GpuFrameRenderer::ensure_capacity`]'s policy
@@ -284,6 +286,7 @@ mod failure;
 mod legacy_specialisation_tests;
 mod live;
 mod live_source;
+mod prepared;
 mod readback;
 mod renderer;
 mod resident;
@@ -332,9 +335,13 @@ pub use crate::renderer::gpu_backend::GpuPipelineKind;
 #[cfg(test)]
 pub(crate) use renderer::{collect_applies, resolve_estimator};
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use batch::StreamBound;
 pub(crate) use batch::{BatchEvent, BatchState};
 #[cfg(any(test, feature = "gpu-self-test"))]
 pub(crate) use bind_groups::TransportDispatchArgs;
+#[cfg(test)]
+pub(crate) use cached_pass::GpuPhaseBParams;
 pub(crate) use cached_pass::{CachedSlabJob, CachedSlabProgress, SlabGeometry};
 #[cfg(any(test, feature = "gpu-self-test"))]
 pub(crate) use dispatch::encode_and_dispatch;
@@ -348,11 +355,15 @@ pub use equivalence::{
 };
 pub(crate) use live::{GpuReduceLiveParams, LivePass, LiveSums, live_pixel_indices};
 pub(crate) use live_source::{LIVE_PIXELS_BINDING, LIVE_REDUCE_ENTRY, LIVE_REDUCE_SHADER_SRC};
+pub use prepared::{
+    DECLINE_INVALID, DECLINE_TOO_MANY_TOOLS, DECLINE_UNSUPPORTED, DeclineReason, PreparedPicture,
+};
 pub(crate) use readback::GpuReduceParams;
 pub use renderer::GpuFrameRenderer;
 pub(crate) use resident::ResidentCheck;
 #[cfg(any(test, feature = "gpu-self-test"))]
 pub(crate) use scene_buffers::TransportOutputs;
+pub(crate) use scene_buffers::{HdrEnvKey, SceneBufferInputs, build_hdr_env, hdr_env_key};
 pub use sorted_plan::{SortedSettings, SortedSwitch, sorted_requested};
 pub use specialisation::{classify_material, classify_material_with_tables, material_class};
 pub use staged::stage_ends_requested;
@@ -361,6 +372,7 @@ pub(crate) use tables_source::{
     event_wavefront_live_generate_source_for, event_wavefront_source_for,
     event_wavefront_uses_tables,
 };
+pub use workload::TimingKeyMode;
 
 /// `spectral_transport.wgsl` alone is not valid WGSL: the transport physics units must come
 /// first, and `build.rs` concatenates them. Shared with `estimator_check` so both compile the
@@ -733,9 +745,9 @@ pub(crate) struct ChunkSlotResources<'a> {
 /// pipeline.
 pub(crate) struct PendingChunk {
     /// Index into [`GpuFrameRenderer::staging`] holding this chunk's persistent staging
-    /// buffer -- always `chunk_index % 2`, matching `outputs`. The buffer itself lives in
+    /// buffer -- always `chunk_index % ring`, matching `outputs`. The buffer itself lives in
     /// `self.staging` for [`GpuFrameRenderer::drain_pending_chunk`] to look up, so it
-    /// survives being reused two chunks later.
+    /// survives being reused R chunks later (R is [`GpuFrameRenderer::ring`]).
     pub(crate) staging_slot: usize,
     pub(crate) copy_index: wgpu::SubmissionIndex,
     pub(crate) rx: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
@@ -748,6 +760,10 @@ pub(crate) struct PendingChunk {
     /// Only update timing for the scene that produced this chunk (a batch may have
     /// already prepared its next, differently expensive scene before draining it).
     pub(crate) workload_key: Option<u64>,
+    /// The fine identity of the picture that produced this chunk (`GpuFrameRenderer::timing_owner`
+    /// at dispatch), so a chunk of an earlier picture never counts as the next picture's own first
+    /// measurement under the coarse timing key.
+    pub(crate) timing_owner: Option<u64>,
     /// The dispatch half of this chunk's opt-in timing (`PLEOCHROMA_GPU_TIMING`); `None`
     /// when timing is off. See `renderer::gpu::timing`.
     pub(crate) timing: Option<crate::renderer::gpu::timing::ChunkTiming>,

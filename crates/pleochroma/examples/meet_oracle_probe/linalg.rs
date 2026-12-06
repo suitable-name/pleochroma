@@ -157,3 +157,44 @@ pub fn solve_normal_equations(rows: &[Vec<f64>], rhs: &[f64], k: usize) -> Optio
     }
     Some(x)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rank4_of_identity_rows_is_four() {
+        let mut rows = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        assert_eq!(rank4(&mut rows), 4);
+    }
+
+    #[test]
+    fn rank4_of_two_equal_rows_and_one_other_is_two() {
+        let mut rows = [
+            [1.0, 2.0, 3.0, 4.0],
+            [1.0, 2.0, 3.0, 4.0],
+            [0.0, 1.0, 0.0, 0.0],
+        ];
+        assert_eq!(rank4(&mut rows), 2);
+    }
+
+    #[test]
+    fn normal_equations_recover_an_exact_2x2_system() {
+        // 2x + y = 5, x + 3y = 10: x = 1, y = 3. The 1e-10 regularisation moves the answer by
+        // about 2e-9, so the bound is 1e-8.
+        let rows = vec![vec![2.0, 1.0], vec![1.0, 3.0]];
+        let x = solve_normal_equations(&rows, &[5.0, 10.0], 2).expect("the system is solvable");
+        assert!((x[0] - 1.0).abs() < 1e-8, "x = {x:?}");
+        assert!((x[1] - 3.0).abs() < 1e-8, "x = {x:?}");
+    }
+
+    #[test]
+    fn normal_equations_of_no_rows_are_none() {
+        assert_eq!(solve_normal_equations(&[], &[], 2), None);
+    }
+}

@@ -6,7 +6,7 @@
 
 use crate::{
     PathsBadge, PathsBaseTile, PathsCard, PathsChip, PathsFigureGroup, PathsFigureRow,
-    PathsRegionBar, PathsRegionSplit, PathsSheetRow, PathsTriedRow, PathsWeaknessRow,
+    PathsRegionBar, PathsRegionSplit, PathsSheetRow, PathsStepRow, PathsTriedRow, PathsWeaknessRow,
 };
 use pleochroma_cut_core::explore::{
     BaseSummary, EXPLORE_MODEL_VERSION, ExploreResult, GirdleState, ScoredOn, SenseResult,
@@ -14,7 +14,7 @@ use pleochroma_cut_core::explore::{
 };
 use pleochroma_editor::explore_view::{
     BadgeView, BaseTileView, CardView, ChipView, FigureGroupView, FigureRowView, RegionBarView,
-    RegionSplit, SheetChangeRowView, TriedRowView, WeaknessRowView,
+    RegionSplit, SheetChangeRowView, StepRowView, TriedRowView, WeaknessRowView,
 };
 use slint::{ModelRc, SharedString, VecModel};
 
@@ -78,6 +78,18 @@ pub(super) fn card(view: &CardView) -> PathsCard {
         has_warning: view.has_warning,
         rocked_axis: count(view.rocked_axis),
         rocked_tilt_deg: view.rocked_tilt_deg,
+        steps: count(view.steps),
+    }
+}
+
+/// One step of a path of several steps.
+#[must_use]
+pub(super) fn step_row(view: &StepRowView) -> PathsStepRow {
+    PathsStepRow {
+        number: count(view.number),
+        phrase: SharedString::from(view.phrase.as_str()),
+        chips: model(view.chips.iter().map(chip).collect()),
+        last: view.last,
     }
 }
 

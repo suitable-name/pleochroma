@@ -12,6 +12,9 @@ use glam::{Mat4, Vec3};
 /// `dir` (assumed already `perp` to the propagation direction implicit in `s_axis`/
 /// `p_axis`) within the `(s_axis, p_axis)` Stokes frame -- the same construction
 /// `entry_eigenmode_selection` already uses for `ordinary_eigen_polarization`'s output.
+///
+/// A `dir` with no component in the frame gives `(0, 0)`, which the callers turn into an
+/// unpolarized deposit.
 #[must_use]
 pub(crate) fn azimuth2_in_frame(dir: Vec3, s_axis: Vec3, p_axis: Vec3) -> (f32, f32) {
     let s_comp = dir.dot(s_axis);

@@ -204,6 +204,7 @@ pub(super) fn surface_columns(surface: Option<&TierSurface>) -> SurfaceColumns {
                     aniso,
                     no_sweep,
                     ground_alpha,
+                    unknown: toml::Table::new(),
                 }
             })
             .collect(),

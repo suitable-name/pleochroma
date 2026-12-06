@@ -645,7 +645,7 @@ fn preform() -> Guide {
         )
         .actions([
             "The rough's shape is Block or Cylinder. Both ranges are the same, because both have to enclose the same stone.",
-            "The Simple interface keeps the shape, Half-Width, Length / Width, Depth, the proportions and the Girdle Diameter. The Girdle Y-Offset and the Specific Gravity Override are Advanced; they keep their values.",
+            "The Simple interface keeps the shape, Half-Width, Length / Width, Depth, the proportions and the Girdle Width. The Girdle Y-Offset and the Specific Gravity Override are Advanced; they keep their values.",
         ])
         .why("If you do not see them, switch to Advanced in Preferences. The Yield group has its own lesson.")
         .allow(PREFORM),
@@ -656,7 +656,7 @@ fn yield_and_carat() -> Guide {
     Guide::new(
         "solving-yield-carat",
         "Yield and Carat Weight",
-        "Set the material and the girdle diameter, apply the yield inputs, solve and read the yield and carat weight.",
+        "Set the material and the girdle width, apply the yield inputs, solve and read the yield and carat weight.",
         GuideCategory::Solving,
     )
     .starting(StartingState::Template(RICH))
@@ -692,12 +692,12 @@ fn yield_and_carat() -> Guide {
             "The design is drawn in model units. A real size in millimeters turns them into a weight.",
         )
         .actions([
-            "In the Yield group, set Stone width (Girdle Diameter, mm) to 8 and press Enter.",
+            "In the Yield group, set Girdle width (mm) to 8 and press Enter.",
             "Yield values apply when you press Enter or leave the field; there is no Apply button for them.",
         ])
-        .check("the Yield group shows the 8 mm width, and the Stone tab's Stone width reads the same.")
+        .check("the Yield group shows the 8 mm width, and the Stone tab's Girdle width reads the same.")
         .why("Eff. RI and its source are shown above the fields. Specific Gravity Override takes a number or a calculation and has no slider, because it is measured or looked up, not tuned. Leave it blank to use the material's own.")
-        .goal(Goal::YieldApplied, "a girdle diameter applied")
+        .goal(Goal::YieldApplied, "a girdle width applied")
         .highlight("preform_tab")
         .allow(PREFORM),
     )
@@ -711,7 +711,7 @@ fn yield_and_carat() -> Guide {
             "Read Volumetric Yield, Est. Carat Weight and Specific Gravity Used in the Yield group.",
         ])
         .check("the three lines show numbers instead of a dash.")
-        .why("Volumetric Yield is the finished stone's volume as a share of the rough's. Est. Carat Weight is the volume at the girdle diameter you gave, times the specific gravity.")
+        .why("Volumetric Yield is the finished stone's volume as a share of the rough's. Est. Carat Weight is the volume at the girdle width you gave, times the specific gravity.")
         .goal(Goal::SolvedClosed, "the design solved")
         .highlight("solve_button")
         .allow(PREFORM),

@@ -240,6 +240,60 @@ fn an_interior_ray_near_its_exit_facet_leaves_through_it() {
     assert!(exit(0.49995, false).1.is_none());
 }
 
+/// A ray inside the stone, shot along `dir` from `origin` over `planes`: what `interior_exit_hit`
+/// finds.
+fn exit_of(planes: &[GpuFacetPlane], origin: Vec3, dir: Vec3) -> Option<HitRecord> {
+    let plane_soa = build_plane_soa(planes);
+    let diamond = GemMaterial::diamond();
+    let environment = LightingPreset::IsoHemisphere.studio(1.0, 0.85, 0.95);
+    let scene = scene_over(planes, &plane_soa, &diamond, environment, 4);
+    let mut split_radiance = [0.0f32; NUM_CHANNELS];
+    let mut path = PathState::new(
+        scene,
+        Ray { origin, dir },
+        11,
+        0.37,
+        plain_switches(),
+        &mut split_radiance,
+    );
+    path.inside_gem = true;
+    path.interior_exit_hit()
+}
+
+/// A facet the ray runs parallel to, or almost, is no exit: a denominator of `1e-7` or less is
+/// skipped (the guard is inclusive), one float above it is taken, and a facet the ray faces away
+/// from is never taken.
+#[test]
+fn an_interior_ray_parallel_to_a_facet_does_not_exit_through_it() {
+    let planes = [GpuFacetPlane::new(Vec3::X, -0.5)];
+    let along = |dir_x: f32| exit_of(&planes, Vec3::ZERO, Vec3::new(dir_x, 1.0, 0.0));
+    assert!(along(0.0).is_none(), "parallel");
+    assert!(along(1e-8).is_none(), "under the guard");
+    assert!(along(1e-7).is_none(), "the guard itself");
+    assert!(along(-1e-3).is_none(), "facing away");
+    let just_above = f32::from_bits(1e-7f32.to_bits() + 1);
+    let hit = along(just_above).expect("one float above the guard the facet is ahead");
+    assert_eq!(hit.facet_idx, 0);
+    assert!(
+        hit.t.is_finite() && hit.t > 1.0e6,
+        "the distance along a grazing ray is huge but finite: {}",
+        hit.t
+    );
+}
+
+/// A restart point just outside the facet it faces leaves through it at once while it is within
+/// the `1e-4` restart offset, and is not resolved past that.
+#[test]
+fn an_interior_ray_leaves_through_a_facet_only_within_the_restart_offset() {
+    let planes = cube_planes(0.5);
+    let past = |x: f32| exit_of(&planes, Vec3::new(x, 0.1, -0.2), Vec3::X);
+    // 9e-5 past the +X facet: inside the offset.
+    let hit = past(0.50009).expect("inside the restart offset");
+    assert_eq!((hit.facet_idx, hit.t), (0, 0.0));
+    // 1.1e-4 past it: outside the offset, and no other facet lies ahead.
+    assert!(past(0.50011).is_none(), "beyond the restart offset");
+}
+
 /// The restart off the tray floor leaves the path in the air, whatever side flag it arrived with.
 #[test]
 fn a_tray_reflection_restart_clears_inside_gem() {

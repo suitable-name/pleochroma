@@ -275,12 +275,12 @@ the same material as a read-only chip with an **Edit in Stone Tab** link) holds:
   direction (see below). **Use Picker...** offers the
   hue/saturation/brightness picker instead; the sliders then show the picked
   color's tone, saturation and hue. Press **Apply Color** to use it (one step
-  you can undo); **Cancel** changes nothing. The girdle diameter also sizes the
+  you can undo); **Cancel** changes nothing. The girdle width also sizes the
   face-up color the Optimize tab predicts (Chapter 8).
   The color of a gem depends on its size: the same absorption looks deeper in a
   larger stone. The editor therefore shows the color you chose as four swatches,
   at 3 mm, 5 mm, 10 mm and **This stone** (the design's own size: its girdle
-  width times 1.5, or 5 mm while no girdle diameter is set). The design keeps
+  width times 1.5, or 5 mm while no girdle width is set). The design keeps
   the color as an absorption spectrum per millimeter, so a larger stone in the
   same design is rendered deeper and a smaller one lighter.
   Under the swatches a badge says **Reachable** with the color difference

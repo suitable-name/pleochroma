@@ -7,6 +7,7 @@ use crate::{
         fluorescence::Fluorescence,
         materials::GemMaterial,
         raytracer::{
+            MAX_TRACER_BOUNCES,
             camera::{FacetFinish, HitRecord, Ray},
             environment::{EnvironmentSource, environment_supports_nee},
             surface::SurfaceScene,
@@ -77,7 +78,7 @@ pub fn trace_spectral_ray_attributed_soa_geom_surface(
     surface: SurfaceScene<'_>,
 ) -> (Vec3, PathEvents) {
     let mut events = PathEvents::default();
-    let mut termination = (max_bounces, PathTermination::HitCap);
+    let mut termination = (max_bounces.min(MAX_TRACER_BOUNCES), PathTermination::HitCap);
     let xyz = inner::trace_spectral_ray_inner_geom_events_surface(
         initial_ray,
         geom.planes,

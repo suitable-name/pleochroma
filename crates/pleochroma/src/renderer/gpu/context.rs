@@ -190,15 +190,7 @@ impl GpuContext {
     /// Forgets a failure [`Self::declined_failure`] reported, so the device serves the next
     /// request. Does nothing when the recorded failure is a loss, or has become one meanwhile.
     pub(crate) fn clear_declined_failure(&self) {
-        let mut detail = self
-            .last_uncaptured_error
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if declined_text(detail.as_deref()).is_some() {
-            *detail = None;
-            drop(detail);
-            self.validation_error_seen.store(false, Ordering::Release);
-        }
+        clear_declined(&self.validation_error_seen, &self.last_uncaptured_error);
     }
 
     /// Keeps the root error when a rejected submission produces a later polling error.
@@ -386,15 +378,7 @@ pub(in crate::renderer::gpu) fn install_failure_handlers(
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
         tracing::error!(%error, "wgpu uncaptured device error");
         // A validation or out-of-memory error rejects one request; the device stays usable.
-        let message = if matches!(
-            error,
-            wgpu::Error::Validation { .. } | wgpu::Error::OutOfMemory { .. }
-        ) {
-            format!("{DECLINED_PREFIX}{error}")
-        } else {
-            error.to_string()
-        };
-        record_failure(&error_flag, &error_detail, message, false);
+        record_failure(&error_flag, &error_detail, declined_message(&error), false);
     }));
     (validation_error_seen, last_uncaptured_error)
 }
@@ -546,6 +530,24 @@ pub(crate) fn lifecycle_busy_for(wait: std::time::Duration) -> bool {
 /// Starts the text of a failure that rejects one request without losing the device.
 const DECLINED_PREFIX: &str = "request rejected: ";
 
+/// Marks the text of an out-of-memory failure, so the frame engines tell it by a typed tag and
+/// not by the wording of wgpu's error text.
+pub(crate) const OUT_OF_MEMORY_TAG: &str = "[out of memory] ";
+
+/// The failure text of an uncaptured wgpu error.
+///
+/// A validation error and an out-of-memory error reject one request ([`DECLINED_PREFIX`]); the
+/// out-of-memory text also carries [`OUT_OF_MEMORY_TAG`]. Any other error keeps its own text.
+fn declined_message(error: &wgpu::Error) -> String {
+    match error {
+        wgpu::Error::OutOfMemory { .. } => {
+            format!("{DECLINED_PREFIX}{OUT_OF_MEMORY_TAG}{error}")
+        }
+        wgpu::Error::Validation { .. } => format!("{DECLINED_PREFIX}{error}"),
+        wgpu::Error::Internal { .. } => error.to_string(),
+    }
+}
+
 /// Starts the text a device-loss callback appends to the failure it follows.
 const LOST_MARKER: &str = "device lost (";
 
@@ -554,6 +556,22 @@ const LOST_MARKER: &str = "device lost (";
 fn declined_text(detail: Option<&str>) -> Option<&str> {
     let text = detail?.strip_prefix(DECLINED_PREFIX)?;
     (!text.contains(LOST_MARKER)).then_some(text)
+}
+
+/// Forgets a declined failure: clears the text and the flag, and does nothing for a loss.
+///
+/// The flag is stored while the lock is still held. [`record_failure`] stores `true` after it
+/// released the lock, so a device loss that arrives meanwhile always lands after this `false`
+/// and is never hidden by it.
+fn clear_declined(flag: &AtomicBool, detail: &Mutex<Option<String>>) {
+    let mut detail = detail
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if declined_text(detail.as_deref()).is_some() {
+        *detail = None;
+        flag.store(false, Ordering::Release);
+    }
+    drop(detail);
 }
 
 /// Publish the diagnostic before the flag. Never replace the first error with a
@@ -582,7 +600,10 @@ fn record_failure(
 
 #[cfg(test)]
 mod tests {
-    use super::{GpuAcquireError, record_failure, requested_buffer_sizes};
+    use super::{
+        DECLINED_PREFIX, GpuAcquireError, LOST_MARKER, clear_declined, record_failure,
+        requested_buffer_sizes,
+    };
     use std::sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -633,7 +654,7 @@ mod tests {
 
     #[test]
     fn a_validation_failure_is_declined_until_a_device_loss_follows_it() {
-        use super::{DECLINED_PREFIX, declined_text};
+        use super::declined_text;
         let flag = AtomicBool::new(false);
         let detail = Mutex::new(None);
         assert_eq!(declined_text(None), None);
@@ -672,6 +693,81 @@ mod tests {
             detail.lock().expect("not poisoned").as_deref(),
             Some("invalid bind group; device lost: reset"),
         );
+    }
+
+    #[test]
+    fn clearing_a_declined_failure_resets_the_text_and_the_flag() {
+        let flag = AtomicBool::new(false);
+        let detail = Mutex::new(None);
+        record_failure(
+            &flag,
+            &detail,
+            format!("{DECLINED_PREFIX}invalid bind group"),
+            false,
+        );
+        assert!(flag.load(Ordering::Acquire));
+        clear_declined(&flag, &detail);
+        assert!(!flag.load(Ordering::Acquire));
+        assert_eq!(*detail.lock().expect("not poisoned"), None);
+    }
+
+    #[test]
+    fn clearing_after_a_device_loss_keeps_both() {
+        let flag = AtomicBool::new(false);
+        let detail = Mutex::new(None);
+        record_failure(
+            &flag,
+            &detail,
+            format!("{DECLINED_PREFIX}invalid bind group"),
+            false,
+        );
+        record_failure(
+            &flag,
+            &detail,
+            format!("{LOST_MARKER}Unknown): reset"),
+            true,
+        );
+        clear_declined(&flag, &detail);
+        assert!(flag.load(Ordering::Acquire));
+        let text = detail.lock().expect("not poisoned").clone();
+        assert!(
+            text.is_some_and(|text| text.contains(LOST_MARKER)),
+            "the loss text survives"
+        );
+    }
+
+    /// A device loss recorded while another thread records and clears declined failures is never
+    /// hidden: once both are done, a recorded text implies the flag.
+    #[test]
+    fn a_concurrent_device_loss_is_never_hidden_by_a_clear() {
+        let flag = AtomicBool::new(false);
+        let detail = Mutex::new(None);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..10_000 {
+                    record_failure(&flag, &detail, format!("{DECLINED_PREFIX}x"), false);
+                    clear_declined(&flag, &detail);
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..50 {
+                    std::thread::yield_now();
+                }
+                record_failure(
+                    &flag,
+                    &detail,
+                    format!("{LOST_MARKER}Unknown): reset"),
+                    true,
+                );
+            });
+        });
+        let text = detail.lock().expect("not poisoned").clone();
+        assert!(
+            text.as_deref()
+                .is_some_and(|text| text.contains(LOST_MARKER)),
+            "{text:?}"
+        );
+        assert!(flag.load(Ordering::Acquire), "the loss must raise the flag");
     }
 
     /// Desktop targets never create a GL instance unless `WGPU_BACKEND` asks for one: the GL

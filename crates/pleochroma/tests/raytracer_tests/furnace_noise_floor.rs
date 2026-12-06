@@ -473,3 +473,49 @@ fn furnace_noise_floor_and_the_tolerances_it_justifies() {
     }
     assert!(findings.is_empty(), "{}", findings.join("\n"));
 }
+
+/// The text of the test `name` in `source`: from its `fn` line to the next `#[test]` (or the end).
+fn test_text<'a>(source: &'a str, name: &str) -> &'a str {
+    let start = source
+        .find(&format!("fn {name}("))
+        .unwrap_or_else(|| panic!("`{name}` is not in the source"));
+    let rest = &source[start..];
+    let end = rest.find("#[test]").unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// The two anchors that live in `src` cannot be imported (an integration test sees no
+/// `#[cfg(test)]` items), so `anchors` copies their tolerance and samples per pixel. This reads
+/// their sources and pins the copies.
+#[test]
+fn the_copied_src_anchor_numbers_match_their_sources() {
+    let anchors = anchors(StandardGemCuts::standard_round_brilliant().len());
+    for (anchor_name, source, test) in [
+        (
+            "edge rounding",
+            include_str!("../../src/optics/raytracer/intersect.rs"),
+            "edge_rounding_white_furnace_energy_conservation_holds",
+        ),
+        (
+            "lossless scattering",
+            include_str!("../../src/optics/raytracer/scattering/tests.rs"),
+            "lossless_scattering_white_furnace_energy_conservation_holds",
+        ),
+    ] {
+        let anchor = anchors
+            .iter()
+            .find(|anchor| anchor.name == anchor_name)
+            .unwrap_or_else(|| panic!("no `{anchor_name}` anchor"));
+        let text = test_text(source, test);
+        let tolerance = format!("const TOLERANCE: f32 = {:?};", anchor.tolerance);
+        let samples = format!("const SAMPLES_PER_PIXEL: u32 = {};", anchor.spp);
+        assert!(
+            text.contains(&tolerance),
+            "`{test}` no longer has `{tolerance}`: update the `{anchor_name}` anchor copy"
+        );
+        assert!(
+            text.contains(&samples),
+            "`{test}` no longer has `{samples}`: update the `{anchor_name}` anchor copy"
+        );
+    }
+}

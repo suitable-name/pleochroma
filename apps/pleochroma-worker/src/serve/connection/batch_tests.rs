@@ -61,29 +61,122 @@ fn request(request_id: u32, ids: &[u32]) -> BatchRenderRequest {
     }
 }
 
-#[test]
-fn a_well_formed_batch_is_admitted() {
-    assert!(check_admission(&request(1, &[0, 1, 2]), &[]).is_ok());
-    assert!(check_admission(&request(2, &[0]), &[1]).is_ok());
-}
+/// Credits that fit any one batch, so a refusal in these tests is never about the credits.
+const ROOM: u16 = 64;
 
 #[test]
-fn a_third_batch_in_flight_is_refused() {
-    let err = check_admission(&request(3, &[0]), &[1, 2]).unwrap_err();
-    assert!(err.contains("in flight"), "{err}");
+fn a_well_formed_batch_is_admitted() {
+    assert!(check_admission(&request(1, &[0, 1, 2]), &[], 0, ROOM).is_ok());
+    assert!(check_admission(&request(2, &[0]), &[1], 1, ROOM).is_ok());
 }
 
 #[test]
 fn a_duplicate_batch_id_empty_oversized_or_duplicate_items_are_refused() {
-    assert!(check_admission(&request(1, &[0]), &[1]).is_err());
-    assert!(check_admission(&request(1, &[]), &[]).is_err());
+    let err = check_admission(&request(1, &[0]), &[1], 0, ROOM).unwrap_err();
+    assert!(err.contains("already in flight"), "{err}");
+    assert!(check_admission(&request(1, &[]), &[], 0, ROOM).is_err());
     let too_many: Vec<u32> =
         (0..=u32::try_from(MAX_BATCH_ITEMS).expect("the batch cap is small")).collect();
-    assert!(check_admission(&request(1, &too_many), &[]).is_err());
+    assert!(check_admission(&request(1, &too_many), &[], 0, ROOM).is_err());
     let at_cap: Vec<u32> =
         (0..u32::try_from(MAX_BATCH_ITEMS).expect("the batch cap is small")).collect();
-    assert!(check_admission(&request(1, &at_cap), &[]).is_ok());
-    assert!(check_admission(&request(1, &[4, 5, 4]), &[]).is_err());
+    assert!(check_admission(&request(1, &at_cap), &[], 0, ROOM).is_ok());
+    assert!(check_admission(&request(1, &[4, 5, 4]), &[], 0, ROOM).is_err());
+}
+
+#[test]
+fn credits_admit_exactly_the_free_items_and_refuse_one_more() {
+    // 10 credits, 6 items outstanding: four more fit, five do not.
+    assert!(check_admission(&request(2, &[0, 1, 2, 3]), &[1], 6, 10).is_ok());
+    let err = check_admission(&request(2, &[0, 1, 2, 3, 4]), &[1], 6, 10).unwrap_err();
+    assert!(err.contains("credits"), "{err}");
+    // Nothing outstanding: the whole grant fits at once, in one request.
+    let ten: Vec<u32> = (0..10).collect();
+    assert!(check_admission(&request(1, &ten), &[], 0, 10).is_ok());
+    let eleven: Vec<u32> = (0..11).collect();
+    assert!(check_admission(&request(1, &eleven), &[], 0, 10).is_err());
+}
+
+#[test]
+fn any_number_of_batches_fits_while_the_items_fit_and_no_credits_admit_nothing() {
+    // Three unfinished batches are fine while the items fit the credits.
+    assert!(check_admission(&request(4, &[0]), &[1, 2, 3], 3, 10).is_ok());
+    // Without credits no batch fits, however few are in flight.
+    let err = check_admission(&request(4, &[0]), &[], 0, 0).unwrap_err();
+    assert!(err.contains("credits"), "{err}");
+}
+
+fn session_with(unfinished: Vec<Unfinished>, credits: u16) -> Session {
+    let (_out_tx, outgoing) = mpsc::channel::<Outgoing>();
+    Session {
+        pipeline: Pipeline {
+            work: None,
+            outgoing,
+            traced_total: Arc::new(AtomicU32::new(0)),
+            threads: Vec::new(),
+        },
+        unfinished,
+        timeouts: TimeoutCache::new(),
+        last_write: Instant::now(),
+        credits,
+        idle_since: None,
+    }
+}
+
+#[test]
+fn an_answered_item_gives_its_credit_back_and_the_batch_end_starts_the_linger() {
+    let batch = Unfinished {
+        request_id: 7,
+        cancel: Arc::new(AtomicBool::new(false)),
+        items: 3,
+        answered: 0,
+        started: Instant::now(),
+    };
+    let mut session = session_with(vec![batch], 8);
+    let mut wire = Vec::new();
+    assert_eq!(session.outstanding(), 3);
+    assert!(!session.within_linger());
+
+    let done = StreamEvent::BatchItemDone(BatchItemDoneHeader {
+        request_id: 7,
+        item_id: 0,
+        samples_done: 2,
+        payload_len: 3,
+    });
+    session
+        .write(&mut wire, (done, Some(vec![1, 2, 3])))
+        .unwrap();
+    assert_eq!(session.outstanding(), 2);
+
+    let failed = StreamEvent::BatchItemFailed(BatchItemFailed {
+        request_id: 7,
+        item_id: 1,
+        reason: "bad".to_owned(),
+    });
+    session.write(&mut wire, (failed, None)).unwrap();
+    assert_eq!(session.outstanding(), 1);
+
+    // A cancelled batch's unanswered item returns its credit with the batch.
+    let end = StreamEvent::BatchDone(BatchDone {
+        request_id: 7,
+        cancelled: true,
+    });
+    session.write(&mut wire, (end, None)).unwrap();
+    assert_eq!(session.outstanding(), 0);
+    assert!(session.unfinished.is_empty());
+    assert!(session.within_linger(), "the session lingers");
+}
+
+#[test]
+fn a_session_lingers_only_while_idle_and_stops_after_the_linger() {
+    let mut session = session_with(Vec::new(), 8);
+    assert!(!session.within_linger(), "not idle yet: no batch has ended");
+    session.idle_since = Some(Instant::now());
+    assert!(session.within_linger());
+    if let Some(long_ago) = Instant::now().checked_sub(IDLE_LINGER * 2) {
+        session.idle_since = Some(long_ago);
+        assert!(!session.within_linger());
+    }
 }
 
 #[test]

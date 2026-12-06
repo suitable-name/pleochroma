@@ -14,8 +14,8 @@ use glam::Vec3;
 use super::{
     FinishedStone, evaluate_gem_optical_metrics_finished,
     pattern::{
-        CellState, PatternCell, PatternPose, PatternRequest, PatternStack, REGION_CENTER,
-        REGION_MID, REGION_OFF_STONE, REGION_RIM, evaluate_pattern_stack_finished,
+        CellState, MAX_PATTERN_GRID, PatternCell, PatternPose, PatternRequest, PatternStack,
+        REGION_CENTER, REGION_MID, REGION_OFF_STONE, REGION_RIM, evaluate_pattern_stack_finished,
     },
     pattern_figures::{PatternFigures, dark_pocket_pct, pattern_figures},
 };
@@ -359,6 +359,53 @@ fn a_stone_without_planes_gives_misses() {
     assert_eq!(pattern_figures(&stack), PatternFigures::default());
 }
 
+/// The grid side is clamped to `1..=MAX_PATTERN_GRID` everywhere it is read.
+#[test]
+fn the_grid_side_is_clamped() {
+    assert_eq!(table_up_only(0).side(), 1);
+    assert_eq!(table_up_only(64).side(), 64);
+    assert_eq!(table_up_only(MAX_PATTERN_GRID).side(), MAX_PATTERN_GRID);
+    assert_eq!(table_up_only(u16::MAX).side(), MAX_PATTERN_GRID);
+
+    let huge = stack_of(
+        &[],
+        &GemMaterial::diamond(),
+        ring_light(),
+        &table_up_only(u16::MAX),
+        None,
+    );
+    assert_eq!(huge.grid, MAX_PATTERN_GRID);
+    let cells = usize::from(MAX_PATTERN_GRID) * usize::from(MAX_PATTERN_GRID);
+    assert_eq!(huge.region.len(), cells);
+    assert!(huge.poses.iter().all(|pose| pose.cells.len() == cells));
+
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let zero = stack_of(
+        &planes,
+        &GemMaterial::diamond(),
+        ring_light(),
+        &table_up_only(0),
+        None,
+    );
+    assert_eq!(zero.grid, 1);
+    assert_eq!(zero.region.len(), 1);
+    assert_eq!(zero.poses[0].cells.len(), 1);
+}
+
+/// An anisotropic stone's pattern is its ordinary-mode classification: it does not depend on the
+/// optic axis, which only the extraordinary mode reads.
+#[test]
+fn an_anisotropic_stones_pattern_is_the_ordinary_mode_alone() {
+    let planes = StandardGemCuts::standard_round_brilliant();
+    let along_y = GemMaterial::sapphire();
+    let mut along_x = along_y.clone();
+    along_x.c_axis = Vec3::X;
+    let request = PatternRequest::screening();
+    let first = stack_of(&planes, &along_y, ring_light(), &request, Some(2));
+    let second = stack_of(&planes, &along_x, ring_light(), &request, Some(2));
+    assert_eq!(first, second);
+}
+
 // The guards below use stacks built by hand.
 
 /// A cell with the given state, path and (for a lit cell) a straight-up exit.
@@ -460,6 +507,18 @@ fn virtual_facets_are_the_connected_same_path_groups() {
     assert_eq!(figures.direction_spread_deg, 0.0);
     assert_eq!(figures.lit_pct, 100.0);
     assert_eq!(figures.overhead_contrast, 0.0);
+}
+
+/// An unknown region code makes the stack inconsistent: all-zero figures, no pocket. A request
+/// for a pocket in at least 0 poses counts as 1, so an all-lit stack has none.
+#[test]
+fn an_unknown_region_code_and_a_zero_pose_count_are_guarded() {
+    let lit = |_: usize, _: usize| (CellState::Lit, 1);
+    let mut stack = hand_stack(&[&lit, &lit]);
+    assert_eq!(dark_pocket_pct(&stack, 0), 0.0);
+    stack.region[3] = REGION_RIM + 1;
+    assert_eq!(pattern_figures(&stack), PatternFigures::default());
+    assert_eq!(dark_pocket_pct(&stack, 1), 0.0);
 }
 
 #[test]

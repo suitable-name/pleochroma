@@ -144,3 +144,66 @@ impl<'a> EdgeBand<'a> {
         in_edge_band(self.planes, point, facet_idx, self.width)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plane closer to parallel than [`MIN_EDGE_SIN`] has no edge within reach: its distance is
+    /// divided by the clamp, not by a sine near zero.
+    #[test]
+    fn a_near_parallel_plane_is_far_away_not_infinitely_close() {
+        let top = Vec3::new(0.0, 0.0, 0.5);
+        // Exactly parallel, 0.1 above the point: the sine is 0 and the clamp divides.
+        let parallel = [
+            GpuFacetPlane::new(Vec3::Z, -0.5),
+            GpuFacetPlane::new(Vec3::Z, -0.6),
+        ];
+        let distance = edge_distance(&parallel, top, 0);
+        assert!(
+            (distance - 0.1 / MIN_EDGE_SIN).abs() < 1e-2,
+            "parallel: {distance}"
+        );
+        assert!(!in_edge_band(&parallel, top, 0, 1.0));
+        // Tilted by a sine of 8.7e-4, still under the clamp: the same distance.
+        let tilted = [
+            GpuFacetPlane::new(Vec3::Z, -0.5),
+            GpuFacetPlane::new(Vec3::new(8.7e-4, 0.0, 1.0), -0.6),
+        ];
+        let distance = edge_distance(&tilted, top, 0);
+        assert!(
+            (distance - 0.1 / MIN_EDGE_SIN).abs() < 1e-2,
+            "tilted: {distance}"
+        );
+        assert!(!in_edge_band(&tilted, top, 0, 1.0));
+    }
+
+    /// A facet that faces away from this one (antiparallel normals, as the two faces of a slab)
+    /// has sine zero as well: it is far, whatever its offset, and never puts a point in a band.
+    #[test]
+    fn an_antiparallel_facet_never_puts_a_point_in_the_band() {
+        let slab = [
+            GpuFacetPlane::new(Vec3::Z, -0.5),
+            GpuFacetPlane::new(Vec3::NEG_Z, -0.5),
+        ];
+        let top = Vec3::new(0.0, 0.0, 0.5);
+        // One unit through the slab, divided by the clamp.
+        let distance = edge_distance(&slab, top, 0);
+        assert!(
+            (distance - 1.0 / MIN_EDGE_SIN).abs() < 1.0,
+            "antiparallel: {distance}"
+        );
+        assert!(!in_edge_band(&slab, top, 0, 10.0));
+        let band = EdgeBand::of(
+            &EdgeAbrasion {
+                width: 10.0,
+                alpha: 0.3,
+                halo_rq_nm: 0.0,
+            },
+            &slab,
+            false,
+        )
+        .expect("a ground band without tools");
+        assert!(!band.contains(top, 0));
+    }
+}

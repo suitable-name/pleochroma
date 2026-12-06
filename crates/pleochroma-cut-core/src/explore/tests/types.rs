@@ -5,8 +5,8 @@ use crate::explore::{
     moves::builtin_moves,
     types::{
         BudgetPreset, ExploreBudget, ExploreConfig, ExploreHooks, ExploreOptions, FamilyTried,
-        GateFailureKind, MoveFamily, MoveParams, NotTried, TableUpFigures, TriedSummary,
-        WeaknessKind,
+        GateFailureKind, MAX_STEPS, MoveFamily, MoveParams, NotTried, RefineScope, TableUpFigures,
+        TriedSummary, WeaknessKind,
     },
 };
 use pleochroma::color::metrics::{GemOpticalMetrics, PATHS_TILT_RATING_DEFAULT_DEG};
@@ -46,7 +46,7 @@ fn the_budgets_are_the_table_of_the_blueprint() {
             standard.refine_evaluations,
             standard.gate_checks
         ),
-        (12, 20, 2, 60, 240)
+        (12, 20, 2, 60, 288)
     );
     assert_eq!(
         (
@@ -55,11 +55,11 @@ fn the_budgets_are_the_table_of_the_blueprint() {
             standard.refinement_solves,
             standard.final_scoring_units
         ),
-        (3_360, 20_160, 1_440, 8_120)
+        (3_360, 26_880, 1_920, 10_140)
     );
     assert_eq!(
         (standard.total_units, standard.total_units_wide),
-        (32_000, 44_000)
+        (87_000, 107_000)
     );
 
     let thorough = ExploreBudget::thorough();
@@ -71,7 +71,7 @@ fn the_budgets_are_the_table_of_the_blueprint() {
             thorough.refine_evaluations,
             thorough.gate_checks
         ),
-        (12, 40, 3, 150, 480)
+        (12, 40, 3, 150, 552)
     );
     assert_eq!(
         (
@@ -80,11 +80,11 @@ fn the_budgets_are_the_table_of_the_blueprint() {
             thorough.refinement_solves,
             thorough.final_scoring_units
         ),
-        (6_720, 75_600, 5_400, 12_170)
+        (6_720, 90_720, 6_480, 16_224)
     );
     assert_eq!(
         (thorough.total_units, thorough.total_units_wide),
-        (95_000, 113_000)
+        (298_000, 331_000)
     );
     assert_eq!(BudgetPreset::Quick.budget(), quick);
     assert_eq!(BudgetPreset::Standard.budget(), standard);
@@ -95,8 +95,196 @@ fn the_budgets_are_the_table_of_the_blueprint() {
 #[test]
 fn the_total_units_follow_the_rating_range() {
     let standard = ExploreBudget::standard();
-    assert_eq!(standard.total_units_for(30), 32_000);
-    assert_eq!(standard.total_units_for(90), 44_000);
+    assert_eq!(standard.total_units_for(30), 87_000);
+    assert_eq!(standard.total_units_for(90), 107_000);
+}
+
+/// The probe, scope, step and carry numbers of the three presets; Quick stays a single move.
+#[test]
+fn the_presets_carry_the_depth_numbers() {
+    let quick = ExploreBudget::quick();
+    assert_eq!(
+        (
+            quick.probe_per_family,
+            quick.probe_evaluations,
+            quick.refine_scope,
+            quick.steps
+        ),
+        (0, 0, RefineScope::Seed, 1)
+    );
+    assert_eq!(quick.carry, [0, 0, 0, 0]);
+    assert_eq!(
+        (
+            quick.later_seeds_per_family,
+            quick.later_probe_per_design,
+            quick.later_keep_per_design
+        ),
+        (0, 0, 0)
+    );
+
+    let standard = ExploreBudget::standard();
+    assert_eq!(
+        (
+            standard.probe_per_family,
+            standard.probe_evaluations,
+            standard.refine_scope,
+            standard.steps
+        ),
+        (4, 20, RefineScope::Blocks, 3)
+    );
+    assert_eq!(standard.carry, [6, 4, 0, 0]);
+    assert_eq!(
+        (
+            standard.later_seeds_per_family,
+            standard.later_probe_per_design,
+            standard.later_keep_per_design
+        ),
+        (8, 6, 2)
+    );
+
+    let thorough = ExploreBudget::thorough();
+    assert_eq!(
+        (
+            thorough.probe_per_family,
+            thorough.probe_evaluations,
+            thorough.refine_scope,
+            thorough.steps
+        ),
+        (6, 30, RefineScope::Blocks, 5)
+    );
+    assert_eq!(thorough.carry, [8, 6, 4, 2]);
+    assert_eq!(
+        (
+            thorough.later_seeds_per_family,
+            thorough.later_probe_per_design,
+            thorough.later_keep_per_design
+        ),
+        (12, 8, 2)
+    );
+    assert_eq!(MAX_STEPS, 5);
+}
+
+/// The solves of step 1 are the probes plus the rest of each kept seed, and the units follow.
+#[test]
+fn the_refinement_solves_are_the_probes_and_the_rest() {
+    for budget in [
+        ExploreBudget::quick(),
+        ExploreBudget::standard(),
+        ExploreBudget::thorough(),
+    ] {
+        let finish = budget.refine_evaluations - budget.probe_evaluations;
+        let solves = budget.families * budget.probe_per_family * budget.probe_evaluations
+            + budget.families * budget.keep_per_family * finish;
+        assert_eq!(budget.refinement_solves as usize, solves);
+        assert_eq!(budget.refinement_units, budget.refinement_solves * 14);
+    }
+}
+
+/// The formula prices every step; the numbers are worked out by hand in the comments.
+#[test]
+fn the_estimate_prices_every_step() {
+    // Standard: step 1 is 324 + 3,360 + 26,880 + 672 = 31,236; each of the 10 carried designs
+    // expands for 4,214 and takes a full score of 338; the 30 finalists cost 10,140.
+    let standard = ExploreBudget::standard();
+    assert_eq!(standard.estimated_units(30), 86_896);
+    assert_eq!(standard.estimated_units(90), 106_699);
+    // Thorough: step 1 is 98,772; each of the 20 carried designs expands for 8,806.
+    let thorough = ExploreBudget::thorough();
+    assert_eq!(thorough.estimated_units(30), 297_876);
+    assert_eq!(thorough.estimated_units(90), 331_203);
+    // Quick: base 324, 48 screenings, 6 kept seeds tested twice, 6 finalists.
+    let quick = ExploreBudget::quick();
+    assert_eq!(quick.estimated_units(30), 3_192);
+    assert_eq!(quick.estimated_units(90), 6_573);
+    assert!(
+        standard.with_steps(1).estimated_units(30) < standard.estimated_units(30),
+        "one step costs less than three"
+    );
+}
+
+/// The stored totals are the formula rounded: within 5 % for Standard and Thorough. Quick keeps
+/// its earlier numbers, which never counted the base screening and the cutting-error test of its
+/// kept seeds, so it is held to 7 %.
+#[test]
+fn the_stored_totals_follow_the_formula() {
+    let within = |stored: u32, formula: u32, percent: u32| {
+        stored.abs_diff(formula) * 100 <= formula * percent
+    };
+    for (budget, percent) in [
+        (ExploreBudget::quick(), 7),
+        (ExploreBudget::standard(), 5),
+        (ExploreBudget::thorough(), 5),
+    ] {
+        assert!(
+            within(budget.total_units, budget.estimated_units(30), percent),
+            "{budget:?} at 30"
+        );
+        assert!(
+            within(budget.total_units_wide, budget.estimated_units(90), percent),
+            "{budget:?} at 90"
+        );
+    }
+}
+
+/// `with_steps` keeps 1 to 5 steps and continues the shrink of the carry.
+#[test]
+fn with_steps_shrinks_the_carry() {
+    let standard = ExploreBudget::standard();
+    assert_eq!(standard.with_steps(5).carry, [6, 4, 2, 2]);
+    assert_eq!(standard.with_steps(5).steps, 5);
+    assert_eq!(standard.with_steps(1).carry, [0, 0, 0, 0]);
+    assert_eq!(standard.with_steps(2).carry, [6, 0, 0, 0]);
+    assert_eq!(standard.with_steps(0).steps, 1);
+    assert_eq!(standard.with_steps(9).steps, MAX_STEPS);
+
+    let quick = ExploreBudget::quick().with_steps(3);
+    assert_eq!(quick.carry, [6, 4, 0, 0]);
+    assert_eq!(
+        (
+            quick.steps,
+            quick.later_seeds_per_family,
+            quick.later_probe_per_design,
+            quick.later_keep_per_design
+        ),
+        (3, 8, 6, 2)
+    );
+    assert_eq!(quick.refine_evaluations, 0, "only the depth changes");
+
+    let thorough = ExploreBudget::thorough();
+    assert_eq!(thorough.with_steps(2).carry, [8, 0, 0, 0]);
+    assert_eq!(thorough.with_steps(4).carry, [8, 6, 4, 0]);
+}
+
+/// A preset asked for its own depth comes back unchanged, totals included; another depth moves
+/// the totals to the formula's value rounded to 1,000.
+#[test]
+fn with_steps_keeps_the_totals_in_step() {
+    assert_eq!(ExploreBudget::quick().with_steps(1), ExploreBudget::quick());
+    assert_eq!(
+        ExploreBudget::standard().with_steps(3),
+        ExploreBudget::standard()
+    );
+    assert_eq!(
+        ExploreBudget::thorough().with_steps(5),
+        ExploreBudget::thorough()
+    );
+    let deeper = ExploreBudget::standard().with_steps(5);
+    assert!(deeper.total_units > ExploreBudget::standard().total_units);
+    assert_eq!(deeper.total_units % 1_000, 0);
+    assert!(deeper.total_units.abs_diff(deeper.estimated_units(30)) <= 500);
+    assert!(deeper.total_units_wide.abs_diff(deeper.estimated_units(90)) <= 500);
+}
+
+/// The step record and the new counters start empty.
+#[test]
+fn the_new_records_start_empty() {
+    assert_eq!(FamilyTried::tried(MoveFamily::Culet).same_as_earlier, 0);
+    assert_eq!(
+        FamilyTried::skipped(MoveFamily::Girdle, NotTried::OptionOff).same_as_earlier,
+        0
+    );
+    assert!(RefineScope::Seed < RefineScope::Blocks);
+    assert!(RefineScope::Blocks < RefineScope::Stone);
 }
 
 /// A request rates the tilt over 30 degrees unless 90 is asked for, and keeps its path count inside

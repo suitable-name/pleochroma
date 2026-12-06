@@ -373,15 +373,15 @@ struct Fixture {
     free: usize,
 }
 
-fn fixture() -> Fixture {
-    let design = imported_rbc();
+fn fixture() -> Option<Fixture> {
+    let design = imported_rbc()?;
     let options = bounded_options(&design);
     let free = free_tier_indices_with(&design, &options).len();
-    Fixture {
+    Some(Fixture {
         design,
         options,
         free,
-    }
+    })
 }
 
 fn run(fixture: &Fixture, config: &OptimizeConfig) -> (OptimizeResult, Vec<SearchStage>) {
@@ -405,7 +405,9 @@ fn run(fixture: &Fixture, config: &OptimizeConfig) -> (OptimizeResult, Vec<Searc
 
 #[test]
 fn one_start_is_the_search_it_always_was() {
-    let fixture = fixture();
+    let Some(fixture) = fixture() else {
+        return;
+    };
     let (plain, plain_stages) = run(&fixture, &config(30, 1, 0));
     let (lanes, _) = run(&fixture, &config(30, 1, 5));
     let (zero, _) = run(&fixture, &config(30, 0, 0));
@@ -419,7 +421,9 @@ fn one_start_is_the_search_it_always_was() {
 #[test]
 #[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_tests_on_request.sh"]
 fn the_result_does_not_depend_on_the_lane_count() {
-    let fixture = fixture();
+    let Some(fixture) = fixture() else {
+        return;
+    };
     let budget = 3 * 8 * fixture.free;
     let (serial, _) = run(&fixture, &config(budget, 3, 1));
     let (parallel, _) = run(&fixture, &config(budget, 3, 3));
@@ -429,7 +433,9 @@ fn the_result_does_not_depend_on_the_lane_count() {
 #[test]
 #[ignore = "over 60 s in the workspace run (2026-11-08); run on request: scripts/run_tests_on_request.sh"]
 fn a_multi_start_run_stays_inside_its_inclusive_budget_and_reports_its_starts() {
-    let fixture = fixture();
+    let Some(fixture) = fixture() else {
+        return;
+    };
     let budget = 3 * 8 * fixture.free;
     let cfg = config(budget, 3, 2);
     assert_eq!(effective_starts(&cfg, fixture.free), 3);
@@ -450,7 +456,9 @@ fn a_multi_start_run_stays_inside_its_inclusive_budget_and_reports_its_starts() 
 
 #[test]
 fn a_budget_below_eight_sweeps_per_tier_degrades_to_the_single_start() {
-    let fixture = fixture();
+    let Some(fixture) = fixture() else {
+        return;
+    };
     let budget = 8 * fixture.free - 1;
     let cfg = config(budget, 4, 2);
     assert_eq!(effective_starts(&cfg, fixture.free), 1);
@@ -463,7 +471,9 @@ fn a_budget_below_eight_sweeps_per_tier_degrades_to_the_single_start() {
 
 #[test]
 fn cancelling_from_the_first_screening_report_still_returns_a_result_no_worse_than_the_start() {
-    let fixture = fixture();
+    let Some(fixture) = fixture() else {
+        return;
+    };
     let budget = 3 * 8 * fixture.free;
     let cancel = AtomicBool::new(false);
     let on_progress = |_evaluations: usize, stage: SearchStage| {

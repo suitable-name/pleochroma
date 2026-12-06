@@ -26,5 +26,8 @@ mod surface_plumbing_tests;
 
 mod wave_normal_tests;
 
+/// The bounce cap and hostile (NaN) draws.
+mod hit_cap_tests;
+
 /// The Tray Reflection: the floor bounce, the estimator rule for exit splitting over the tray.
 mod tray_mirror_tests;

@@ -122,6 +122,55 @@ impl<T> WorkQueue<T> {
             .is_empty()
     }
 
+    /// How many items the shared pool holds right now.
+    pub fn shared_len(&self) -> usize {
+        self.shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Claims one whole design for the local stream producers: the front item plus the items
+    /// that follow it while `same_group(first, next)` holds (its sibling view).
+    ///
+    /// A previously remote-failed item comes first, from the retry pile, with the retried
+    /// items of the same group behind it; the shared pool is used once that pile is empty.
+    /// Empty when both piles are.
+    #[cfg(any(feature = "gpu", test))]
+    pub fn claim_local_design(&self, same_group: impl Fn(&T, &T) -> bool) -> Vec<T> {
+        let mut retry = self
+            .local_retry
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(first) = retry.pop_front() {
+            let mut taken = vec![first];
+            while let Some(next) = retry.front() {
+                if !same_group(&taken[0], next) {
+                    break;
+                }
+                if let Some(item) = retry.pop_front() {
+                    taken.push(item);
+                }
+            }
+            return taken;
+        }
+        drop(retry);
+        let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(first) = shared.pop_front() else {
+            return Vec::new();
+        };
+        let mut taken = vec![first];
+        while let Some(next) = shared.front() {
+            if !same_group(&taken[0], next) {
+                break;
+            }
+            if let Some(item) = shared.pop_front() {
+                taken.push(item);
+            }
+        }
+        taken
+    }
+
     /// Claims the next item for the LOCAL lane only: a previously remote-failed item
     /// first (so it doesn't sit behind an arbitrarily long run of fresh work), falling
     /// back to the shared pool once that retry pile is empty.
@@ -228,6 +277,39 @@ mod tests {
         assert!(queue.shared_is_empty());
         queue.return_to_local(2);
         assert!(queue.shared_is_empty(), "retries are local-only");
+    }
+
+    #[test]
+    fn shared_len_counts_the_shared_pool_only() {
+        let queue = WorkQueue::new([1, 2, 3]);
+        assert_eq!(queue.shared_len(), 3);
+        queue.return_to_local(9);
+        assert_eq!(queue.shared_len(), 3);
+        assert_eq!(queue.claim_shared(), Some(1));
+        assert_eq!(queue.shared_len(), 2);
+    }
+
+    #[test]
+    fn claim_local_design_takes_the_front_item_and_its_sibling_view() {
+        let queue = WorkQueue::new([(1, 'f'), (1, 't'), (2, 'f'), (2, 't'), (3, 'f')]);
+        let same = |a: &(i32, char), b: &(i32, char)| a.0 == b.0;
+        assert_eq!(queue.claim_local_design(same), vec![(1, 'f'), (1, 't')]);
+        // A retried single view comes first, alone.
+        queue.return_to_local((9, 't'));
+        assert_eq!(queue.claim_local_design(same), vec![(9, 't')]);
+        assert_eq!(queue.claim_local_design(same), vec![(2, 'f'), (2, 't')]);
+        assert_eq!(queue.claim_local_design(same), vec![(3, 'f')]);
+        assert_eq!(queue.claim_local_design(same).len(), 0);
+    }
+
+    #[test]
+    fn claim_local_design_keeps_both_retried_views_together() {
+        let queue = WorkQueue::new([(5, 'f')]);
+        queue.return_to_local((1, 'f'));
+        queue.return_to_local((1, 't'));
+        let same = |a: &(i32, char), b: &(i32, char)| a.0 == b.0;
+        assert_eq!(queue.claim_local_design(same), vec![(1, 'f'), (1, 't')]);
+        assert_eq!(queue.claim_local_design(same), vec![(5, 'f')]);
     }
 
     #[test]

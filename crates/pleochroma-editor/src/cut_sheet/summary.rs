@@ -147,7 +147,7 @@ impl StoneSummary {
                 SIZE_LABEL,
                 format!("{width:.2} \u{d7} {length:.2} \u{d7} {depth:.2} mm"),
             )),
-            (None, Some(width)) => rows.push(row("Girdle diameter", format!("{width:.2} mm"))),
+            (None, Some(width)) => rows.push(row("Girdle width", format!("{width:.2} mm"))),
             (None, None) => {}
         }
         let of_width =

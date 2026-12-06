@@ -176,3 +176,132 @@ pub fn ground_albedo(alpha: f32, cos_i: f32, eta_rel: f32) -> f32 {
     }
     total.max(MIN_ALBEDO)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The table value at node `(alpha, angle, eta)`, floored like [`ground_albedo`].
+    fn node(alpha: usize, angle: usize, eta: usize) -> f32 {
+        table_values()[(alpha * ANGLE_NODES + angle) * ETA_NODES + eta].max(MIN_ALBEDO)
+    }
+
+    /// The cosine of the incidence angle at the fractional angle node `index`.
+    fn cos_at_angle_index(index: f32) -> f32 {
+        (MAX_ANGLE_DEG * index / (ANGLE_NODES - 1) as f32)
+            .to_radians()
+            .cos()
+    }
+
+    /// The index ratio at the fractional eta node `index`.
+    fn eta_at_index(index: f32) -> f32 {
+        ETA_MAX.powf(2.0 * index / (ETA_NODES - 1) as f32 - 1.0)
+    }
+
+    /// Between nodes the albedo is the trilinear interpolation of the eight surrounding table
+    /// values, whose weights are the fractional node coordinates: checked at a point 0.25 of the way
+    /// along every axis, against an interpolation written out from the node layout.
+    #[test]
+    fn off_node_albedo_is_the_trilinear_interpolation_of_the_table() {
+        // Roughness 0.225 lies a quarter of the way from the node 0.2 (index 2) to 0.3 (index 3);
+        // angle index 3.25 and eta index 8.75 are quarter and three-quarter points of their axes.
+        let (alpha, angle_index, eta_index) = (0.225f32, 3.25f32, 8.75f32);
+        let got = ground_albedo(
+            alpha,
+            cos_at_angle_index(angle_index),
+            eta_at_index(eta_index),
+        );
+        let (ta, tc, te) = (0.25f32, 0.25f32, 0.75f32);
+        let mut expected = 0.0f32;
+        for (da, wa) in [(0, 1.0 - ta), (1, ta)] {
+            for (dc, wc) in [(0, 1.0 - tc), (1, tc)] {
+                for (de, we) in [(0, 1.0 - te), (1, te)] {
+                    expected = (wa * wc * we).mul_add(node(2 + da, 3 + dc, 8 + de), expected);
+                }
+            }
+        }
+        assert!(
+            (got - expected).abs() < 2e-4,
+            "interpolated {got} vs independent {expected}"
+        );
+    }
+
+    /// The albedo never falls below [`MIN_ALBEDO`] (the 20x cap of the division), and at every node
+    /// of the table it is that node's value, floored.
+    #[test]
+    fn the_albedo_is_floored_at_the_cap_and_exact_at_every_node() {
+        const { assert!(MIN_ALBEDO > 0.0) };
+        assert!(
+            (1.0 / MIN_ALBEDO - 20.0).abs() < 1e-3,
+            "the cap is the documented 20x"
+        );
+        for (a, &alpha) in ALPHA_NODES.iter().enumerate() {
+            for c in 0..ANGLE_NODES {
+                let cos_i = node_angle_rad(c).cos();
+                for e in 0..ETA_NODES {
+                    let got = ground_albedo(alpha, cos_i, node_eta(e));
+                    assert!(
+                        got >= MIN_ALBEDO,
+                        "below the floor at ({a}, {c}, {e}): {got}"
+                    );
+                    assert!(
+                        (got - node(a, c, e)).abs() < 1e-4,
+                        "node ({a}, {c}, {e}): {got} vs {}",
+                        node(a, c, e)
+                    );
+                }
+            }
+        }
+    }
+
+    /// Beyond the ends of an axis, and for a NaN, the nearest (or first) node holds: roughness
+    /// below the first and above the last node, a cosine outside `[0, 1]`, and an index ratio
+    /// outside the `[1/3, 3]` of the table.
+    #[test]
+    fn queries_past_the_table_edges_take_the_nearest_node() {
+        let last_alpha = ALPHA_NODES.len() - 1;
+        let eta_mid = (ETA_NODES - 1) / 2;
+        // The roughness axis, at normal incidence and an index ratio of 1.
+        for alpha in [0.0, 0.01, -1.0, f32::NAN] {
+            assert_eq!(
+                ground_albedo(alpha, 1.0, 1.0),
+                node(0, 0, eta_mid),
+                "alpha {alpha}"
+            );
+        }
+        for alpha in [1.0, 2.0, 50.0] {
+            assert_eq!(
+                ground_albedo(alpha, 1.0, 1.0),
+                node(last_alpha, 0, eta_mid),
+                "alpha {alpha}"
+            );
+        }
+        // The angle axis, at the first roughness node and an index ratio of 1: a cosine above 1
+        // is normal incidence, one at or below 0 is the grazing end node.
+        for cos_i in [1.0, 1.5, 7.0] {
+            assert_eq!(
+                ground_albedo(0.05, cos_i, 1.0),
+                node(0, 0, eta_mid),
+                "cos {cos_i}"
+            );
+        }
+        for cos_i in [0.0, -0.2, -3.0] {
+            assert_eq!(
+                ground_albedo(0.05, cos_i, 1.0),
+                node(0, ANGLE_NODES - 1, eta_mid),
+                "cos {cos_i}"
+            );
+        }
+        // The index axis, at the first roughness node and normal incidence.
+        for eta in [1.0e-6, 1.0e-3, 0.0, -2.0] {
+            assert_eq!(ground_albedo(0.05, 1.0, eta), node(0, 0, 0), "eta {eta}");
+        }
+        for eta in [3.0, 4.0, 1.0e3] {
+            assert_eq!(
+                ground_albedo(0.05, 1.0, eta),
+                node(0, 0, ETA_NODES - 1),
+                "eta {eta}"
+            );
+        }
+    }
+}

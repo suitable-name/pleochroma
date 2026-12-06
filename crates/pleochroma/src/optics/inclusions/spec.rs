@@ -114,7 +114,8 @@ impl InclusionSpec {
     /// `material` supplies the principal axis (`c_axis`, with any orientation override
     /// already applied) and, for a biaxial one, the `n_alpha` direction (`alpha_axis`).
     /// `stored_second_axis` is the stone's stored Second Axis for a uniaxial material, which the
-    /// optics ignore but the silk reads as its Silk Turn. The turn of the spec, when set, wins.
+    /// optics ignore but the silk reads as its Silk Turn. The turn of the spec, when set, wins. A
+    /// non-finite turn counts as unset.
     #[must_use]
     pub fn resolve(
         &self,

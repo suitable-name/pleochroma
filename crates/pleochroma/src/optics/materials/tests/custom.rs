@@ -30,6 +30,46 @@ fn validate_refuses_hostile_scattering_values() {
     }
 }
 
+/// `validate` reports each crystal-data problem with its own variant.
+#[test]
+fn validate_refuses_hostile_crystal_data() {
+    use glam::Vec3;
+    let base = GemMaterial::sapphire();
+    for axis in [Vec3::ZERO, Vec3::new(f32::NAN, 0.0, 1.0), Vec3::INFINITY] {
+        let mut m = base.clone();
+        m.c_axis = axis;
+        assert_eq!(m.validate(), Err(MaterialProblem::CrystalAxis), "{axis}");
+    }
+    let mut m = base.clone();
+    m.alpha_axis = Some(Vec3::new(0.0, f32::NAN, 0.0));
+    assert_eq!(m.validate(), Err(MaterialProblem::CrystalAxis));
+
+    let probe = GemMaterial::new_custom("Probe", 1.2, 0.0, -0.5, [0.0; 3]);
+    assert_eq!(probe.validate(), Err(MaterialProblem::Birefringence));
+    let mut m = base;
+    m.birefringence_delta = f32::NAN;
+    assert_eq!(m.validate(), Err(MaterialProblem::Birefringence));
+
+    let mut m = GemMaterial::by_name("Andalusite").expect("built-in");
+    assert_eq!(m.validate(), Ok(()));
+    m.biaxial_delta_beta_alpha = Some(m.birefringence_delta + 0.01);
+    assert_eq!(m.validate(), Err(MaterialProblem::BiaxialOffsets));
+    m.biaxial_delta_beta_alpha = Some(-0.001);
+    assert_eq!(m.validate(), Err(MaterialProblem::BiaxialOffsets));
+}
+
+/// A NaN, infinite or negative absorption triple builds a colorless `new_custom` material.
+#[test]
+fn new_custom_sanitises_the_absorption_triple() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -3.0] {
+        let m = GemMaterial::new_custom("Probe", 1.6, 0.01, 0.0, [bad, bad, bad]);
+        assert!(
+            m.absorption.o_ray.iter().all(|b| b.peak == 0.0),
+            "{bad} must count as 0"
+        );
+    }
+}
+
 /// Scattering divides by the path scale, so `with_absorption_path_scale` ignores a non-finite or
 /// non-positive value (the previous scale stays) and takes a positive one.
 #[test]

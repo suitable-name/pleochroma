@@ -50,6 +50,10 @@ LEGACY_START = "// optics::raytracer::uniaxial_fresnel::solve4 -- Gauss-Jordan, 
 def pivot_and_swap(col, rhs):
     """Pivot search (strict >, ascending rows) plus one conditional whole-row swap."""
     out = []
+    if col == 3:
+        # Nothing below the last row: no search, no swap (and no dead pivot variables).
+        out.append(f"    // column {col}: the last column has no row below left to search")
+        return out
     out.append(f"    // column {col}: pivot search")
     out.append(f"    var piv{col}: u32 = {col}u;")
     out.append(f"    var piv_mag{col}: f32 = cplx_norm_sqr(a[{col}][{col}]);")

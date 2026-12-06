@@ -186,9 +186,9 @@ pub fn parse_yield_form(
         None
     } else {
         let value = eval_number(girdle_diameter_mm, None)
-            .map_err(|error| error.message("Girdle diameter", girdle_diameter_mm))?;
+            .map_err(|error| error.message("Girdle width", girdle_diameter_mm))?;
         if !value.is_finite() || value <= 0.0 {
-            return Err("Girdle diameter must be a positive, finite number.".to_string());
+            return Err("Girdle width must be a positive, finite number.".to_string());
         }
         Some(value)
     };

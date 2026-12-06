@@ -130,19 +130,40 @@ fn box_planes() -> Vec<(Vec3, f32)> {
 
 /// `pleochroma-cut-core`'s "CrackOtto-Step" fixture (PC 05.115, 103 tiers), built as a real
 /// [`Design`]. The first tier of each crown, pavilion and girdle block without a scale
-/// reference is given one, so the design solves.
-const CRACKOTTO_STEP_ASC: &str = include_str!(
-    "../../../crates/pleochroma-cut-core/tests/data/optimize_cost_probe_crackotto_step.asc"
-);
-
-fn crackotto_step_design() -> Design {
-    let schedule =
-        pleochroma_formats::asc::parse_asc(CRACKOTTO_STEP_ASC).expect("fixture must parse");
-    Design::from_asc_schedule_with_meets(PreformSpec::block(2.0, 1.0, 2.0), &schedule)
+/// reference is given one, so the design solves. The design comes from the library
+/// (`pleochroma_vault::test_designs`); `None` when the library or the design is missing.
+fn crackotto_step_design() -> Option<Design> {
+    let text = pleochroma_vault::test_designs::asc(
+        pleochroma_vault::test_designs::TestDesign::CrackOttoStep,
+    )?;
+    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("fixture must parse");
+    Some(Design::from_asc_schedule_with_meets(
+        PreformSpec::block(2.0, 1.0, 2.0),
+        &schedule,
+    ))
 }
 
 fn pin_camera() -> Camera {
     Camera::new(0.6, 0.35, 3.0, 42.0)
+}
+
+/// The FNV-1a hash of a facet map: its facet and preform-plane counts, then per facet its tier
+/// (`u64::MAX` for none), its index on the gear and its label.
+fn hash_facet_map(facet_map: &FacetMap) -> u64 {
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(&(facet_map.facet_count() as u64).to_le_bytes());
+    bytes.extend_from_slice(&(facet_map.preform_plane_count() as u64).to_le_bytes());
+    for facet_id in 0..facet_map.facet_count() {
+        bytes.extend_from_slice(
+            &facet_map
+                .tier_of(facet_id)
+                .map_or(u64::MAX, |t| t as u64)
+                .to_le_bytes(),
+        );
+        bytes.extend_from_slice(&facet_map.index_on_gear(facet_id).to_le_bytes());
+        bytes.extend_from_slice(facet_map.facet_label(facet_id).as_bytes());
+    }
+    fnv1a(&bytes)
 }
 
 const PIN_WIDTH: u32 = 200;
@@ -150,7 +171,9 @@ const PIN_HEIGHT: u32 = 150;
 
 #[test]
 fn solid_identity_pin_crackotto_step_full_pipeline() {
-    let design = crackotto_step_design();
+    let Some(design) = crackotto_step_design() else {
+        return;
+    };
     assert_eq!(
         design.tiers.len(),
         103,
@@ -203,20 +226,7 @@ fn solid_identity_pin_crackotto_step_full_pipeline() {
     let single_panel_hash = hash_diagram_frame(&single_panel);
 
     let facet_map = FacetMap::from_design(&design, &solved);
-    let mut facet_map_bytes: Vec<u8> = Vec::new();
-    facet_map_bytes.extend_from_slice(&(facet_map.facet_count() as u64).to_le_bytes());
-    facet_map_bytes.extend_from_slice(&(facet_map.preform_plane_count() as u64).to_le_bytes());
-    for facet_id in 0..facet_map.facet_count() {
-        facet_map_bytes.extend_from_slice(
-            &facet_map
-                .tier_of(facet_id)
-                .map_or(u64::MAX, |t| t as u64)
-                .to_le_bytes(),
-        );
-        facet_map_bytes.extend_from_slice(&facet_map.index_on_gear(facet_id).to_le_bytes());
-        facet_map_bytes.extend_from_slice(facet_map.facet_label(facet_id).as_bytes());
-    }
-    let facet_map_hash = fnv1a(&facet_map_bytes);
+    let facet_map_hash = hash_facet_map(&facet_map);
 
     // One pin per part, so a failure names the part that moved: the two rasterizer frames, the
     // two diagrams and the facet map. The values depend on glam's DMat3 determinant and inverse

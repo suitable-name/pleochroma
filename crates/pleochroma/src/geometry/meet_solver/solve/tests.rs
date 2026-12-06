@@ -12,9 +12,11 @@ use super::{
         solve_meet_points_verified, tier_instance_normals,
     },
     context::SolveContext,
+    pipeline::block_estimate,
     solve_meet_points, solve_meet_points_with, solve_meet_points_with_facts,
 };
 use crate::geometry::stone_metrics::ExternalProportions;
+use pleochroma_vault::test_designs::{self, TestDesign};
 
 /// Hand-verifiable case: a square girdle wall plus flat table/culet (all three
 /// given as scale references) fully cap a box `[-1,1] x [-0.6,0.6] x [-1,1]`. A
@@ -122,6 +124,67 @@ fn a_level_override_forces_the_tier_onto_that_vertex_level() {
         forced.mast[3]
     );
     assert!(forced.mast[3] > default_run.mast[3]);
+}
+
+/// The report text of a rank-1 tier names the refinement sweep count and how the sweeps ended.
+#[test]
+fn the_detail_names_the_refinement_sweep_count_and_its_outcome() {
+    let anchor = |angle_deg: f64, indices: Vec<f64>, mast: f64| MeetTierInput {
+        angle_deg,
+        indices,
+        constraint: MeetConstraint::ScaleReference(mast),
+        names: vec![],
+        pick: None,
+    };
+    let tiers = vec![
+        anchor(90.0, vec![0.0, 1.0, 2.0, 3.0], 1.0),
+        anchor(0.0, vec![], 0.6),
+        anchor(-0.0, vec![], 0.6),
+        MeetTierInput {
+            angle_deg: 45.0,
+            indices: vec![0.5],
+            constraint: MeetConstraint::MeetExisting,
+            names: vec![],
+            pick: None,
+        },
+    ];
+    let ctx = SolveContext::new(4, &tiers);
+    let run = ctx
+        .run_pipeline(&BTreeMap::new(), &BTreeMap::new(), &SolveControl::default())
+        .expect("an unused control never cancels");
+    let outcome = if run.converged {
+        "converged"
+    } else {
+        "sweep cap"
+    };
+    let want = format!(
+        "after {} refinement sweep(s) ({outcome})",
+        run.refine_sweeps
+    );
+    let solved = ctx.to_solved(&run);
+    assert!(
+        solved[3].detail.contains(&want),
+        "detail {:?} lacks {want:?}",
+        solved[3].detail
+    );
+}
+
+/// Two non-collinear members recover the exact `a*cos + b*sin` fit; identical members fall
+/// back to the `b`-only fit; a lone shallow member falls back to the given value.
+#[test]
+fn block_estimate_fits_then_falls_back() {
+    let (a, b) = (0.4_f64, 0.9_f64);
+    let member = |c: f64, s: f64| (c, s, a.mul_add(c, b * s));
+    let (cos_t, sin_t) = (0.5_f64, 0.75_f64.sqrt());
+    let fitted = block_estimate(&[member(0.8, 0.6), member(0.6, 0.8)], cos_t, sin_t, 7.0);
+    let want = a.mul_add(cos_t, b * sin_t);
+    assert!((fitted - want).abs() < 1e-12, "{fitted} vs {want}");
+
+    let same = (0.6_f64, 0.8_f64, 1.0_f64);
+    let b_only = block_estimate(&[same, same], 0.8, 0.6, 7.0);
+    assert!(1.25_f64.mul_add(-0.6, b_only).abs() < 1e-12, "{b_only}");
+
+    assert_eq!(block_estimate(&[(1.0, 0.05, 1.0)], 0.5, 0.5, 7.0), 7.0);
 }
 
 /// A stated `"Meet <names>"` reference must override the rank-1 prior: the tier
@@ -350,19 +413,10 @@ fn a_stop_predicate_cancels_a_whole_solve() {
 /// Two identical calls produce byte-identical results.
 #[test]
 fn solving_is_deterministic() {
-    let schedule = pleochroma_formats::asc::parse_asc(
-        "GemCad 5.0\n\
-         g 96 0.0\n\
-         y 6 y\n\
-         I 1.72\n\
-         H PC 45.149  Round Trichecker-12\n\
-         a -41.000000 0.64991234 92 n 1 84 76 68 60 52 44 36 28 20 12 4\n\
-         a -90.000000 1.07325092 92 n 2 84 76 68 60 52 44 36 28 20 12 4\n\
-         a 29.730000 0.65249790 4 n A 12 20 28 36 44 52 60 68 76 84 92\n\
-         a 25.000000 0.59508784 96 n B 16 32 48 64 80\n\
-         a 10.000000 0.48799664 96 n C 16 32 48 64 80\n",
-    )
-    .expect("must parse");
+    let Some(text) = test_designs::asc(TestDesign::RoundTrichecker12) else {
+        return;
+    };
+    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("must parse");
     let mut tiers = super::super::meet_tier_inputs_from_asc(&schedule);
     // No stated scale references: anchor one tier per block (pavilion 0, girdle 1, crown 2).
     tiers[0].constraint = MeetConstraint::ScaleReference(schedule.tiers[0].mast);
@@ -589,19 +643,10 @@ fn solve_meet_points_with_rejects_a_nan_angle() {
 /// reports `0` of the total once and is not asserted to reach it.
 #[test]
 fn solve_meet_points_with_reports_monotonic_progress_reaching_every_phases_total() {
-    let schedule = pleochroma_formats::asc::parse_asc(
-        "GemCad 5.0\n\
-         g 96 0.0\n\
-         y 6 y\n\
-         I 1.72\n\
-         H PC 45.149  Round Trichecker-12\n\
-         a -41.000000 0.64991234 92 n 1 84 76 68 60 52 44 36 28 20 12 4\n\
-         a -90.000000 1.07325092 92 n 2 84 76 68 60 52 44 36 28 20 12 4\n\
-         a 29.730000 0.65249790 4 n A 12 20 28 36 44 52 60 68 76 84 92\n\
-         a 25.000000 0.59508784 96 n B 16 32 48 64 80\n\
-         a 10.000000 0.48799664 96 n C 16 32 48 64 80\n",
-    )
-    .expect("must parse");
+    let Some(text) = test_designs::asc(TestDesign::RoundTrichecker12) else {
+        return;
+    };
+    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("must parse");
     let mut tiers = super::super::meet_tier_inputs_from_asc(&schedule);
     tiers[0].constraint = MeetConstraint::ScaleReference(schedule.tiers[0].mast);
     tiers[1].constraint = MeetConstraint::ScaleReference(schedule.tiers[1].mast);
@@ -853,6 +898,32 @@ fn a_picked_corner_sets_the_mast_where_the_shallowest_rule_would_not() {
             p3.mast
         );
         assert_eq!(p3.detail, format!("picked corner {label}"));
+    }
+}
+
+/// A pick whose indices are shifted by a whole turn of the gear names the same facets: the
+/// solve is bit-identical to the unshifted pick.
+#[test]
+fn a_pick_shifted_by_a_whole_gear_turn_solves_identically() {
+    let plain = solve_meet_points(
+        PICK_GEAR,
+        &pick_fixture(1.0, -40.0, &P3_ALL, Some(pick_of(GIRDLE_CORNER))),
+    );
+    let turn = f64::from(PICK_GEAR);
+    for shift in [turn, -turn] {
+        let shifted = GIRDLE_CORNER.map(|(tier, index)| (tier, index + shift));
+        let solved = solve_meet_points(
+            PICK_GEAR,
+            &pick_fixture(1.0, -40.0, &P3_ALL, Some(pick_of(shifted))),
+        );
+        for (i, (a, b)) in plain.iter().zip(&solved).enumerate() {
+            assert_eq!(
+                a.mast.to_bits(),
+                b.mast.to_bits(),
+                "shift {shift}, tier {i}"
+            );
+            assert_eq!(a.strategy, b.strategy, "shift {shift}, tier {i}");
+        }
     }
 }
 

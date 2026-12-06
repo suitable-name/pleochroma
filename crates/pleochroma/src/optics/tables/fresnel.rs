@@ -42,9 +42,9 @@ const MAX_KEY_CELLS: usize = 1024;
 /// Most cells over the glass index the refinement reaches.
 const MAX_INDEX_CELLS: usize = 128;
 /// Added to each end of the scanned index range, so a dispersive companion channel still hits.
-const INDEX_MARGIN: f32 = 0.01;
+pub(super) const INDEX_MARGIN: f32 = 0.01;
 /// The lowest glass index a branch covers; the formulas assume `n > 1`.
-const INDEX_FLOOR: f32 = 1.001;
+pub(super) const INDEX_FLOOR: f32 = 1.001;
 /// First wavelength (nm) of the index scan.
 const SCAN_FIRST_NM: f32 = 380.0;
 /// Step (nm) of the index scan.
@@ -122,7 +122,10 @@ fn exact_ab(side: FresnelSide, n: f64, u: f64) -> (f64, f64) {
 pub fn material_index_range(material: &GemMaterial) -> Option<(f32, f32)> {
     let mut lo = f32::INFINITY;
     let mut hi = f32::NEG_INFINITY;
+    let mut finite = true;
     let mut take = |n: f32| {
+        // `f32::min` and `f32::max` skip a NaN, so finiteness is tracked on its own.
+        finite &= n.is_finite();
         lo = lo.min(n);
         hi = hi.max(n);
     };
@@ -137,7 +140,7 @@ pub fn material_index_range(material: &GemMaterial) -> Option<(f32, f32)> {
             take(indicatrix.n_gamma);
         }
     }
-    if !(lo.is_finite() && hi.is_finite()) {
+    if !(finite && lo.is_finite() && hi.is_finite()) {
         return None;
     }
     Some((
@@ -169,7 +172,7 @@ impl FresnelBranch {
     /// confirms the result.
     #[must_use]
     pub fn build(side: FresnelSide, n_lo: f32, n_hi: f32) -> Option<Self> {
-        if n_lo.is_nan() || n_hi.is_nan() || n_lo <= 1.0 || n_hi <= n_lo {
+        if !n_lo.is_finite() || !n_hi.is_finite() || n_lo <= 1.0 || n_hi <= n_lo {
             return None;
         }
         let mut index_cells = START_INDEX_CELLS;

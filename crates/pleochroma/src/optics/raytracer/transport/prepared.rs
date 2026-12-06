@@ -7,7 +7,7 @@
 
 use super::{
     super::{
-        NUM_CHANNELS,
+        MAX_TRACER_BOUNCES, NUM_CHANNELS,
         camera::{FacetFinish, HitRecord, Ray},
         environment::{EnvironmentSource, environment_supports_nee},
         estimator::{Estimator, default_estimator},
@@ -35,7 +35,8 @@ use std::sync::Arc;
 ///
 /// The kernels are held through an [`Arc`], so they live as long as any clone does, even after
 /// the borrow of the material ends. Validation of the zones stays with whoever installs them;
-/// [`PreparedMaterial::new`] only debug-asserts it.
+/// [`PreparedMaterial::new`] drops an invalid zoning (`PreparedZoneKernels::new(..).ok()`), so the
+/// traces run the material unzoned.
 ///
 /// The optics lookup tables (`optics::tables`) are built once per frame when they are on.
 /// [`PreparedMaterial::new`] follows the process default
@@ -233,7 +234,7 @@ pub fn trace_spectral_ray_attributed_prepared(
     surface: SurfaceScene<'_>,
 ) -> (Vec3, PathEvents) {
     let mut events = PathEvents::default();
-    let mut termination = (max_bounces, PathTermination::HitCap);
+    let mut termination = (max_bounces.min(MAX_TRACER_BOUNCES), PathTermination::HitCap);
     let xyz = inner::trace_spectral_ray_inner_geom_events_surface_prepared(
         initial_ray,
         geom.planes,

@@ -168,3 +168,56 @@ impl GpuFrameRenderer {
         self.tables_in_use
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::OpticsTablesGpu;
+    use crate::renderer::gpu::merge_tests;
+
+    /// A storage buffer of `size` bytes, standing in for a built table buffer.
+    fn buffer_of(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("optics tables spare test"),
+            size,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        })
+    }
+
+    /// The buffer that was current is the spare, and a key neither slot holds is refused.
+    #[test]
+    fn the_spare_table_buffer_swaps_back_and_unknown_keys_change_nothing() {
+        let name = "the_spare_table_buffer_swaps_back_and_unknown_keys_change_nothing";
+        let Some(ctx) = merge_tests::context_or_skip(name) else {
+            return;
+        };
+        let device = &ctx.device;
+        let mut tables = OpticsTablesGpu::default();
+        tables.install(b"A", buffer_of(device, 4));
+        tables.install(b"B", buffer_of(device, 8));
+        assert_eq!(tables.buffer().map(wgpu::Buffer::size), Some(8));
+
+        assert!(tables.select(b"A"), "A is the spare and comes back");
+        assert_eq!(tables.buffer().map(wgpu::Buffer::size), Some(4));
+        assert_eq!(tables.key, b"A".to_vec());
+        assert_eq!(
+            tables.spare.as_ref().map(|(key, _)| key.as_slice()),
+            Some(b"B".as_slice())
+        );
+
+        assert!(!tables.select(b"C"), "C was never built");
+        assert_eq!(tables.buffer().map(wgpu::Buffer::size), Some(4));
+        assert_eq!(tables.key, b"A".to_vec());
+        assert_eq!(
+            tables.spare.as_ref().map(|(key, _)| key.as_slice()),
+            Some(b"B".as_slice())
+        );
+
+        // A third buffer replaces the spare: B is gone, A is the spare.
+        tables.install(b"C", buffer_of(device, 12));
+        assert_eq!(tables.buffer().map(wgpu::Buffer::size), Some(12));
+        assert!(!tables.select(b"B"));
+        assert!(tables.select(b"A"));
+        assert_eq!(tables.buffer().map(wgpu::Buffer::size), Some(4));
+    }
+}

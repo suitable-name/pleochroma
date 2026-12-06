@@ -50,6 +50,27 @@ const MIN_CASES_PER_INDICATRIX: usize = 3;
 fn build_biaxial_wave_indices_cases() -> Vec<BiaxialWaveIndicesCase> {
     let mut cases = Vec::new();
     for (name, n_alpha, n_beta, n_gamma, gamma_axis) in biaxial_test_indicatrices() {
+        // Degenerate wave normals (zero, NaN component) in the gamma-only completion. The CPU
+        // normalises with `normalize_or_zero`; whether the GPU agrees is what they pin. The
+        // expected behaviour was not known when these were added: the first run decides.
+        for wave_normal in [
+            Vec3::ZERO,
+            Vec3::new(f32::NAN, 0.0, 1.0),
+            Vec3::new(0.3, f32::NAN, 0.5),
+        ] {
+            cases.push(BiaxialWaveIndicesCase {
+                n_alpha,
+                n_beta,
+                n_gamma,
+                _pad0: 0.0,
+                gamma_axis: gamma_axis.to_array(),
+                _pad1: 0.0,
+                wave_normal: wave_normal.to_array(),
+                _pad2: 0.0,
+                a_axis_and_flag: [0.0; 4],
+            });
+        }
+        // The minimum-count guard below counts the regular cases only.
         let before = cases.len();
         // The gamma-only completion (flag 0), then the same indicatrix with its alpha
         // direction turned about gamma (the full crystal frame, `GemMaterial::alpha_axis`):
@@ -160,8 +181,31 @@ pub fn run_biaxial_wave_indices(
             alpha_axis,
         );
         let (n_slow, n_fast) = ind.wave_indices(Vec3::from_array(case.wave_normal));
-        acc.record(case, "n_slow", n_slow, gpu_out[idx * 2]);
-        acc.record(case, "n_fast", n_fast, gpu_out[idx * 2 + 1]);
+        let (gpu_slow, gpu_fast) = (gpu_out[idx * 2], gpu_out[idx * 2 + 1]);
+        if is_degenerate_normal(case.wave_normal) {
+            // `ulp_distance` reports the maximum for a NaN, so a degenerate normal compares the
+            // is-finite flag of each index (0 when CPU and GPU agree, else 1), then the values
+            // themselves only where both sides are finite.
+            for (name, cpu, gpu) in [("n_slow", n_slow, gpu_slow), ("n_fast", n_fast, gpu_fast)] {
+                let mismatch = if cpu.is_finite() == gpu.is_finite() {
+                    0.0
+                } else {
+                    1.0
+                };
+                acc.record(case, "degenerate_finite", 0.0, mismatch);
+                if cpu.is_finite() && gpu.is_finite() {
+                    acc.record(case, name, cpu, gpu);
+                }
+            }
+            continue;
+        }
+        acc.record(case, "n_slow", n_slow, gpu_slow);
+        acc.record(case, "n_fast", n_fast, gpu_fast);
     }
     acc.finish()
+}
+
+/// True for a wave normal that is the zero vector or has a non-finite component.
+fn is_degenerate_normal(wave_normal: [f32; 3]) -> bool {
+    wave_normal == [0.0; 3] || wave_normal.iter().any(|c| !c.is_finite())
 }

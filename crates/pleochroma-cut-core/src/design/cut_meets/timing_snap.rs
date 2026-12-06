@@ -27,14 +27,17 @@ use crate::{
     preform::PreformSpec,
 };
 use pleochroma::geometry::meet_solver::SolvedTier;
+use pleochroma_vault::test_designs::{self, TestDesign};
 use std::{
     hint::black_box,
     time::{Duration, Instant},
 };
 
-/// The 103-tier design of the optimizer's cost probe.
-const CRACKOTTO_STEP: &str =
-    include_str!("../../../tests/data/optimize_cost_probe_crackotto_step.asc");
+/// The `.asc` text of the 103-tier design of the optimizer's cost probe, from the design library
+/// (`pleochroma_vault::test_designs`); `None` when the library or the design is missing.
+fn crackotto_step() -> Option<String> {
+    test_designs::asc(TestDesign::CrackOttoStep)
+}
 
 /// The stages of one snap, in the order the loop reaches them.
 #[derive(Clone, Copy)]
@@ -305,10 +308,15 @@ fn brilliant() -> Design {
     )
 }
 
-/// The 103-tier design as a bare `.asc` file opens in the editor: every tier pinned.
-fn large_pinned() -> Design {
-    let schedule = pleochroma_formats::asc::parse_asc(CRACKOTTO_STEP).expect("the fixture parses");
-    Design::from_asc_schedule(PreformSpec::block(2.0, 1.0, 2.0), &schedule)
+/// The 103-tier design as a bare `.asc` file opens in the editor: every tier pinned. `None`
+/// without the design.
+fn large_pinned() -> Option<Design> {
+    let text = crackotto_step()?;
+    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("the fixture parses");
+    Some(Design::from_asc_schedule(
+        PreformSpec::block(2.0, 1.0, 2.0),
+        &schedule,
+    ))
 }
 
 /// The case for `design`; `None` when it does not solve or its stone does not close.
@@ -530,9 +538,12 @@ fn report_case(case: &Case) {
 fn timing_snap_stages() {
     print_header();
     for (name, design) in [
-        ("round_brilliant", brilliant()),
+        ("round_brilliant", Some(brilliant())),
         ("tiers_103_pinned", large_pinned()),
     ] {
+        let Some(design) = design else {
+            continue;
+        };
         match build_case(name, design) {
             Some(case) => report_case(&case),
             None => println!("MEASURE SNAP case={name} skipped=no_closed_stone"),

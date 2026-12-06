@@ -63,7 +63,7 @@ fn cheater_offset_from_text(text: &str) -> Result<Option<f64>, String> {
 /// Answers the Preform tab's sliders (`SliderModel`'s two Preform callbacks): `preform_spec`
 /// says whether a field's slider works and gives its range and value, `preform_text` is the
 /// number a drag writes into the field. Both are pure functions of their arguments (the
-/// Y-offset's range is half the Depth in millimetres, so the Depth and Girdle Diameter texts
+/// Y-offset's range is half the Depth in millimetres, so the Depth and Girdle Width texts
 /// come along); the work is done in `pleochroma_editor::slider_ranges`. A slider only fills
 /// its field in: "Apply Preform" applies it.
 fn setup_preform_slider_callbacks(ui: &MainWindow) {
@@ -252,7 +252,7 @@ pub(in crate::gui::editor) fn setup_apply_preform_y_offset_callback(
                 let Some(mm_per_unit) = st.design.mm_per_unit_from_solved(&solved) else {
                     show_toast(
                         &ui,
-                        "Set the stone width (Stone tab, or Yield in the Preform tab) before setting a Y-offset in \
+                        "Set the girdle width (Stone tab, or Yield in the Preform tab) before setting a Y-offset in \
                      millimeters.",
                         "error",
                     );

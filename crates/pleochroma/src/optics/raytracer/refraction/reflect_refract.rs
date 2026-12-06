@@ -11,7 +11,7 @@ use super::{
         ChannelTransmissionInputs, channel_unpol_reflectance, compute_channel_transmission,
         try_split_exit_channel,
     },
-    geometry::BounceRefractionGeometry,
+    geometry::{BounceRefractionGeometry, snell_sin2_t},
     tir::tir_phase_delta,
 };
 use crate::optics::{
@@ -175,7 +175,7 @@ pub(super) fn apply_refract_bounce(
             geo.n_biax_a_hero
         };
         let eta_dir = geo.n1 / n2_hero_dir;
-        let sin2_t_dir = (eta_dir * eta_dir * geo.cos_i.mul_add(-geo.cos_i, 1.0)).min(1.0);
+        let sin2_t_dir = snell_sin2_t(eta_dir, geo.cos_i).min(1.0);
         let cos_t_dir = (1.0 - sin2_t_dir).max(0.0).sqrt();
         let refr_wave_dir =
             (eta_dir * k_hat + f32::mul_add(eta_dir, geo.cos_i, -cos_t_dir) * normal).normalize();
@@ -190,7 +190,7 @@ pub(super) fn apply_refract_bounce(
             geo.n2
         };
         let eta_dir = geo.n1 / n2_hero_dir;
-        let sin2_t_dir = (eta_dir * eta_dir * geo.cos_i.mul_add(-geo.cos_i, 1.0)).min(1.0);
+        let sin2_t_dir = snell_sin2_t(eta_dir, geo.cos_i).min(1.0);
         let cos_t_dir = (1.0 - sin2_t_dir).max(0.0).sqrt();
         let refr_wave_dir =
             (eta_dir * k_hat + f32::mul_add(eta_dir, geo.cos_i, -cos_t_dir) * normal).normalize();
@@ -301,7 +301,7 @@ fn compute_channel_refraction_geometry(
     } else {
         geo.n2_ch[k]
     };
-    let sin2_t_k = (n1k / n2k).powi(2) * geo.cos_i.mul_add(-geo.cos_i, 1.0);
+    let sin2_t_k = snell_sin2_t(n1k / n2k, geo.cos_i);
     if sin2_t_k > 1.0 {
         // Channel k cannot physically transmit at this angle even though the
         // hero-driven path did. Correct and unbiased, not a bias to be corrected: its

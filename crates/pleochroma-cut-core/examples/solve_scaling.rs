@@ -30,10 +30,10 @@
 
 use pleochroma::geometry::meet_solver::SolveControl;
 use pleochroma_cut_core::{Design, PreformSpec};
+use pleochroma_vault::test_designs::{self, TestDesign};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     hint::black_box,
-    path::Path,
     sync::{
         Barrier,
         atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
@@ -253,18 +253,17 @@ fn allocation_unit(classes: &[(usize, usize)]) {
     }
 }
 
-/// Loads an `.asc` file of `tests/data` as a design with its meet structure, as the
-/// optimizer's tests do.
-fn load_design(file: &str) -> Design {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests")
-        .join("data")
-        .join(file);
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("cannot read {}: {error}", path.display()));
+/// Loads a design of the design library (`pleochroma_vault::test_designs`) as a design with its
+/// meet structure, as the optimizer's tests do; `None` when the library or the design is
+/// missing.
+fn load_design(design: TestDesign) -> Option<Design> {
+    let text = test_designs::asc(design)?;
     let schedule = pleochroma_formats::asc::parse_asc(&text)
-        .unwrap_or_else(|error| panic!("{file} does not parse: {error}"));
-    Design::from_asc_schedule_with_meets(PreformSpec::block(2.0, 1.0, 2.0), &schedule)
+        .unwrap_or_else(|error| panic!("{} does not parse: {error}", design.name()));
+    Some(Design::from_asc_schedule_with_meets(
+        PreformSpec::block(2.0, 1.0, 2.0),
+        &schedule,
+    ))
 }
 
 /// Prints the three series of one design.
@@ -319,13 +318,12 @@ fn main() {
          ratio means the allocator. cores={}",
         thread::available_parallelism().map_or(1, usize::from)
     );
-    for (case, file) in [
-        ("rbc_445", "optimize_rbc_445.asc"),
-        (
-            "crackotto_step_103",
-            "optimize_cost_probe_crackotto_step.asc",
-        ),
+    for (case, design) in [
+        ("rbc_445", TestDesign::Rbc445),
+        ("crackotto_step_103", TestDesign::CrackOttoStep),
     ] {
-        measure_case(case, &load_design(file));
+        if let Some(design) = load_design(design) {
+            measure_case(case, &design);
+        }
     }
 }

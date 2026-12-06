@@ -81,6 +81,20 @@ fn shares_add_up_to_one_and_the_higher_valence_wins_below_its_level() {
 }
 
 #[test]
+fn shares_add_up_to_one_at_a_low_temperature_too() {
+    let fe = corundum()
+        .fermi
+        .as_ref()
+        .and_then(|f| f.element("Fe"))
+        .expect("Fe");
+    let kt = super::K_B_EV * 1000.0;
+    for ef in [0.0, 1.0, 3.3, 4.6, 6.0, 9.31] {
+        let s = shares_at(fe, ef, kt);
+        assert!((s.iter().sum::<f64>() - 1.0).abs() < 1e-12, "{ef}: {s:?}");
+    }
+}
+
+#[test]
 fn undoped_sapphire_moves_up_as_the_atmosphere_gets_more_reducing() {
     let ef = |a| state(&[], input(a), &[]).ef_ev;
     let (red, neu, oxi, ox2) = (

@@ -248,12 +248,13 @@ pub fn axis_picture(state: &AppState) -> Option<AxisPicture> {
     }
     let orientation = crate::design_props::effective_orientation(state)?;
     let meta = &state.session.design.meta;
-    let block = SheetOrientation::new(
+    let mut block = SheetOrientation::new(
         orientation,
         crate::design_props::axis_is_biaxial(state),
         meta.gear_teeth_abs(),
         meta.gear_reference_angle,
     );
+    block.optic_angle_deg = crate::design_props::axis_optic_angle_deg(state);
     Some(AxisPicture::new(&block))
 }
 

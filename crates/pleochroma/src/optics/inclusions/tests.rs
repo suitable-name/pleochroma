@@ -446,6 +446,26 @@ fn the_needle_pdf_is_normalised() {
     }
 }
 
+/// With `w_i` along the axis the sampler measures the azimuth from an arbitrary perpendicular, and
+/// the density is the wrapped Cauchy about that same vector (not uniform): it integrates to one
+/// and its forward-to-backward ratio is `((1 + rho) / (1 - rho))^2`.
+#[test]
+fn the_needle_pdf_at_the_pole_follows_the_sampled_azimuth() {
+    let t = unit_vec(0.2, 0.9, -0.3);
+    let (beta, rho) = (0.1, 0.5);
+    let integral = sphere_integral_around_t(t, |w| needle_pdf(t, t, beta, rho, w));
+    assert!((integral - 1.0).abs() < 1e-2, "integral {integral}");
+    let (u, _) = perpendicular_basis(t);
+    let forward = needle_pdf(t, t, beta, rho, u);
+    let backward = needle_pdf(t, t, beta, rho, -u);
+    let expected = ((1.0 + rho) / (1.0 - rho)).powi(2);
+    assert!(
+        (forward / backward - expected).abs() < 1e-2 * expected,
+        "ratio {} expected {expected}",
+        forward / backward
+    );
+}
+
 /// The sphere integral in `(s, phi)` about the needle axis itself (the lobe is narrow in `s`).
 fn sphere_integral_around_t(t: Vec3, pdf: impl Fn(Vec3) -> f32) -> f64 {
     let (e1, e2) = perpendicular_basis(t);

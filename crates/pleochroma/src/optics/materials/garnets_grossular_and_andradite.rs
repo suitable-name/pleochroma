@@ -16,14 +16,14 @@ impl GemMaterial {
     pub(super) fn built_in_materials_garnets_grossular_and_andradite() -> Vec<Self> {
         vec![
             // Grossular (Tsavorite variety, Ca3Al2(SiO4)3:V/Cr): n_d=1.734, B-G 0.028
-            // -> Delta n(F-C) = 0.01621, A=1.734-0.008486/0.5893^2=1.709572,
+            // -> Delta n(F-C) = 0.01621, A=1.734-0.008486/0.5893^2=1.709564,
             // B=0.008486. Abbe V_d~45.71.
             Self {
                 name: "Grossular Garnet (Tsavorite)".to_string(),
                 crystal_system: CrystalSystem::Cubic,
                 optical_character: OpticalCharacter::Isotropic,
                 dispersion: DispersionModel::Cauchy {
-                    a: 1.709_572,
+                    a: 1.709_564,
                     b: 0.008_486,
                     c: 0.0,
                 },
@@ -69,13 +69,13 @@ impl GemMaterial {
             // Andradite (Demantoid variety, Ca3Fe2(SiO4)3:Cr): n_d=1.887, B-G 0.057
             // (demantoid's famously-cited dispersion, HIGHER than diamond's 0.044 B-G-
             // equivalent figure) -> Delta n(F-C) = 0.03300,
-            // A=1.887-0.017276/0.5893^2=1.837264, B=0.017276. Abbe V_d~26.88.
+            // A=1.887-0.017276/0.5893^2=1.837253, B=0.017276. Abbe V_d~26.88.
             Self {
                 name: "Andradite Garnet (Demantoid)".to_string(),
                 crystal_system: CrystalSystem::Cubic,
                 optical_character: OpticalCharacter::Isotropic,
                 dispersion: DispersionModel::Cauchy {
-                    a: 1.837_264,
+                    a: 1.837_253,
                     b: 0.017_276,
                     c: 0.0,
                 },

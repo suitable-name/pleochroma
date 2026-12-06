@@ -306,6 +306,9 @@ fn assemble_factors(
 }
 
 /// Adds photons in chunk order, preserving every floating-point reduction across workers.
+///
+/// Bilinear corners outside the map are dropped, like deposits that land off the map; the border
+/// fade (`assemble_factors`) is about zero there, so it hides the half-texel loss.
 #[expect(
     clippy::suboptimal_flops,
     reason = "the precompute has no GPU twin and no bit pin; a plain multiply-add avoids a library fma call on targets without the instruction"

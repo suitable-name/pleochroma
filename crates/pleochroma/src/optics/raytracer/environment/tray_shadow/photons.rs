@@ -218,3 +218,50 @@ pub(super) fn trace_chunk(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reflectance of exactly 0 in every band always transmits and one of exactly 1 (total
+    /// internal reflection) always reflects, whatever the draw, and neither changes the weights.
+    #[test]
+    fn a_certain_branch_ignores_the_draw_and_keeps_the_weights() {
+        let dir = Vec3::new(1.0, -0.1, 0.0).normalize();
+        for chunk in 0..256u64 {
+            // Air to a medium of the same index: no reflection at all.
+            let mut rng = SplitMix64::for_chunk(chunk);
+            let mut tau = [1.0_f32; TRAY_SHADOW_BANDS];
+            let reflected = branch(
+                dir,
+                Vec3::Y,
+                &[1.0; TRAY_SHADOW_BANDS],
+                false,
+                &mut tau,
+                &mut rng,
+            );
+            assert!(!reflected, "chunk {chunk}");
+            assert_eq!(
+                tau.map(f32::to_bits),
+                [1.0_f32; TRAY_SHADOW_BANDS].map(f32::to_bits)
+            );
+
+            // Grazing from inside a dense medium: total internal reflection in every band.
+            let mut rng = SplitMix64::for_chunk(chunk);
+            let mut tau = [1.0_f32; TRAY_SHADOW_BANDS];
+            let reflected = branch(
+                dir,
+                Vec3::Y,
+                &[1.5; TRAY_SHADOW_BANDS],
+                true,
+                &mut tau,
+                &mut rng,
+            );
+            assert!(reflected, "chunk {chunk}");
+            assert_eq!(
+                tau.map(f32::to_bits),
+                [1.0_f32; TRAY_SHADOW_BANDS].map(f32::to_bits)
+            );
+        }
+    }
+}

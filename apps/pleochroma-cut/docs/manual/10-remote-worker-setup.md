@@ -26,7 +26,7 @@ dropped.)
 ## Update the App and Every Worker Together
 
 The app and its workers must run the same version. The current version of the wire protocol
-is 46, which carries the coordinator roles for remote administration, Stone Shadow, Tray Reflection, the HDR map's turn, the stone estimator, the stone's place in the picture, its Stone Pose (Chapter 2) and the request that lets a render server rate the finalists of Design Paths (Chapter 31). Each worker builds its own map: a Preview map for the live
+is 47, which carries batch credits for preview batches, the coordinator roles for remote administration, Stone Shadow, Tray Reflection, the HDR map's turn, the stone estimator, the stone's place in the picture, its Stone Pose (Chapter 2) and the request that lets a render server rate the finalists of Design Paths (Chapter 31). Each worker builds its own map: a Preview map for the live
 viewport, a Final map for everything else (exports, jobs, final images, batches and adaptive
 passes); map bytes are never sent over the wire. The Tray Reflection travels as one number
 (the surface's head-on reflectance), and each worker builds the mirror from the stone itself. A worker can render whole beam tiles of a
@@ -37,7 +37,7 @@ whether beam tracing is on or not. After you update the app, update every worker
 coordinator that workers join) to the same release and restart them, then use **Test
 Connection** to check each one.
 
-Every worker must be on protocol 46 (version 0.12.3). The app sends the estimator with the scene
+Every worker must be on protocol 47 (version 0.12.4). The app sends the estimator with the scene
 (Chapter 9, "Exit Collection"), and a worker renders with the estimator the app sends, never
 with one of its own, so a picture shared between this computer and the workers is drawn with
 one estimator.
@@ -47,7 +47,7 @@ built without it answers every beam-tile request with "unsupported request" (cod
 keeps the connection; a standard coordinator does not forward beam tiles. A beam build of
 the app then draws those tiles on this computer or on another worker, as it does for a lost
 worker (Chapter 9), and with Remote Only the export fails.
-A beam build and a standard build of one version still pair at the handshake (protocol 46).
+A beam build and a standard build of one version still pair at the handshake (protocol 47).
 
 Adaptive sampling is an optional build feature too (`adaptive-sampling`, which a `beam` build
 includes). A worker or coordinator built without it answers every adaptive live-pass request
@@ -58,7 +58,7 @@ protocol of every build, so an adaptive build and a standard build of one versio
 
 ## Why Use a Remote Worker
 
-Both Path-Traced and Ray-Traced images can be sent to protocol-46 peers. Ray-Traced
+Both Path-Traced and Ray-Traced images can be sent to protocol-47 peers. Ray-Traced
 work carries its engine, AA count and Fire option with the resolved scene; tap ranges
 travel as sample ranges and are never merged with Path-Traced samples. Display-only
 Ray-Traced pictures are tone-mapped without the spectral denoiser. Older peers are
@@ -207,7 +207,7 @@ Where the choice lives:
 
 Click **Test Connection**. While it runs, the button shows "Testing...".
 On success you'll see something like "Compatible -- coordinator (3
-workers) (protocol v46)" (or "CPU, 16 threads" / a GPU description for a
+workers) (protocol v47)" (or "CPU, 16 threads" / a GPU description for a
 coordinator that renders on its own with `--render` and has no workers
 joined yet, or "library only (no render capacity)" if the remote only
 serves the design library — a coordinator with no joined workers and no
@@ -284,16 +284,21 @@ just now, goes to your own computer without counting as a failure. With
 **Batched previews.** Against a single worker (not a coordinator), Generate
 Previews does not send one picture per request. Each lane keeps one connection
 open for the whole run and sends the pictures in **requests of several at once**
-(both views of a design together), and sends the next request while the current
-one is still rendering, so the worker's graphics card always has work queued
-instead of idling between pictures. The worker returns each finished picture
-(the same picture your own computer would have made), and the app saves it as it
-arrives. **Pictures per Preview Request** in the same panel sets the request size
-(1 to 32, default 10). Because the batching already keeps a graphics card busy,
-a worker with a graphics card uses **2 lanes** unless you have set the lane count
-yourself; a CPU worker or a coordinator keeps the default of 4. A coordinator
-does not take batches: against one, previews are sent one picture at a time as
-before. Tilt-curve and RI range batches are not batched.
+(both views of a design together). The worker tells the app, when the
+connection opens, how many pictures it accepts outstanding at once on that
+connection (its batch credits). The app keeps that many pictures out and
+sends the next request the moment pictures come back, without waiting for the
+rest of the current request, so the worker's graphics card always has work queued
+instead of idling between pictures. The worker returns each finished picture as
+soon as it is done (the same picture your own computer would have made), and the
+app saves it as it arrives. **Pictures per Preview Request** in the same panel
+sets the request size (1 to 32, default 10); a request never holds more pictures
+than the worker has credits free, and carries whole designs. A worker with a
+graphics card gets **1 lane** unless you have set the lane count yourself, because
+one connection already keeps its card busy; a CPU worker or a coordinator keeps
+the default of 4. A coordinator does not take batches: against
+one, previews are sent one picture at a time. Tilt-curve and RI range batches are
+not batched.
 
 ## Denoise and Sample Budget
 

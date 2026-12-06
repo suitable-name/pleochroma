@@ -5,12 +5,17 @@
 //! interior dispersive event.
 
 use super::{DirectionMatch, directions_match, geometry::BounceRefractionGeometry};
-use crate::optics::{
-    birefringence::{AbsorptionTensor3, BiaxialIndicatrix},
-    materials::GemMaterial,
-    polarization::StokesVector,
-    raytracer::{NUM_CHANNELS, environment::EnvironmentSource, uniaxial_fresnel::UniaxialFrame},
-    studio_rig::StudioRig,
+use crate::{
+    optics::{
+        birefringence::{AbsorptionTensor3, BiaxialIndicatrix},
+        materials::GemMaterial,
+        polarization::StokesVector,
+        raytracer::{
+            NUM_CHANNELS, environment::EnvironmentSource, uniaxial_fresnel::UniaxialFrame,
+        },
+        studio_rig::StudioRig,
+    },
+    renderer::env_map::SpectralBasis,
 };
 use glam::Vec3;
 
@@ -130,6 +135,9 @@ pub(in crate::optics::raytracer) struct ExitSplitCtx<'a> {
     /// dispersive events; `DirectionMatch::default()` (the tolerance test) in production, and
     /// `Exact` for the beam tracer's reference tracer.
     pub(in crate::optics::raytracer) direction_match: DirectionMatch,
+    /// `SpectralBasis::at(lambdas[k])` for the path's current lambdas; rebuilt wherever the
+    /// lambdas change.
+    pub(in crate::optics::raytracer) spectral_bases: [SpectralBasis; NUM_CHANNELS],
 }
 
 const _: () = assert!(
@@ -243,7 +251,10 @@ pub(in crate::optics::raytracer) struct PathModeState {
 /// Exit events never narrow the mask: every live channel resolves its own exit
 /// direction deterministically, so every technique in a channel's family produces that
 /// channel's exit path.
-pub(super) fn narrow_compat(
+///
+/// `pub(crate)`: the GPU transport check (`renderer::gpu::transport_check::p6_exit_splitting`)
+/// calls this real function and compares it with the WGSL twin.
+pub(crate) fn narrow_compat(
     compat: &mut [u8; NUM_CHANNELS],
     dirs: &[Option<Vec3>; NUM_CHANNELS],
     hero: usize,

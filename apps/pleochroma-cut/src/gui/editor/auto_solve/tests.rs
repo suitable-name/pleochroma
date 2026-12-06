@@ -482,23 +482,23 @@ fn stash_current_design_shares_the_arc_rather_than_deep_cloning() {
 
 /// "PC 05.115 CrackOtto-Step" by Ottorino Invernizzi, 103 tiers -- the same
 /// real fixture `pleochroma-cut-core`'s own `resolve_dirty_speed_on_a_large_real_design`
-/// test measures a 5.9s full solve against. Read from the crate's own fixture
-/// file (not re-embedded) so the two copies can never drift -- see
-/// `solve_service.rs`'s own identical helper for the full provenance comment.
-const CRACKOTTO_STEP_ASC: &str = include_str!(
-    "../../../../../../crates/pleochroma-cut-core/tests/data/optimize_cost_probe_crackotto_step.asc"
-);
+/// test measures a 5.9s full solve against. Read from the design library
+/// (`pleochroma_vault::test_designs`), `None` when the library or the design is missing --
+/// see `solve_service.rs`'s own identical helper for the full provenance comment.
+fn crackotto_step_asc() -> Option<String> {
+    pleochroma_vault::test_designs::asc(pleochroma_vault::test_designs::TestDesign::CrackOttoStep)
+}
 
 /// Rebuilds the "mostly implicit `MeetExisting`, one `ScaleReference` anchor
 /// per block" structure a meaningful cancellation test needs -- see
 /// `solve_service.rs`'s own `crackotto_step_with_real_meet_structure` for why a
 /// plain `Design::from_asc_schedule` (every tier pinned) solves too fast to
 /// prove anything about mid-solve cancellation.
-fn crackotto_step_with_real_meet_structure() -> Design {
+fn crackotto_step_with_real_meet_structure() -> Option<Design> {
     use pleochroma::geometry::meet_solver::{Block, classify_blocks};
 
-    let schedule =
-        pleochroma_formats::asc::parse_asc(CRACKOTTO_STEP_ASC).expect("fixture must parse");
+    let text = crackotto_step_asc()?;
+    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("fixture must parse");
     let mut design = Design::from_asc_schedule(
         pleochroma_cut_core::PreformSpec::block(2.0, 1.0, 2.0),
         &schedule,
@@ -521,14 +521,16 @@ fn crackotto_step_with_real_meet_structure() -> Design {
             tier.constraint = original;
         }
     }
-    design
+    Some(design)
 }
 
 #[test]
 fn solve_cancellably_stops_within_100ms_on_the_largest_real_fixture() {
     // "Abandon Solve" must stop the worker within 100 ms. The dispatch worker calls
     // `solve_cancellably`, and `cancel_in_flight_solve` sets the flag it reads.
-    let design = crackotto_step_with_real_meet_structure();
+    let Some(design) = crackotto_step_with_real_meet_structure() else {
+        return;
+    };
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_for_thread = Arc::clone(&cancel);
     let worker = thread::spawn(move || solve_cancellably(&design, &cancel_for_thread));

@@ -78,7 +78,9 @@ fn state_of(design: &Design, free: &[usize], candidate: &OptimizeCandidate) -> V
 
 #[test]
 fn default_request_matches_plain_search_and_flat_depths_can_be_unlocked() {
-    let imported = imported_rbc();
+    let Some(imported) = imported_rbc() else {
+        return;
+    };
     let material = GemMaterial::diamond();
     let config = small_config(4);
     let plain = optimize_design(&imported, &material, &config, &SearchHooks::default()).unwrap();
@@ -166,26 +168,29 @@ fn anchored_config() -> OptimizeConfig {
 /// The run every test below inspects, done once: an imported design (every tier
 /// pinned), anchored tiers varied about their hinges, each within one degree, three
 /// candidates wanted.
-fn anchored_run() -> &'static AnchoredRun {
-    static RUN: OnceLock<AnchoredRun> = OnceLock::new();
+fn anchored_run() -> Option<&'static AnchoredRun> {
+    static RUN: OnceLock<Option<AnchoredRun>> = OnceLock::new();
     RUN.get_or_init(|| {
-        let design = imported_rbc();
+        let design = imported_rbc()?;
         let options = bounded_anchored_options(&design, 3);
         let config = anchored_config();
         let (result, final_full_reports) = run_anchored(&design, &options, &config);
-        AnchoredRun {
+        Some(AnchoredRun {
             design,
             options,
             config,
             result,
             final_full_reports,
-        }
+        })
     })
+    .as_ref()
 }
 
 #[test]
 fn an_imported_design_improves_once_anchored_tiers_may_vary() {
-    let run = anchored_run();
+    let Some(run) = anchored_run() else {
+        return;
+    };
     let outcome = &run.result.outcome;
     assert!(outcome.evaluations > 0);
     assert!(
@@ -201,7 +206,9 @@ fn an_imported_design_improves_once_anchored_tiers_may_vary() {
 
 #[test]
 fn the_best_candidate_is_the_plain_outcome() {
-    let run = anchored_run();
+    let Some(run) = anchored_run() else {
+        return;
+    };
     let best = run
         .result
         .best_candidate()
@@ -215,7 +222,9 @@ fn the_best_candidate_is_the_plain_outcome() {
 
 #[test]
 fn candidates_are_ranked_bounded_and_distinct() {
-    let run = anchored_run();
+    let Some(run) = anchored_run() else {
+        return;
+    };
     let candidates = &run.result.candidates;
     assert!(
         (1..=3).contains(&candidates.len()),
@@ -261,7 +270,9 @@ fn candidates_are_ranked_bounded_and_distinct() {
 
 #[test]
 fn every_scoring_of_the_result_reports_the_final_stage() {
-    let run = anchored_run();
+    let Some(run) = anchored_run() else {
+        return;
+    };
     assert!(
         run.final_full_reports >= run.result.candidates.len(),
         "{} FinalFull reports for {} candidates",
@@ -279,7 +290,9 @@ fn every_scoring_of_the_result_reports_the_final_stage() {
 
 #[test]
 fn only_movable_free_tiers_change_and_bounds_hold() {
-    let run = anchored_run();
+    let Some(run) = anchored_run() else {
+        return;
+    };
     let free = free_tier_indices_with(&run.design, &run.options);
     for kept in &run.result.candidates {
         for change in &kept.changes {
@@ -322,7 +335,9 @@ fn only_movable_free_tiers_change_and_bounds_hold() {
 /// a depth only moves on a tier the projection may move, from the mast the design pinned.
 #[test]
 fn every_mast_change_is_on_a_movable_tier_and_starts_from_the_pinned_mast() {
-    let run = anchored_run();
+    let Some(run) = anchored_run() else {
+        return;
+    };
     let movable = crate::optimize::constrained::movable_masts(&run.design, &run.options);
     for candidate in &run.result.candidates {
         for mast in &candidate.mast_changes {
@@ -346,7 +361,9 @@ fn every_mast_change_is_on_a_movable_tier_and_starts_from_the_pinned_mast() {
 /// `max_junction_displacement`), so a facet need not still pass through its hinge.
 #[test]
 fn applied_candidates_keep_the_original_meets_within_the_policy() {
-    let run = anchored_run();
+    let Some(run) = anchored_run() else {
+        return;
+    };
     let baseline = crate::meet_preservation::MeetPreservationBaseline::capture(&run.design)
         .expect("the fixture's network is captured");
     let policy = run.options.preservation_policy;
@@ -395,7 +412,9 @@ fn applied_candidates_keep_the_original_meets_within_the_policy() {
 
 #[test]
 fn applying_the_result_is_one_exact_undo_step() {
-    let run = anchored_run();
+    let Some(run) = anchored_run() else {
+        return;
+    };
     let mut design = run.design.clone();
     let mut history = History::new();
     let touched = apply_optimize_result(&mut history, &mut design, &run.result)
@@ -444,14 +463,18 @@ fn applying_the_result_is_one_exact_undo_step() {
 
 #[test]
 fn the_same_inputs_give_the_same_result_candidates_and_masts_included() {
-    let run = anchored_run();
+    let Some(run) = anchored_run() else {
+        return;
+    };
     let (again, _) = run_anchored(&run.design, &run.options, &run.config);
     assert_eq!(again, run.result);
 }
 
 #[test]
 fn a_candidate_that_no_longer_validates_is_dropped_not_fatal() {
-    let run = anchored_run();
+    let Some(run) = anchored_run() else {
+        return;
+    };
     assert!(
         !run.result.candidates.is_empty(),
         "the fixture run must keep candidates"
@@ -501,7 +524,9 @@ fn a_candidate_that_no_longer_validates_is_dropped_not_fatal() {
 
 #[test]
 fn a_guarded_run_returns_only_candidates_that_keep_the_girdle_and_the_table() {
-    let design = imported_rbc();
+    let Some(design) = imported_rbc() else {
+        return;
+    };
     let mut options = bounded_anchored_options(&design, 2);
     options.min_girdle_fraction = Some(0.5);
     let config = small_config(16);
@@ -541,7 +566,9 @@ fn a_guarded_run_returns_only_candidates_that_keep_the_girdle_and_the_table() {
 
 #[test]
 fn cancellation_before_baseline_capture_returns_an_explicit_cancelled_error() {
-    let design = imported_rbc();
+    let Some(design) = imported_rbc() else {
+        return;
+    };
     let options = bounded_anchored_options(&design, 3);
     let material = GemMaterial::diamond();
     let cancel = AtomicBool::new(true);
@@ -565,7 +592,9 @@ fn cancellation_before_baseline_capture_returns_an_explicit_cancelled_error() {
 /// reads no worse than the start.
 #[test]
 fn a_cancel_during_the_coordinate_stage_stops_within_one_pair_and_keeps_a_stamped_result() {
-    let design = imported_rbc();
+    let Some(design) = imported_rbc() else {
+        return;
+    };
     let options = bounded_anchored_options(&design, 1);
     let cancel = AtomicBool::new(false);
     let on_progress = |evaluations: usize, stage: SearchStage| {

@@ -113,11 +113,16 @@ pub fn domain_at(structure: &BraggStructure, p: Vec3) -> Domain {
 #[must_use]
 pub fn active_domain_at(structure: &BraggStructure, p: Vec3) -> Option<Domain> {
     let cell = nearest_cell(structure, structure.to_lattice(p));
-    cell_is_active(structure, cell).then(|| domain_of_cell(structure, cell))
+    let active = cell_is_active(structure, cell);
+    active.then(|| domain_of_cell_with(structure, cell, true))
 }
 
 /// The cell whose seed point is nearest to `p_lattice` (a point of the domain map's own
 /// coordinates), among the 27 cells around it.
+///
+/// For a point near a cell corner the true nearest seed can lie two cells out, so the map is a
+/// 27-cell approximation of the Voronoi diagram. It is kept because the WGSL twin
+/// (`shaders/transport_physics/12_bragg_domains.wgsl`) and the pinned goldens use it.
 ///
 /// Every cell is visited, in a fixed order and without a data-dependent skip: the compiler turns
 /// this loop into vector code, which is as fast as a search that leaves cells out.
@@ -150,15 +155,19 @@ fn cell_is_active(structure: &BraggStructure, cell: [i32; 3]) -> bool {
 /// Everything a domain owns, from its cell (a cell of the domain map's own coordinates). The
 /// normal is a world direction: a random opal normal is turned back by `lattice_from_world^T`.
 #[must_use]
+pub fn domain_of_cell(structure: &BraggStructure, cell: [i32; 3]) -> Domain {
+    domain_of_cell_with(structure, cell, cell_is_active(structure, cell))
+}
+
+/// [`domain_of_cell`] for a caller that already knows whether the cell reflects.
 #[expect(
     clippy::suboptimal_flops,
     clippy::manual_midpoint,
     reason = "the WGSL twin and the pinned goldens use this exact arithmetic"
 )]
-pub fn domain_of_cell(structure: &BraggStructure, cell: [i32; 3]) -> Domain {
+fn domain_of_cell_with(structure: &BraggStructure, cell: [i32; 3], active: bool) -> Domain {
     let seed = structure.seed;
     let id = cell_hash(cell, seed, SALT_ID);
-    let active = cell_is_active(structure, cell);
 
     // The normal-incidence Bragg wavelength: Gaussian about the middle of the color range with a
     // quarter of its width as the standard deviation (Box-Muller), clamped to the range.

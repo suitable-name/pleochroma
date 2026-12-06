@@ -196,6 +196,64 @@ fn dark_map() -> TrayShadowMap {
     )
 }
 
+/// A 2x2 map whose left texel column is dark (`0.2`) and right column bright (`0.8`), over the
+/// square `[-1, 1]^2` of the tray plane `y = -0.9`.
+fn gradient_map() -> TrayShadowMap {
+    let texel_factor = |texel: usize| if texel % 2 == 0 { 0.2 } else { 0.8 };
+    TrayShadowMap::from_parts(
+        -0.9,
+        [0.0; 2],
+        1.0,
+        2,
+        (0..4 * super::TRAY_SHADOW_BANDS)
+            .map(|k| texel_factor(k / super::TRAY_SHADOW_BANDS))
+            .collect(),
+        (0..4).map(|texel| [texel_factor(texel); 3]).collect(),
+        TrayShadowKey(2),
+    )
+}
+
+/// The factor a ray reads depends on where it starts: straight down over the left texel centre
+/// it reads `0.2`, over the right one `0.8`, and past the map edge the backdrop is unchanged.
+/// A texel centre of a 2x2 map sits at `u = -+0.5`, so the interpolation weights are exactly
+/// zero and the factor is the texel value to the bit.
+#[test]
+fn the_lookup_reads_the_texel_under_the_ray_origin() {
+    let map = gradient_map();
+    let rig = StudioRig::new(0.84, 1.2);
+    let lambdas = [391.0, 477.0, 535.0, 701.0];
+    let base = LightingPreset::IsoHemisphere
+        .studio(1.0, 0.84, 1.2)
+        .with_backdrop(0.7);
+    let env = base.with_tray_shadow(Some(&map));
+    let dir = -Vec3::Y;
+    let mut seen = Vec::new();
+    for (x, factor) in [(-0.5_f32, 0.2_f32), (0.5, 0.8), (3.0, 1.0)] {
+        let origin = Vec3::new(x, 1.0, 0.0);
+        let reference = if x.abs() <= 1.0 {
+            base.with_backdrop((0.7_f32 * factor).max(f32::MIN_POSITIVE))
+        } else {
+            base
+        };
+        let packet =
+            sample_environment_channels_at(env, origin, dir, &lambdas, Some(&rig), Vec3::Y);
+        let want = sample_environment_channels(reference, dir, &lambdas, Some(&rig), Vec3::Y);
+        assert_eq!(packet.map(f32::to_bits), want.map(f32::to_bits), "x = {x}");
+        let single =
+            sample_environment_channel_at(env, origin, dir, lambdas[0], Some(&rig), Vec3::Y);
+        assert_eq!(
+            single.to_bits(),
+            sample_environment_channel(reference, dir, lambdas[0], Some(&rig), Vec3::Y).to_bits(),
+            "x = {x}"
+        );
+        seen.push(packet.map(f32::to_bits));
+    }
+    assert_ne!(
+        seen[0], seen[1],
+        "the two texels must give different radiance"
+    );
+}
+
 #[test]
 fn far_from_the_stone_the_backdrop_is_unchanged() {
     let map = dark_map();

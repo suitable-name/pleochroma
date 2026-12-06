@@ -22,7 +22,8 @@ use crate::{
 };
 use pleochroma::{color::metrics::PATTERN_MODEL_VERSION, geometry::meet_solver::Block};
 use pleochroma_cut_core::explore::{
-    ExploreOptions, FamilyTried, MoveParams, Path, ScoredOn, Weakness,
+    ExploreBudget, ExploreOptions, FamilyTried, MoveParams, Path, PathStep, RefineScope, ScoredOn,
+    Weakness,
 };
 use serde_json::{Map, Value, json};
 
@@ -125,6 +126,22 @@ fn gate_json(run: &Run<'_>, path: &Path) -> Value {
     })
 }
 
+/// One step of a path as a JSON object: its move, its parameters, the utility of the design after
+/// it, and its figures when they were measured.
+fn step_json(step: &PathStep) -> Value {
+    let mut map = Map::new();
+    map.insert("family".to_string(), json!(family_word(step.family)));
+    map.insert("params".to_string(), params_json(&step.params));
+    map.insert(
+        "utility".to_string(),
+        json_number32(step.utility, SCORE_DECIMALS),
+    );
+    if let Some(figures) = &step.figures {
+        map.insert("figures".to_string(), figures_object(&rows(figures)));
+    }
+    Value::Object(map)
+}
+
 /// One path as a JSON object.
 fn path_json(run: &Run<'_>, number: usize, path: &Path, base: &[Row]) -> Value {
     let now = rows(&path.figures);
@@ -151,6 +168,7 @@ fn path_json(run: &Run<'_>, number: usize, path: &Path, base: &[Row]) -> Value {
     let figures = figures_object(&now);
     let changes = changes_object(base, &now);
     let gate = gate_json(run, path);
+    let steps: Vec<Value> = path.steps.iter().map(step_json).collect();
     json!({
         "number": number,
         "id": id,
@@ -160,6 +178,7 @@ fn path_json(run: &Run<'_>, number: usize, path: &Path, base: &[Row]) -> Value {
         "label": label,
         "params": params,
         "chain": chain,
+        "steps": steps,
         "addresses": addresses,
         "utility": utility,
         "figures": figures,
@@ -183,6 +202,7 @@ fn family_json(family: &FamilyTried) -> Value {
         "gate_failures": failures,
         "too_sensitive": family.too_sensitive,
         "worse": family.worse,
+        "same_as_earlier": family.same_as_earlier,
         "shown": family.shown,
     })
 }
@@ -226,6 +246,41 @@ fn options_json(options: &ExploreOptions) -> Value {
     })
 }
 
+/// The word of a refinement scope.
+const fn refine_scope_word(scope: RefineScope) -> &'static str {
+    match scope {
+        RefineScope::Seed => "seed",
+        RefineScope::Blocks => "blocks",
+        RefineScope::Stone => "stone",
+    }
+}
+
+/// The depth of the run's budget, as the keys of the report's header: the steps, the designs
+/// carried on after each, and what a probe and a later design may spend.
+fn depth_entries(budget: &ExploreBudget) -> Vec<(&'static str, Value)> {
+    let carried = budget.steps.saturating_sub(1).min(budget.carry.len());
+    let carry: Vec<usize> = budget.carry.iter().take(carried).copied().collect();
+    vec![
+        ("steps", json!(budget.steps)),
+        ("carry", json!(carry)),
+        ("probe_per_family", json!(budget.probe_per_family)),
+        ("probe_evaluations", json!(budget.probe_evaluations)),
+        (
+            "refine_scope",
+            json!(refine_scope_word(budget.refine_scope)),
+        ),
+        (
+            "later_seeds_per_family",
+            json!(budget.later_seeds_per_family),
+        ),
+        (
+            "later_probe_per_design",
+            json!(budget.later_probe_per_design),
+        ),
+        ("later_keep_per_design", json!(budget.later_keep_per_design)),
+    ]
+}
+
 /// Where the final scoring ran, as one word or `worker:NAME`.
 fn scored_on_word(scored_on: &ScoredOn) -> String {
     match scored_on {
@@ -257,7 +312,7 @@ pub(super) fn report(run: &Run<'_>) -> String {
     let status = result_sentence(result);
     let base = base_json(run, &base_rows);
     let tried = tried_json(run);
-    json_text(&json!({
+    let mut document = json!({
         "design": design,
         "file": file,
         "material": material,
@@ -279,7 +334,13 @@ pub(super) fn report(run: &Run<'_>) -> String {
         "tried": tried,
         "written": run.written,
         "notes": run.notes,
-    }))
+    });
+    if let Some(map) = document.as_object_mut() {
+        for (key, value) in depth_entries(&config.budget) {
+            map.insert(key.to_string(), value);
+        }
+    }
+    json_text(&document)
 }
 
 /// The design as the run saw it, as a JSON object.

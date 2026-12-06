@@ -10,7 +10,7 @@ use glam::DVec3;
 
 use super::{
     DISPERSION_GATE_BG, ExitRecord, PositionRef, Shader, TraceKit,
-    tests_support::{Rig, glass},
+    tests_support::{MAX_BOUNCES, Rig, SIZE, STONE_PIXELS, centre_ray, glass},
 };
 use crate::{
     geometry::tool::StoneGeometry,
@@ -19,30 +19,18 @@ use crate::{
         fluorescence::Fluorescence,
         materials::GemMaterial,
         raytracer::{
-            BACKDROP_GREY, EnvironmentSource, LightingPreset, Ray,
+            BACKDROP_GREY, EnvironmentSource, LightingPreset,
             surface::SurfaceScene,
             transport::{PreparedMaterial, trace_spectral_ray_prepared},
         },
         zoning::{Zone, ZoneAbsorption, ZoneShape, ZonedAbsorption},
     },
-    renderer::{frame_scene::FrameScene, whitted::CUTOFF},
+    renderer::{
+        frame_scene::FrameScene,
+        test_stats::{Stats, assert_z_stats, draw, smooth_environment},
+        whitted::CUTOFF,
+    },
 };
-
-pub(super) const SIZE: u32 = 16;
-pub(super) const MAX_BOUNCES: u32 = 12;
-
-/// Pixels of the 16 x 16 brilliant frame whose centre ray meets the stone.
-pub(super) const STONE_PIXELS: [(u32, u32); 6] = [(8, 8), (5, 9), (10, 6), (7, 5), (9, 10), (6, 7)];
-
-// The statistics helpers live in `renderer::test_stats`; the other path cache tests keep importing
-// them from here.
-pub(super) use crate::renderer::test_stats::{Stats, assert_z_stats, draw, smooth_environment};
-
-/// The ray through the centre of pixel `(x, y)` of the test frame.
-pub(super) fn centre_ray(rig: &Rig, (x, y): (u32, u32)) -> Ray {
-    rig.camera
-        .generate_ray(x as f32, y as f32, SIZE as f32, SIZE as f32, 0.0, 0.0)
-}
 
 /// A position whose first-run scores have a component of this size or more is run again on fresh
 /// samples by [`staged_equivalence_zs`].

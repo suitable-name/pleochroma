@@ -79,7 +79,7 @@ fn shading_normal_for_hit(
     hit_normal: Vec3,
     rounding_radius: f32,
 ) -> Vec3 {
-    if geom.is_convex() || rounding_radius <= 0.0 {
+    if geom.is_convex() || rounding_radius.is_nan() || rounding_radius <= 0.0 {
         return shading_normal_near_edge(
             geom.planes,
             hit_point,

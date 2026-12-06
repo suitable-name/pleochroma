@@ -8,12 +8,16 @@ use crate::{
     preform::PreformSpec,
 };
 use pleochroma::geometry::meet_solver::MeetConstraint;
+use pleochroma_vault::test_designs::{self, TestDesign};
 
 /// "RBC-445" (PC 13.156), 12 tiers, with real prose `G` instructions ("G TCP"/"G PCP")
-/// and named references that partially resolve. The text lives in one data file that the
-/// `candidate_eval` bench reads too. Small enough for repeated search tests; the 103-tier
-/// CrackOtto-Step file is reserved for the cost probe.
-pub(super) const RBC_445: &str = include_str!("../../../tests/data/optimize_rbc_445.asc");
+/// and named references that partially resolve. The text comes from the design library
+/// (`pleochroma_vault::test_designs`), as it does for the `candidate_eval` bench; `None`
+/// (the test skips itself) when the library or the design is missing. Small enough for
+/// repeated search tests; the 103-tier CrackOtto-Step file is reserved for the cost probe.
+pub(super) fn rbc_445_text() -> Option<String> {
+    test_designs::asc(TestDesign::Rbc445)
+}
 
 /// Builds a real [`Design`] with meet-derived structure from a raw `.asc` text. Every tier
 /// keeps its file's own [`MeetConstraint`] (`MeetExisting`/`MeetNamed`), except that each
@@ -101,16 +105,21 @@ pub(in crate::optimize) fn pinned_mast(design: &Design, index: usize) -> f64 {
     mast
 }
 
-/// [`design_with_real_meet_structure`] applied to [`RBC_445`] -- the small
-/// meet-derived fixture most of this module's tests exercise.
-pub(in crate::optimize) fn rbc_445() -> Design {
-    design_with_real_meet_structure(RBC_445)
+/// [`design_with_real_meet_structure`] applied to RBC-445 -- the small meet-derived fixture
+/// most of this module's tests exercise. `None` without the design.
+pub(in crate::optimize) fn rbc_445() -> Option<Design> {
+    let text = rbc_445_text()?;
+    Some(design_with_real_meet_structure(&text))
 }
 
-/// [`RBC_445`] imported the way a catalogue file is: every tier a `ScaleReference`
+/// RBC-445 imported the way a catalogue file is: every tier a `ScaleReference`
 /// at the file's own mast, nothing meet-derived -- the design the optimizer finds
-/// nothing free in unless it is asked to vary anchored tiers.
-pub(super) fn imported_rbc() -> Design {
-    let schedule = pleochroma_formats::asc::parse_asc(RBC_445).expect("fixture must parse");
-    Design::from_asc_schedule(PreformSpec::block(2.0, 1.0, 2.0), &schedule)
+/// nothing free in unless it is asked to vary anchored tiers. `None` without the design.
+pub(super) fn imported_rbc() -> Option<Design> {
+    let text = rbc_445_text()?;
+    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("fixture must parse");
+    Some(Design::from_asc_schedule(
+        PreformSpec::block(2.0, 1.0, 2.0),
+        &schedule,
+    ))
 }

@@ -391,7 +391,7 @@ impl EnvironmentSource<'_> {
     }
 }
 
-/// Clamps a surface-glare scale to `0.0..=1.0`, mapping NaN to `1.0` (off). The one rule behind
+/// Clamps a surface-glare scale to `0.0..=1.0`, mapping NaN to `1.0` (the unscaled default: full first-surface glare). The one rule behind
 /// [`EnvironmentSource::with_surface_glare`] and the uniform's
 /// `GpuTransportParams::with_surface_glare`.
 pub const fn clamp_surface_glare(value: f32) -> f32 {

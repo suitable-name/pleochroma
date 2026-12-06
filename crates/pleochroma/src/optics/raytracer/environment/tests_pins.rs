@@ -32,8 +32,8 @@ const HEIGHTS: [[f32; 4]; 3] = [
     [-0.1, -0.35, -0.7, -0.98],
 ];
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0100_0000_01b3;
+const FNV_OFFSET: u64 = crate::fnv::FNV1A_OFFSET;
+const FNV_PRIME: u64 = crate::fnv::FNV1A_PRIME;
 
 /// One FNV-1a hash per (preset, pose, observer, head shadow) row, in the order the test
 /// enumerates them: `LightingPreset::ALL`, then pose, then observer off/on, then head shadow.

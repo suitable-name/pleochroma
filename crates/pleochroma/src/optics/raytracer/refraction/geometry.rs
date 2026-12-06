@@ -92,7 +92,7 @@ pub(crate) fn theta_c_for_bounce(
         let mut sin_cos = (0.0f32, 1.0f32);
         for _ in 0..2 {
             let eta_guess = 1.0 / n_guess;
-            let sin2_t_guess = eta_guess * eta_guess * cos_i.mul_add(-cos_i, 1.0);
+            let sin2_t_guess = snell_sin2_t(eta_guess, cos_i);
             if sin2_t_guess > 1.0 {
                 break;
             }
@@ -113,6 +113,16 @@ pub(crate) fn theta_c_for_bounce(
         let cos_t = k_hat.dot(c_axis).clamp(-1.0, 1.0).abs();
         (sin_from_cos(cos_t), cos_t)
     }
+}
+
+/// Snell's law for the squared sine of the transmitted angle, `eta^2 * (1 - cos_i^2)`.
+///
+/// `eta` is `n_incident / n_transmitted`; a result above 1 means total internal reflection. The
+/// one place this arithmetic lives, so every CPU site rounds the same way.
+#[inline]
+#[must_use]
+pub(super) fn snell_sin2_t(eta: f32, cos_i: f32) -> f32 {
+    eta * eta * cos_i.mul_add(-cos_i, 1.0)
 }
 
 /// Sine of an angle from its non-negative cosine, factored to avoid cancellation near 1.
@@ -266,7 +276,7 @@ fn per_channel_medium_indices(
         let etak = n1k / n2k;
         n1_ch[k] = n1k;
         n2_ch[k] = n2k;
-        sin2_t_ch[k] = etak * etak * cos_i.mul_add(-cos_i, 1.0);
+        sin2_t_ch[k] = snell_sin2_t(etak, cos_i);
     }
     (n1_ch, n2_ch, sin2_t_ch)
 }
@@ -363,7 +373,7 @@ pub(crate) fn compute_bounce_refraction_geometry(
     let n1 = if inside_gem { n_medium_hero } else { 1.0 };
     let n2 = if inside_gem { 1.0 } else { n_medium_hero };
     let eta = n1 / n2;
-    let sin2_t = eta * eta * cos_i.mul_add(-cos_i, 1.0);
+    let sin2_t = snell_sin2_t(eta, cos_i);
 
     let (n1_ch, n2_ch, sin2_t_ch) = per_channel_medium_indices(inside_gem, n_medium_ch, cos_i);
 

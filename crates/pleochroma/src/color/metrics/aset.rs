@@ -105,10 +105,10 @@ pub struct AsetSpotGrid {
 
 /// The mean difference of the per-spot Blue shares between neighbouring spots, 0 to 100.
 ///
-/// The pairs are every spot with its right neighbour (`ix + 1`) and its lower neighbour
-/// (`iz + 1`) on the grid, both on the stone (`Some`). The result is
+/// The pairs are every spot with its right neighbour (`ix + 1`) and its upper neighbour
+/// (`iz + 1`, +v, toward `cam_up`) on the grid, both on the stone (`Some`). The result is
 /// `100 * sum |b_i - b_j| / pairs`, summed in `f64` in row-major order (right pair first, then
-/// lower pair), and 0 when there is no pair. Shares outside 0 to 1 are clamped, so the result lies
+/// upper pair), and 0 when there is no pair. Shares outside 0 to 1 are clamped, so the result lies
 /// in 0 to 100.
 #[must_use]
 pub fn pattern_contrast(spots: &[Option<f32>; SPOTS]) -> f32 {
@@ -137,7 +137,7 @@ pub fn pattern_contrast(spots: &[Option<f32>; SPOTS]) -> f32 {
     if pairs == 0 {
         return 0.0;
     }
-    #[allow(
+    #[expect(
         clippy::cast_possible_truncation,
         reason = "the result is in 0..=100; narrowing to f32 is the figure's precision"
     )]
@@ -212,7 +212,7 @@ impl AsetAccumulator {
     pub(super) fn finish(&self, n_total: f32) -> AsetAreaShares {
         let n_total = n_total.max(1.0);
         let share = |sum: f64| -> f32 {
-            #[allow(
+            #[expect(
                 clippy::cast_possible_truncation,
                 reason = "the sums are exact multiples of one half or float-precision weights"
             )]

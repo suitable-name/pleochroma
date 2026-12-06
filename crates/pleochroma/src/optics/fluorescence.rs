@@ -140,10 +140,16 @@ impl FluorescentEmitter {
     /// lines narrower than [`MIN_EMISSION_FWHM_NM`] widened).
     #[must_use]
     pub fn emission_density(&self, lambda_nm: f32) -> f32 {
-        EmitterTable::lines(&self.emission)
-            .iter()
-            .map(|l| l.eval(lambda_nm))
-            .sum()
+        self.emission_density_fn()(lambda_nm)
+    }
+
+    /// The emission spectrum as a function of wavelength, its lines built once.
+    ///
+    /// Gives the same bits as [`Self::emission_density`], which rebuilds the lines on each
+    /// call; use this when evaluating many wavelengths.
+    pub fn emission_density_fn(&self) -> impl Fn(f32) -> f32 + '_ {
+        let lines = EmitterTable::lines(&self.emission);
+        move |lambda_nm| lines.iter().map(|l| l.eval(lambda_nm)).sum()
     }
 }
 
@@ -270,6 +276,71 @@ struct Tables {
 const CAMERA_MIN_NM: f32 = 380.0;
 const CAMERA_SPAN_NM: f32 = 400.0;
 
+/// Why a [`Fluorescence`] is refused by [`Fluorescence::validate`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum FluorescenceError {
+    /// More than [`MAX_EMITTERS`] emitters.
+    TooManyEmitters {
+        /// The number of emitters found.
+        count: usize,
+    },
+    /// An emitter's quantum yield is not a finite number in `[0, 1]`.
+    QuantumYieldOutOfRange {
+        /// Index of the emitter.
+        emitter: usize,
+        /// The offending quantum yield.
+        value: f32,
+    },
+    /// An emitter has more than [`MAX_BANDS`] excitation or emission bands.
+    TooManyBands {
+        /// Index of the emitter.
+        emitter: usize,
+    },
+    /// An excitation band has a non-finite value, a width not above 0, or a negative peak.
+    InvalidExcitationBand {
+        /// Index of the emitter.
+        emitter: usize,
+        /// The offending band.
+        band: AbsorptionBand,
+    },
+    /// An emission band has a non-finite value, a width not above 0, or a negative weight.
+    InvalidEmissionBand {
+        /// Index of the emitter.
+        emitter: usize,
+        /// The offending band.
+        band: EmissionBand,
+    },
+}
+
+impl std::fmt::Display for FluorescenceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooManyEmitters { count } => {
+                write!(f, "fluorescence has {count} emitters (max {MAX_EMITTERS})")
+            }
+            Self::QuantumYieldOutOfRange { emitter, value } => write!(
+                f,
+                "fluorescence emitter {emitter}: quantum_yield {value} outside [0, 1]"
+            ),
+            Self::TooManyBands { emitter } => write!(
+                f,
+                "fluorescence emitter {emitter}: more than {MAX_BANDS} excitation or emission bands"
+            ),
+            Self::InvalidExcitationBand { emitter, band } => write!(
+                f,
+                "fluorescence emitter {emitter}: invalid excitation band {band:?}"
+            ),
+            Self::InvalidEmissionBand { emitter, band } => write!(
+                f,
+                "fluorescence emitter {emitter}: invalid emission band {band:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FluorescenceError {}
+
 /// The wire form of [`Fluorescence`]: the emitters, nothing else (the cache is rebuilt).
 #[derive(Serialize, Deserialize)]
 struct FluorescenceWire {
@@ -324,25 +395,22 @@ impl Fluorescence {
     ///
     /// # Errors
     ///
-    /// A message naming the first violation.
-    pub fn validate(&self) -> Result<(), String> {
+    /// The first violation, as a [`FluorescenceError`].
+    pub fn validate(&self) -> Result<(), FluorescenceError> {
         if self.emitters.len() > MAX_EMITTERS {
-            return Err(format!(
-                "fluorescence has {} emitters (max {MAX_EMITTERS})",
-                self.emitters.len()
-            ));
+            return Err(FluorescenceError::TooManyEmitters {
+                count: self.emitters.len(),
+            });
         }
         for (i, e) in self.emitters.iter().enumerate() {
             if !(e.quantum_yield.is_finite() && (0.0..=1.0).contains(&e.quantum_yield)) {
-                return Err(format!(
-                    "fluorescence emitter {i}: quantum_yield {} outside [0, 1]",
-                    e.quantum_yield
-                ));
+                return Err(FluorescenceError::QuantumYieldOutOfRange {
+                    emitter: i,
+                    value: e.quantum_yield,
+                });
             }
             if e.excitation.len() > MAX_BANDS || e.emission.len() > MAX_BANDS {
-                return Err(format!(
-                    "fluorescence emitter {i}: more than {MAX_BANDS} excitation or emission bands"
-                ));
+                return Err(FluorescenceError::TooManyBands { emitter: i });
             }
             for b in &e.excitation {
                 let ok = [b.center_nm, b.width_nm, b.peak]
@@ -352,9 +420,10 @@ impl Fluorescence {
                     && b.peak >= 0.0
                     && b.center_nm > 0.0;
                 if !ok {
-                    return Err(format!(
-                        "fluorescence emitter {i}: invalid excitation band {b:?}"
-                    ));
+                    return Err(FluorescenceError::InvalidExcitationBand {
+                        emitter: i,
+                        band: *b,
+                    });
                 }
             }
             for b in &e.emission {
@@ -365,9 +434,10 @@ impl Fluorescence {
                     && b.weight >= 0.0
                     && b.centre_nm > 0.0;
                 if !ok {
-                    return Err(format!(
-                        "fluorescence emitter {i}: invalid emission band {b:?}"
-                    ));
+                    return Err(FluorescenceError::InvalidEmissionBand {
+                        emitter: i,
+                        band: *b,
+                    });
                 }
             }
         }
@@ -421,10 +491,10 @@ impl Fluorescence {
     #[must_use]
     pub fn camera_wavelength(&self, hero_rand: f32) -> (f32, f32) {
         let cdf = &self.tables().guide_cdf;
-        if cdf.is_empty() {
-            return (hero_rand.mul_add(CAMERA_SPAN_NM, CAMERA_MIN_NM), 1.0);
-        }
         let h = hero_rand.clamp(0.0, 1.0);
+        if cdf.is_empty() {
+            return (h.mul_add(CAMERA_SPAN_NM, CAMERA_MIN_NM), 1.0);
+        }
         let lambda = if h < 0.5 {
             (2.0 * h).mul_add(CAMERA_SPAN_NM, CAMERA_MIN_NM)
         } else {
@@ -778,6 +848,54 @@ mod tests {
         // No emitter: uniform, weight exactly 1.
         let none = Fluorescence::default();
         assert_eq!(none.camera_wavelength(0.25), (480.0, 1.0));
+    }
+
+    /// With `u_emitter = 1` the draw lands on the last emitter that can fire, and its
+    /// excitation wavelength does not depend on the other emitters.
+    #[test]
+    fn the_last_emitter_is_chosen_at_the_top_of_the_emitter_draw() {
+        let first = ruby_like(1.0);
+        let mut last = ruby_like(0.5);
+        last.excitation = vec![AbsorptionBand::energy(480.0, 3000.0, 0.5)];
+        let both = Fluorescence::new(vec![first, last.clone()]);
+        let only_last = Fluorescence::new(vec![last]);
+        let from_both = both.sample_excitation(694.0, 1.0, 0.5);
+        assert!(from_both.is_some());
+        assert_eq!(from_both, only_last.sample_excitation(694.0, 1.0, 0.5));
+    }
+
+    /// Emission centres outside the camera range keep the camera wavelength finite and in
+    /// range, and their density over 380-780 nm is far below one.
+    #[test]
+    fn emission_outside_the_camera_range_stays_bounded() {
+        let mut e = ruby_like(1.0);
+        e.emission = vec![
+            EmissionBand::new(300.0, 2.0, 1.0),
+            EmissionBand::new(850.0, 2.0, 1.0),
+        ];
+        let fl = Fluorescence::new(vec![e.clone()]);
+        let (lambda, weight) = fl.camera_wavelength(0.75);
+        assert!(
+            lambda.is_finite() && (380.0..=780.0).contains(&lambda),
+            "{lambda}"
+        );
+        assert!(weight.is_finite() && weight > 0.0, "{weight}");
+        let area: f32 = (380..780).map(|i| e.emission_density(i as f32 + 0.5)).sum();
+        assert!(area < 1.0, "area {area}");
+    }
+
+    /// The hoisted density function gives the same bits as the one-shot method.
+    #[test]
+    fn the_emission_density_function_matches_the_method() {
+        let e = ruby_like(1.0);
+        let density = e.emission_density_fn();
+        for i in 0..=400u16 {
+            let lambda = f32::from(i) + 380.0;
+            assert_eq!(
+                density(lambda).to_bits(),
+                e.emission_density(lambda).to_bits()
+            );
+        }
     }
 
     #[test]

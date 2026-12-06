@@ -9,7 +9,7 @@
 //!
 //! The rays are classified by the same code as the 18 x 18 fan ([`classify_ray`]), with the
 //! head-shadow cone centred on the pose's own view direction. An anisotropic stone is traced as
-//! its ordinary mode only, like the diagnostic image.
+//! its ordinary mode only (unlike the diagnostic image, which traces both eigenmodes).
 
 use std::f32::consts::{PI, TAU};
 
@@ -62,13 +62,17 @@ const CANCEL_STRIDE: usize = 64;
 /// The ray origins stand this many times as far back as the fan's, so they are outside the stone.
 const STANDOFF_FACTOR: f32 = 2.0;
 
+/// The largest grid side a [`PatternRequest`] is traced with; a larger `grid` is clamped to it.
+pub const MAX_PATTERN_GRID: u16 = 256;
+
 /// What one stack asks for: the grid and the rock.
 ///
 /// The rock is a tilt of each of `rock_deg` (angles of zero are unused) toward each stone
 /// azimuth of `rock_axes_deg`, both signs, after the table-up pose.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PatternRequest {
-    /// Cells across the face: 40 for screening, 64 for reported figures.
+    /// Cells across the face: 40 for screening, 64 for reported figures; clamped to
+    /// 1 through [`MAX_PATTERN_GRID`] (see [`Self::side`]).
     pub grid: u16,
     /// The rock angles in degrees; a value of zero or less leaves its slot unused.
     pub rock_deg: [f32; 3],
@@ -122,6 +126,20 @@ impl PatternRequest {
             slot += 1;
         }
         1 + 2 * self.rock_axes_deg.len() * used
+    }
+
+    /// The grid side in use: `grid` clamped to 1 through [`MAX_PATTERN_GRID`].
+    ///
+    /// A stored or hostile request cannot ask for an unbounded `grid * grid` stack.
+    #[must_use]
+    pub const fn side(&self) -> u16 {
+        if self.grid < 1 {
+            1
+        } else if self.grid > MAX_PATTERN_GRID {
+            MAX_PATTERN_GRID
+        } else {
+            self.grid
+        }
     }
 }
 
@@ -294,7 +312,7 @@ pub fn pattern_cell_point(
     row: usize,
     col: usize,
 ) -> (f32, f32) {
-    let cell = 2.0 * half_extent / f32::from(grid.max(1));
+    let cell = 2.0 * half_extent / f32::from(grid.clamp(1, MAX_PATTERN_GRID));
     let shift = if half_cell_shift { 0.5 } else { 0.0 };
     let at = |index: usize| (index as f32 + 0.5 + shift).mul_add(cell, -half_extent);
     (at(col), at(row))
@@ -327,11 +345,12 @@ fn angle_bin(x: f32, z: f32) -> usize {
 
 /// Every cell point of the grid, row-major.
 fn grid_points(request: &PatternRequest, half_extent: f32) -> Vec<(f32, f32)> {
-    let side = usize::from(request.grid);
+    let grid = request.side();
+    let side = usize::from(grid);
     (0..side)
         .flat_map(|row| {
             (0..side).map(move |col| {
-                pattern_cell_point(half_extent, request.grid, request.half_cell_shift, row, col)
+                pattern_cell_point(half_extent, grid, request.half_cell_shift, row, col)
             })
         })
         .collect()
@@ -515,10 +534,10 @@ fn region_of(radius: f32, reach: f32) -> u8 {
 
 /// A stack in which every ray missed: the stone has no planes to trace.
 fn empty_stack(request: &PatternRequest) -> PatternStack {
-    let side = usize::from(request.grid);
+    let side = usize::from(request.side());
     let cells = vec![PatternCell::MISS; side * side];
     PatternStack {
-        grid: request.grid,
+        grid: request.side(),
         region: vec![REGION_OFF_STONE; side * side],
         poses: vec![PatternPose { cells }; request.pose_count()],
     }
@@ -575,7 +594,7 @@ pub fn evaluate_pattern_stack_finished(
         poses.push(PatternPose { cells });
     }
     Some(PatternStack {
-        grid: request.grid,
+        grid: request.side(),
         region,
         poses,
     })

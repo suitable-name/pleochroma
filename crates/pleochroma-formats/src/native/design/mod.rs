@@ -28,7 +28,8 @@ mod tests_meta;
 pub use attachment::{
     AttachmentBlob, AttachmentProblem, AttachmentRole, AttachmentTable, AttachmentsError,
     MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_MIME_BYTES, MAX_ATTACHMENT_NAME_BYTES, MAX_ATTACHMENTS,
-    attachment_blobs, attachment_tables, mime_type_for_name, validate_attachments,
+    attachment_blobs, attachment_tables, is_extraction_safe_name, mime_type_for_name,
+    validate_attachments,
 };
 pub use codec::{
     DesignFileError, FileKind, check_header, detect_kind, parse, parse_structure, parse_verified,

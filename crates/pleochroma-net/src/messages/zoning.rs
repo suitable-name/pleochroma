@@ -611,7 +611,7 @@ mod tests {
             4
         );
         assert_eq!(
-            PROTOCOL_VERSION, 46,
+            PROTOCOL_VERSION, 47,
             "zoning itself needs no protocol bump; the pinned value moves with the other changes"
         );
     }

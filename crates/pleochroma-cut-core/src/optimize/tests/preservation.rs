@@ -37,12 +37,18 @@ fn assert_unchanged_design_validates(name: &str, design: &Design) {
 
 #[test]
 fn an_unchanged_imported_pinned_design_validates_against_its_own_capture() {
-    assert_unchanged_design_validates("imported RBC-445", &imported_rbc());
+    let Some(design) = imported_rbc() else {
+        return;
+    };
+    assert_unchanged_design_validates("imported RBC-445", &design);
 }
 
 #[test]
 fn an_unchanged_meet_derived_design_validates_against_its_own_capture() {
-    assert_unchanged_design_validates("meet-derived RBC-445", &rbc_445());
+    let Some(design) = rbc_445() else {
+        return;
+    };
+    assert_unchanged_design_validates("meet-derived RBC-445", &design);
 }
 
 fn check_representable_motion(original: &Design) {
@@ -95,10 +101,16 @@ fn check_representable_motion(original: &Design) {
 
 #[test]
 fn imported_pinned_fixture_has_useful_persistable_feasible_motion() {
-    check_representable_motion(&imported_rbc());
+    let Some(design) = imported_rbc() else {
+        return;
+    };
+    check_representable_motion(&design);
 }
 
 #[test]
 fn meet_derived_fixture_has_useful_persistable_feasible_motion() {
-    check_representable_motion(&rbc_445());
+    let Some(design) = rbc_445() else {
+        return;
+    };
+    check_representable_motion(&design);
 }

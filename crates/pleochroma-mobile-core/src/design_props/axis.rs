@@ -13,7 +13,8 @@ use pleochroma::{
 };
 use pleochroma_cut_core::{
     AxisPreset, CrystalOrientation, color_presets,
-    crystal_axis::orientation_sentence_for_character, stone_orientation, width_azimuth_deg,
+    crystal_axis::orientation_sentence_for_character, optic_axis_angle_deg, stone_orientation,
+    width_azimuth_deg,
 };
 
 use super::{
@@ -59,6 +60,15 @@ pub fn material_default_orientation(state: &AppState) -> Option<CrystalOrientati
 #[must_use]
 pub fn axis_is_biaxial(state: &AppState) -> bool {
     resolved_gem(state).is_some_and(|gem| gem.biaxial_delta_beta_alpha.is_some())
+}
+
+/// The half angle between the optic axes of the design's biaxial material, in degrees (at the
+/// sodium D line). `None` for a uniaxial, isotropic or unknown material.
+#[must_use]
+pub fn axis_optic_angle_deg(state: &AppState) -> Option<f64> {
+    resolved_gem(state)
+        .filter(|gem| gem.biaxial_delta_beta_alpha.is_some())
+        .and_then(|gem| optic_axis_angle_deg(&gem))
 }
 
 /// The orientation the stone renders with: the design's own setting when its override is on, else

@@ -538,8 +538,9 @@ fn display_geometry_pairs_each_step_s_tools_with_its_planes() {
     assert_eq!(finished.planes, tools_after(7).planes);
 }
 
-/// `pleochroma-cut-core`'s "CrackOtto-Step" fixture (103 tiers) as a full [`Design`],
-/// not raw planes: every tier is implicit
+/// The "CrackOtto-Step" design (103 tiers), read from the design library
+/// (`pleochroma_vault::test_designs`; `None` when it is missing, and the test skips), as a
+/// full [`Design`], not raw planes: every tier is implicit
 /// `MeetExisting`, so one `ScaleReference` anchor is bootstrapped per
 /// crown/pavilion/girdle block from that tier's real recorded mast, leaving the
 /// rest genuinely free.
@@ -547,14 +548,15 @@ fn display_geometry_pairs_each_step_s_tools_with_its_planes() {
 /// `#[cfg(not(target_arch = "wasm32"))]`: its only caller
 /// (`timing_resolve_dirty_on_crackotto_step_103_tier`) is gated the same way.
 #[cfg(not(target_arch = "wasm32"))]
-const CRACKOTTO_STEP_ASC: &str =
-    include_str!("../../../pleochroma-cut-core/tests/data/optimize_cost_probe_crackotto_step.asc");
-
-#[cfg(not(target_arch = "wasm32"))]
-fn crackotto_step_design() -> Design {
-    let schedule =
-        pleochroma_formats::asc::parse_asc(CRACKOTTO_STEP_ASC).expect("fixture must parse");
-    Design::from_asc_schedule_with_meets(PreformSpec::block(2.0, 1.0, 2.0), &schedule)
+fn crackotto_step_design() -> Option<Design> {
+    let text = pleochroma_vault::test_designs::asc(
+        pleochroma_vault::test_designs::TestDesign::CrackOttoStep,
+    )?;
+    let schedule = pleochroma_formats::asc::parse_asc(&text).expect("fixture must parse");
+    Some(Design::from_asc_schedule_with_meets(
+        PreformSpec::block(2.0, 1.0, 2.0),
+        &schedule,
+    ))
 }
 
 /// Timing measurement, not a correctness check. It calls `Design::resolve_dirty` directly
@@ -566,7 +568,9 @@ fn crackotto_step_design() -> Design {
 #[ignore = "timing measurement, not a correctness check -- run with \
                 --release --ignored --nocapture"]
 fn timing_resolve_dirty_on_crackotto_step_103_tier() {
-    let design = crackotto_step_design();
+    let Some(design) = crackotto_step_design() else {
+        return;
+    };
     assert_eq!(
         design.tiers.len(),
         103,

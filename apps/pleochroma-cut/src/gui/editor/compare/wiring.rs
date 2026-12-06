@@ -267,10 +267,10 @@ fn register_window_callbacks(window: &CompareWindow, deps: &CompareDeps) {
     model.on_reference_changed(move |index| {
         change_reference(&reference_deps, Surface::Window, index);
     });
-    // The metrics strip's tilt average (the Retarget dialog's pane has no strip).
+    // The metrics strip's tilt average and pattern rating start by themselves once the strip is
+    // shown (`host::on_session_built`); these buttons start one again after a Cancel or a failure.
     model.on_tilt_requested(|| host::start_tilt(Surface::Window));
     model.on_tilt_cancelled(|| host::cancel_tilt(Surface::Window));
-    // "Rate the Pattern": traces both sides' rock stack on demand (never by itself).
     model.on_pattern_requested(|| host::start_pattern(Surface::Window));
     // The window's "?" button: its own `HelpModel` instance hands the topic to the main window,
     // which owns the help window.

@@ -86,6 +86,10 @@ impl ExpTable {
     /// When every lane is inside the table range the eight lookups are used; otherwise the whole
     /// array goes to the polynomial [`crate::simd::exp_f32x8`], so an out-of-range lane (or a
     /// NaN) behaves exactly as it does with the tables off.
+    ///
+    /// Unlike the GPU `ot_exp_of`, which falls back per lane, the whole batch falls back here;
+    /// the two differ by at most the table error (about 4e-6 relative), and only when tables are
+    /// on.
     #[must_use]
     pub fn exp_array(&self, args: [f32; 8]) -> [f32; 8] {
         if !args.iter().all(|a| (EXP_TABLE_MIN_ARG..=0.0).contains(a)) {

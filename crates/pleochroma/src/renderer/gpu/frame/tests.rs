@@ -9,7 +9,7 @@ use crate::{
     renderer::buffers::transport_env_mode,
 };
 use bind_groups::{WAVEFRONT_STOKES_BYTES_PER_TUPLE, wavefront_pixel_cap};
-use dispatch::{chunk_pixels_for, environment_params};
+use dispatch::{blend_ns_per_tuple, chunk_pixels_for, environment_params};
 use readback::staging_needs_growth;
 
 /// [`staging_needs_growth`] must say "grow" exactly when the current capacity is too
@@ -108,6 +108,38 @@ fn a_byte_budget_smaller_than_the_timing_floor_still_wins() {
              byte_budget_pixels={byte_budget_pixels})"
         );
     }
+}
+
+/// A renderer that ran fast and then slow shrinks its chunks step by step: the estimate never
+/// lets a chunk grow during the slow phase, and ten slow measurements bring it to the slow
+/// target.
+#[test]
+fn the_timing_estimate_follows_a_fast_then_slow_gpu_down_to_the_slow_target() {
+    let num_pixels = 10_000_000;
+    let byte_budget_pixels = chunk_pixels_for(CHUNK_BUDGET_BYTES, 1, num_pixels);
+    let mut ema = None;
+    for _ in 0..10 {
+        ema = Some(blend_ns_per_tuple(ema, 1.0));
+    }
+    let mut previous = GpuFrameRenderer::next_chunk_pixels(ema, byte_budget_pixels, 1, num_pixels);
+    for step in 0..10 {
+        ema = Some(blend_ns_per_tuple(ema, 1000.0));
+        let picked = GpuFrameRenderer::next_chunk_pixels(ema, byte_budget_pixels, 1, num_pixels);
+        assert!(
+            picked <= previous,
+            "step {step}: the chunk grew from {previous} to {picked} while the GPU got slower"
+        );
+        previous = picked;
+    }
+    // 1000 ns per tuple targets TARGET_CHUNK_MS / 1000 ns tuples; the estimate is 0.7^10 (3 %)
+    // short of 1000 ns after ten steps, so the chunk is at most 10 % above that target.
+    let slow_target = TARGET_CHUNK_MS * 1.0e6 / 1000.0;
+    assert!(
+        previous as f64 <= 1.1 * slow_target,
+        "after ten slow chunks the size is still {previous}, target {slow_target}"
+    );
+    // The first measurement is taken as it is.
+    assert_eq!(blend_ns_per_tuple(None, 7.5), 7.5);
 }
 
 #[test]

@@ -44,6 +44,36 @@ fn a_zero_width_mirror_has_a_finite_density() {
     assert!(platelet_pdf(w_i, Vec3::Z, 0.0, reflected).is_finite());
 }
 
+/// `sigma` is `sigma_with_kappa` of the structure's own kappa bit for bit, and each lane of the
+/// eight-wide form is within 4 ULP of the scalar value at that wavelength.
+#[test]
+fn sigma_delegates_and_the_x8_lanes_match_the_scalar() {
+    let structure = opal_structure(11);
+    let domain = (0..64)
+        .find_map(|i| active_domain_at(&structure, Vec3::splat(i as f32 * 0.37)))
+        .expect("coverage 0.8 gives an active domain within 64 probes");
+    let kappa = structure.kappa();
+    let cos_theta = 0.9;
+    let lambdas = [440.0, 470.0, 500.0, 530.0, 560.0, 590.0, 620.0, 680.0];
+    for lambda in lambdas {
+        assert_eq!(
+            structure.sigma(&domain, cos_theta, lambda).to_bits(),
+            structure
+                .sigma_with_kappa(kappa, &domain, cos_theta, lambda)
+                .to_bits()
+        );
+    }
+    let lanes = structure.sigma_x8_with_kappa(kappa, &domain, cos_theta, &lambdas);
+    for (lane, lambda) in lanes.into_iter().zip(lambdas) {
+        let scalar = structure.sigma_with_kappa(kappa, &domain, cos_theta, lambda);
+        let ulp = f32::EPSILON * scalar.abs().max(f32::MIN_POSITIVE);
+        assert!(
+            (lane - scalar).abs() <= 4.0 * ulp,
+            "lambda {lambda}: lane {lane} scalar {scalar}"
+        );
+    }
+}
+
 #[cfg(feature = "serde")]
 mod serde_limits {
     use super::{BraggStructure, InclusionSet, Vec3, opal_structure};

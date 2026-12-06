@@ -12,6 +12,8 @@ use super::{
 };
 use crate::{
     optics::{
+        absorption::AbsorptionBand,
+        dispersion::DispersionModel,
         materials::{GemMaterial, ametrine_zoning},
         raytracer::{Camera, FacetFinish, LightingPreset},
         tables::OpticsTables,
@@ -266,6 +268,19 @@ fn the_material_axis_and_zoning_change_the_key() {
     let mut denser = uniaxial_glass();
     denser.absorption_path_scale = 2.0;
     assert_ne!(key, key_of(&Rig::cube_from_above(denser), SIZE));
+
+    // The optics reach the key through the material's `Debug` text: a swapped dispersion model and
+    // one added absorption band each change it.
+    let mut swapped = uniaxial_glass();
+    swapped.dispersion = DispersionModel::Sellmeier1 { b1: 2.1, c1: 0.02 };
+    assert_ne!(key, key_of(&Rig::cube_from_above(swapped), SIZE));
+
+    let mut banded = uniaxial_glass();
+    banded
+        .absorption
+        .o_ray
+        .push(AbsorptionBand::new(600.0, 20.0, 0.5));
+    assert_ne!(key, key_of(&Rig::cube_from_above(banded), SIZE));
 }
 
 #[test]

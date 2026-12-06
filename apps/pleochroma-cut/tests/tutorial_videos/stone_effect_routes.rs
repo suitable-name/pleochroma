@@ -1,5 +1,5 @@
 //! Visible routes of the Stone Effects lesson: the Stone tab's Inclusion Haze slider, Frosted
-//! Girdle switch, Edge Rounding slider and Stone Width field, each worked with real pointer and
+//! Girdle switch, Edge Rounding slider and Girdle Width field, each worked with real pointer and
 //! key input.
 //!
 //! This file is a child of `event_extras.rs`, so it can use the guide-occlusion helper of the
@@ -24,7 +24,7 @@ const SCROLL_TRIES: usize = 16;
 /// How far along its track a slider is dragged: far enough to see, small enough to stay subtle.
 const SLIDER_FRACTION: f32 = 0.35;
 
-/// The Stone Width the lesson types, in millimeters.
+/// The Girdle Width the lesson types, in millimeters.
 const WIDTH_TEXT: &str = "8";
 
 impl Film<'_> {
@@ -259,21 +259,21 @@ impl Film<'_> {
                 self.wait_stone_step_done("Edge Rounding")
             }
             "stone_width_set" => {
-                let field = self.stone_control("Stone Width field", |view| {
-                    targets::text_input(view, "Stone Width in Millimeters")
+                let field = self.stone_control("Girdle Width field", |view| {
+                    targets::text_input(view, "Girdle Width in Millimeters")
                 })?;
                 self.click_and_type(&field, WIDTH_TEXT)?;
                 self.rec
                     .press_keys(self.ui.window(), "Return")
-                    .map_err(|e| format!("Stone Width Return: {e:?}"))?;
+                    .map_err(|e| format!("Girdle Width Return:{e:?}"))?;
                 let editor = self.ui.global::<EditorModel>();
                 if !pacing::wait_real(pacing::STEP_TIMEOUT, || {
                     !editor.get_design_girdle_diameter_text().is_empty()
                 }) {
-                    return Err("Enter did not set the Stone Width in the design".into());
+                    return Err("Enter did not set the Girdle Width in the design".into());
                 }
                 self.hold(pacing::RESULT_HOLD)?;
-                self.wait_stone_step_done("Stone Width")
+                self.wait_stone_step_done("Girdle Width")
             }
             _ => Err(format!("unrecognized Stone Effects event {name:?}")),
         }

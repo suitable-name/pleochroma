@@ -206,6 +206,10 @@ fn scene_plane_count() -> u32 {
 
 // Tool `k`, whose records start at `planes[plane_count + CT_RECORD_VECS * k]`. A record is read
 // as a `FacetPlane` by shape only: `normal` holds `xyz` and `d` the `w` of the `vec4`.
+//
+// Host invariant: `arrayLength(&planes) == real planes + CT_RECORD_VECS * num_tools` (packed by
+// `geometry::tool::pack_planes_and_tools`). A shader cannot detect an inconsistent `num_tools`:
+// it reads garbage records (robust buffer access, not undefined behaviour).
 fn scene_tool(plane_count: u32, k: u32) -> CtTool {
     let base = plane_count + CT_RECORD_VECS * k;
     let r0 = planes[base];

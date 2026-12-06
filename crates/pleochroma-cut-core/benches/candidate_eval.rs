@@ -10,7 +10,8 @@
 //!
 //! The fixture builder repeats `optimize/tests/fixtures.rs` (private to the crate's test
 //! tree) against the public API, which a bench cannot reach otherwise; the RBC-445 and
-//! CrackOtto-Step texts are the data files `tests/data/*.asc` that the test tree reads too.
+//! CrackOtto-Step texts come from the design library (`pleochroma_vault::test_designs`), as
+//! they do for the test tree. A bench whose design is missing returns without measuring.
 //!
 //! What a candidate pays inside a search is timed by the pieces below and by the public
 //! paths the application runs them through: `project_preserved_design` (the gate every
@@ -43,16 +44,23 @@ use pleochroma_cut_core::{
         SearchHooks, optimize_design_with, project_preserved_design, score_finished_design,
     },
 };
+use pleochroma_vault::test_designs::{self, TestDesign};
 
 fn main() {
     divan::main();
 }
 
-/// "RBC-445" (PC 13.156), 12 tiers: the data file the optimizer's tests read.
-const RBC_445: &str = include_str!("../tests/data/optimize_rbc_445.asc");
+/// "RBC-445" (PC 13.156), 12 tiers, from the design library the optimizer's tests read;
+/// `None` (the bench returns without measuring) when the library or the design is missing.
+fn rbc_445() -> Option<String> {
+    test_designs::asc(TestDesign::Rbc445)
+}
 
-/// The 103-tier CrackOtto-Step design the cost probe measures.
-const CRACKOTTO_STEP: &str = include_str!("../tests/data/optimize_cost_probe_crackotto_step.asc");
+/// The 103-tier CrackOtto-Step design the cost probe measures, from the design library; `None`
+/// when the library or the design is missing.
+fn crackotto_step() -> Option<String> {
+    test_designs::asc(TestDesign::CrackOttoStep)
+}
 
 /// A real [`Design`] with genuine meet-derived structure from raw `.asc` text: every tier
 /// keeps its file's meet constraint, and each block without a scale anchor gets one
@@ -98,21 +106,30 @@ impl Solved {
 /// `Design::solve`, RBC-445.
 #[divan::bench(sample_count = 50)]
 fn solve_rbc445(bencher: divan::Bencher) {
-    let design = design_from_asc(RBC_445);
+    let Some(text) = rbc_445() else {
+        return;
+    };
+    let design = design_from_asc(&text);
     bencher.bench_local(|| black_box(black_box(&design).solve()));
 }
 
 /// `Design::solve`, CrackOtto-Step (103 tiers; seconds per call).
 #[divan::bench(sample_count = 3)]
 fn solve_crackotto(bencher: divan::Bencher) {
-    let design = design_from_asc(CRACKOTTO_STEP);
+    let Some(text) = crackotto_step() else {
+        return;
+    };
+    let design = design_from_asc(&text);
     bencher.bench_local(|| black_box(black_box(&design).solve()));
 }
 
 /// `Design::planes_from_solved`, RBC-445.
 #[divan::bench(sample_count = 100)]
 fn planes_from_solved_rbc445(bencher: divan::Bencher) {
-    let fixture = Solved::new(RBC_445);
+    let Some(text) = rbc_445() else {
+        return;
+    };
+    let fixture = Solved::new(&text);
     bencher.bench_local(|| {
         black_box(black_box(&fixture.design).planes_from_solved(black_box(&fixture.tiers)))
     });
@@ -121,21 +138,30 @@ fn planes_from_solved_rbc445(bencher: divan::Bencher) {
 /// `build_solid_mesh`, RBC-445.
 #[divan::bench(sample_count = 100)]
 fn build_solid_mesh_rbc445(bencher: divan::Bencher) {
-    let fixture = Solved::new(RBC_445);
+    let Some(text) = rbc_445() else {
+        return;
+    };
+    let fixture = Solved::new(&text);
     bencher.bench_local(|| black_box(build_solid_mesh(black_box(&fixture.planes))));
 }
 
 /// `measure_solid`, RBC-445.
 #[divan::bench(sample_count = 100)]
 fn measure_solid_rbc445(bencher: divan::Bencher) {
-    let fixture = Solved::new(RBC_445);
+    let Some(text) = rbc_445() else {
+        return;
+    };
+    let fixture = Solved::new(&text);
     bencher.bench_local(|| black_box(measure_solid(black_box(&fixture.planes))));
 }
 
 /// `check_manufacturability_with_geometry` given the mesh and metrics, RBC-445.
 #[divan::bench(sample_count = 100)]
 fn check_manufacturability_with_geometry_rbc445(bencher: divan::Bencher) {
-    let fixture = Solved::new(RBC_445);
+    let Some(text) = rbc_445() else {
+        return;
+    };
+    let fixture = Solved::new(&text);
     let SolidStatus::Closed(mesh) = build_solid_mesh(&fixture.planes) else {
         panic!("RBC-445 must close");
     };
@@ -155,7 +181,10 @@ fn check_manufacturability_with_geometry_rbc445(bencher: divan::Bencher) {
 /// against the shared-geometry variant above.
 #[divan::bench(sample_count = 100)]
 fn check_manufacturability_rbc445(bencher: divan::Bencher) {
-    let fixture = Solved::new(RBC_445);
+    let Some(text) = rbc_445() else {
+        return;
+    };
+    let fixture = Solved::new(&text);
     bencher.bench_local(|| {
         black_box(check_manufacturability(
             black_box(&fixture.design),
@@ -169,7 +198,10 @@ fn check_manufacturability_rbc445(bencher: divan::Bencher) {
 /// runs (the concave tool checks left out), RBC-445.
 #[divan::bench(sample_count = 100)]
 fn check_manufacturability_flat_with_geometry_rbc445(bencher: divan::Bencher) {
-    let fixture = Solved::new(RBC_445);
+    let Some(text) = rbc_445() else {
+        return;
+    };
+    let fixture = Solved::new(&text);
     let SolidStatus::Closed(mesh) = build_solid_mesh(&fixture.planes) else {
         panic!("RBC-445 must close");
     };
@@ -189,7 +221,10 @@ fn check_manufacturability_flat_with_geometry_rbc445(bencher: divan::Bencher) {
 /// measures together, RBC-445 (what the gate and the candidate path call).
 #[divan::bench(sample_count = 100)]
 fn build_solid_mesh_and_measure_rbc445(bencher: divan::Bencher) {
-    let fixture = Solved::new(RBC_445);
+    let Some(text) = rbc_445() else {
+        return;
+    };
+    let fixture = Solved::new(&text);
     bencher.bench_local(|| black_box(build_solid_mesh_and_measure(black_box(&fixture.planes))));
 }
 
@@ -198,7 +233,10 @@ fn build_solid_mesh_and_measure_rbc445(bencher: divan::Bencher) {
 /// score builds from planes it already has).
 #[divan::bench(sample_count = 100)]
 fn score_finished_design_fast_rbc445(bencher: divan::Bencher) {
-    let fixture = Solved::new(RBC_445);
+    let Some(text) = rbc_445() else {
+        return;
+    };
+    let fixture = Solved::new(&text);
     let material = GemMaterial::diamond();
     let weights = ObjectiveWeights::default();
     bencher.bench_local(|| {
@@ -221,7 +259,10 @@ fn score_finished_design_fast_rbc445(bencher: divan::Bencher) {
 /// before it is scored (the authoring check, the gate's solve and arrangement), RBC-445.
 #[divan::bench(sample_count = 20)]
 fn project_preserved_design_rbc445(bencher: divan::Bencher) {
-    let design = design_from_asc(RBC_445);
+    let Some(text) = rbc_445() else {
+        return;
+    };
+    let design = design_from_asc(&text);
     let options = OptimizeOptions::default();
     bencher.bench_local(|| {
         black_box(project_preserved_design(
@@ -238,7 +279,10 @@ fn project_preserved_design_rbc445(bencher: divan::Bencher) {
 /// baseline and final `Full` scorings every run pays.
 #[divan::bench(sample_count = 3)]
 fn optimize_design_with_rbc445(bencher: divan::Bencher) {
-    let design = design_from_asc(RBC_445);
+    let Some(text) = rbc_445() else {
+        return;
+    };
+    let design = design_from_asc(&text);
     let material = GemMaterial::diamond();
     let config = OptimizeConfig {
         max_evaluations: 8,
@@ -261,7 +305,10 @@ fn optimize_design_with_rbc445(bencher: divan::Bencher) {
 /// the guard's girdle-band and table-ring checks.
 #[divan::bench(sample_count = 3)]
 fn optimize_design_with_guard_rbc445(bencher: divan::Bencher) {
-    let design = design_from_asc(RBC_445);
+    let Some(text) = rbc_445() else {
+        return;
+    };
+    let design = design_from_asc(&text);
     let material = GemMaterial::diamond();
     let config = OptimizeConfig {
         max_evaluations: 8,
@@ -286,7 +333,10 @@ fn optimize_design_with_guard_rbc445(bencher: divan::Bencher) {
 /// `evaluate_objective` at `Fast` (one canonical pose), RBC-445.
 #[divan::bench(sample_count = 100)]
 fn objective_fast_rbc445(bencher: divan::Bencher) {
-    let fixture = Solved::new(RBC_445);
+    let Some(text) = rbc_445() else {
+        return;
+    };
+    let fixture = Solved::new(&text);
     let material = GemMaterial::diamond();
     bencher.bench_local(|| {
         black_box(evaluate_objective(
@@ -300,7 +350,10 @@ fn objective_fast_rbc445(bencher: divan::Bencher) {
 /// `evaluate_objective` at `Fast`, CrackOtto-Step.
 #[divan::bench(sample_count = 30)]
 fn objective_fast_crackotto(bencher: divan::Bencher) {
-    let fixture = Solved::new(CRACKOTTO_STEP);
+    let Some(text) = crackotto_step() else {
+        return;
+    };
+    let fixture = Solved::new(&text);
     let material = GemMaterial::diamond();
     bencher.bench_local(|| {
         black_box(evaluate_objective(
@@ -314,7 +367,10 @@ fn objective_fast_crackotto(bencher: divan::Bencher) {
 /// `evaluate_objective` at `Full` (the 724-pose tilt sweep), RBC-445.
 #[divan::bench(sample_count = 5)]
 fn objective_full_rbc445(bencher: divan::Bencher) {
-    let fixture = Solved::new(RBC_445);
+    let Some(text) = rbc_445() else {
+        return;
+    };
+    let fixture = Solved::new(&text);
     let material = GemMaterial::diamond();
     bencher.bench_local(|| {
         black_box(evaluate_objective(

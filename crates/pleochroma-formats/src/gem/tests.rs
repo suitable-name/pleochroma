@@ -223,10 +223,10 @@ fn facet_helpers_follow_the_asc_conventions() {
     assert!((n[0].mul_add(n[0], n[1].mul_add(n[1], n[2] * n[2])) - 1.0).abs() < 1e-12);
     // Signed gear -96, offset 48: tooth 12 round-trips, tooth 96 reads 96 (not 0),
     // and a fractional cheater tooth survives.
-    assert!((design.facet_index(&f[1]) - 12.0).abs() < 1e-9);
-    assert!((design.facet_index(&f[8]) - 96.0).abs() < 1e-9);
-    assert!((design.facet_index(&f[13]) - 3.5).abs() < 1e-9);
-    assert_eq!(design.facet_index(&f[0]), 96.0);
+    assert!((design.tooth_of(&f[1]) - 12.0).abs() < 1e-9);
+    assert!((design.tooth_of(&f[8]) - 96.0).abs() < 1e-9);
+    assert!((design.tooth_of(&f[13]) - 3.5).abs() < 1e-9);
+    assert_eq!(design.tooth_of(&f[0]), 96.0);
     assert_eq!(f[1].index(0, 0.0), 0.0);
 }
 
@@ -456,6 +456,41 @@ fn a_file_with_mixed_string_encodings_reads_one_code_page() {
     design.headings[1] = "cafe".to_string();
     let parsed = parse_gem(&encode_gem(&design)).expect("must parse");
     assert_eq!(parsed.headings[0], "\u{e9}");
+}
+
+/// A byte-order mark in front of a string is dropped in the one-code-page reading too, as it is
+/// in the UTF-8 reading.
+#[test]
+fn a_bom_prefixed_string_in_a_mixed_file_loses_its_bom() {
+    let mut design = sample_design();
+    // The bytes EF BB BF C3 A9: a BOM and a UTF-8 `é`.
+    design.headings[0] = "\u{ef}\u{bb}\u{bf}\u{c3}\u{a9}".to_string();
+    design.headings[1] = "caf\u{e9}".to_string();
+    let parsed = parse_gem(&encode_gem(&design)).expect("must parse");
+    assert!(!parsed.headings[0].starts_with("\u{ef}\u{bb}\u{bf}"));
+    assert_eq!(parsed.headings[0], "\u{c3}\u{a9}");
+    assert_eq!(parsed.headings[1], "caf\u{e9}");
+}
+
+/// A zero plane has no direction: its angle reads 0, not a girdle facet's 90.
+#[test]
+fn a_zero_plane_reads_an_angle_of_zero() {
+    assert_eq!(GemFacet::default().angle_deg(), 0.0);
+}
+
+/// Vertices all at the origin give a median of zero, which cannot scale anything: the scale
+/// reads 1, and the file still round-trips.
+#[test]
+fn a_zero_median_vertex_scale_reads_as_one() {
+    let mut design = design_with_trailer(96, 4, 1.54, 0.0);
+    for facet in &mut design.facets {
+        facet.vertices = vec![[0.0; 3]; 3];
+    }
+    design.vertex_scale = GemDesign::median_vertex_scale(&design.facets);
+    assert_eq!(design.vertex_scale, 1.0);
+    let parsed = parse_gem(&encode_gem(&design)).expect("must parse");
+    assert_eq!(parsed.vertex_scale, 1.0);
+    assert_eq!(parsed, design);
 }
 
 /// Headings, footnotes and instructions with line breaks are collapsed onto one line,

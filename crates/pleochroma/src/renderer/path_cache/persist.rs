@@ -215,6 +215,15 @@ pub fn unix_now() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
+/// `true` when a folder last used at `last_used` is younger than [`UNFINISHED_GRACE_SECS`] at `now`.
+///
+/// A `last_used` after `now` counts as age zero, so it is inside the grace. When the clock is
+/// before the epoch, [`unix_now`] is 0 and every unfinished folder looks fresh: none is deleted
+/// until the clock is right again.
+pub(super) const fn within_grace(now: u64, last_used: u64) -> bool {
+    now.saturating_sub(last_used) < UNFINISHED_GRACE_SECS
+}
+
 /// The readable description of a cached key, stored as `meta.json`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CacheMeta {
@@ -595,7 +604,7 @@ impl KeyFolder {
         }
         if !meta.complete {
             // A folder touched a moment ago may be one another process is writing right now.
-            if unix_now().saturating_sub(meta.last_used_unix) < UNFINISHED_GRACE_SECS {
+            if within_grace(unix_now(), meta.last_used_unix) {
                 return Err(RebuildReason::Incomplete);
             }
             return Err(discard(&dir, RebuildReason::Incomplete));
