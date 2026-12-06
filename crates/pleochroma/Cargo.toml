@@ -108,8 +108,11 @@ tracing-subscriber = { workspace = true }
 # Benchmark harness for `benches/` (BLD-2); `harness = false` targets below.
 divan = { workspace = true }
 # Published test designs read from the owner's design library at run time (tests and examples
-# skip when it is missing). A dev-dependency cycle: `pleochroma-vault` depends on this crate.
-pleochroma-vault = { workspace = true, features = ["test-designs"] }
+# skip when it is missing). A dev-dependency cycle: `pleochroma-vault` dev-depends on this crate.
+# Path only, with no version, on purpose: `cargo publish` drops a dev-dependency without a
+# version from the published manifest, which breaks the cycle. With a version,
+# `cargo publish --workspace` has no valid order for the two crates.
+pleochroma-vault = { path = "../pleochroma-vault", features = ["test-designs"] }
 
 [features]
 default = []

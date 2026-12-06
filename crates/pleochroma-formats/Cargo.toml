@@ -26,8 +26,11 @@ toml = { workspace = true }
 [dev-dependencies]
 # The published designs the tests use come from the design library (`pleochroma_vault::
 # test_designs`), not from files in the repository. `pleochroma-vault` depends on this crate,
-# so this is a dev-dependency cycle, which Cargo allows for tests.
-pleochroma-vault = { workspace = true, features = ["test-designs"] }
+# so this is a dev-dependency cycle, which Cargo allows for tests. Path only, with no version,
+# on purpose: `cargo publish` drops a dev-dependency without a version from the published
+# manifest, which breaks the cycle. With a version, `cargo publish --workspace` has no valid
+# order for the two crates.
+pleochroma-vault = { path = "../pleochroma-vault", features = ["test-designs"] }
 
 [lints]
 workspace = true
