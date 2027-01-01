@@ -36,6 +36,8 @@ def main():
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.+-]+)?", version):
         sys.exit(f"Invalid application version: {version!r}")
     mode = "publish" if publish_run else "package" if package_run else "build"
+    if mode == "build" and not Path("Cargo.lock").is_file():
+        sys.exit("Cargo.lock is not in this commit, and the build runs with --locked: commit the file")
     repo = os.environ["GITHUB_REPOSITORY"]
     if run_id:
         run = gh_json("api", f"repos/{repo}/actions/runs/{run_id}")

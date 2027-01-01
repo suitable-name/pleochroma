@@ -169,8 +169,37 @@ fn output_folders_and_certificate_folders_stay_ignored() {
         "apps/pleochroma-cut/src/certs",
         "apps/pleochroma-cut/tests/work/certs",
         "apps/pleochroma-worker/tests/.mcp_certs",
+        "apps/pleochroma-cut/scripts/ui_fixtures/__pycache__",
+        "apps/pleochroma-cut/tests/__pycache__",
     ] {
         assert!(hidden_by(&patterns, folder).is_some(), "{folder} is visible");
+    }
+}
+
+/// The macOS workflow and the trainer's build script run cargo with `--locked`, which stops
+/// without a committed `Cargo.lock`. The lock file of a local tool stays out of git. These paths
+/// are files; no pattern with a trailing slash matches them, so the matcher answers for them too.
+#[test]
+fn the_cargo_lock_files_are_visible_to_git() {
+    let text = root_gitignore();
+    let patterns = parse(&text);
+    for lock in [
+        "Cargo.lock",
+        "apps/pleochroma-trainer/Cargo.lock",
+        "crates/pleochroma-ai/Cargo.lock",
+    ] {
+        assert_eq!(hidden_by(&patterns, lock), None, "git ignores {lock}");
+    }
+    assert!(hidden_by(&patterns, ".server.toml.mcp-config.lock").is_some());
+}
+
+/// The READMEs and the manual link to the pictures in the root `assets` folder.
+#[test]
+fn the_pictures_of_the_readmes_are_visible_to_git() {
+    let text = root_gitignore();
+    let patterns = parse(&text);
+    for picture in ["assets/main.png", "assets/mobile/phone_library.png"] {
+        assert_eq!(hidden_by(&patterns, picture), None, "git ignores {picture}");
     }
 }
 
